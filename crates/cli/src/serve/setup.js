@@ -3,6 +3,20 @@ let interval;
 let polling = false;
 let completed = false;
 let devices = new Map();
+let sendCooldownUntil = 0;
+
+function updateSendCooldown() {
+  const button = element('send-diagnostics');
+  if (!button) return;
+  const remaining = Math.ceil((sendCooldownUntil - Date.now()) / 1000);
+  if (remaining > 0) {
+    button.disabled = true;
+    button.textContent = '发送诊断报告 (' + remaining + 's)';
+  } else {
+    button.disabled = false;
+    button.textContent = '发送诊断报告';
+  }
+}
 
 async function request(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
@@ -143,6 +157,7 @@ async function refresh() {
       state.bridge.running ? '打开 iPhone 的「家庭 → 添加配件」，扫描下方二维码。' : '启用家庭桥后会显示配对码。';
     element('finish').hidden = !state.bridge.paired;
     element('finish').disabled = busy;
+    updateSendCooldown();
   } catch (error) {
     if (completed) return;
     if (error.status === 401) {
@@ -190,7 +205,11 @@ submit('pairing-diagnostics', async event => {
   const operation = event.submitter?.value ?? 'markAttempt';
   const body = operation === 'record' ? { operation, result: element('home-result').value } : { operation };
   const report = await request('/api/pairing', body);
-  if (operation === 'export') {
+  if (operation === 'send' && report?.code) {
+    sendCooldownUntil = Date.now() + 60000;
+    updateSendCooldown();
+    element('diagnostic-code').textContent = '已发送（不含设备名、读数值或地址）· 诊断码：' + report.code + '（反馈问题时请附上该诊断码）';
+  } else if (operation === 'export') {
     const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;

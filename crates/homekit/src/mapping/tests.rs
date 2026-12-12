@@ -412,3 +412,80 @@ fn duplicate_properties_do_not_duplicate_hap_instance_ids() {
         }
     }
 }
+
+#[test]
+fn unpublishable_devices_never_consume_accessory_slots_or_displace_reserved_aids() {
+    let store = std::sync::Arc::new(mijialan_core::Store::memory());
+    let token = mijialan_core::Token::parse("00112233445566778899aabbccddeeff").unwrap();
+    let mut states = Vec::new();
+
+    // First device in DID order has no HomeKit-mappable services.
+    store
+        .put(
+            mijialan_core::Device {
+                did: "000-unsupported".into(),
+                name: "Unsupported".into(),
+                model: "chunmi.juicer.a1".into(),
+                host: std::net::Ipv4Addr::new(192, 0, 2, 1),
+                room: String::new(),
+                port: 54321,
+                bridged: true,
+            },
+            &token,
+        )
+        .unwrap();
+    states.push(mijialan_core::DeviceState {
+        device: store.config().devices[0].clone(),
+        spec: mijialan_core::Specification::default(),
+        values: Default::default(),
+        errors: Default::default(),
+        online: false,
+        error: None,
+        revision: 0,
+    });
+
+    let plug_spec = mijialan_core::Specification::for_model(
+        "cuco.plug.v3",
+        mijialan_core::Specification::bundled("cuco.plug.v3").unwrap(),
+    )
+    .unwrap();
+    for index in 0..=MAX_BRIDGED_DEVICES {
+        let did = format!("plug-{index:03}");
+        let device = mijialan_core::Device {
+            did: did.clone(),
+            name: format!("Plug {index}"),
+            model: "cuco.plug.v3".into(),
+            host: std::net::Ipv4Addr::new(192, 0, 2, 10),
+            room: String::new(),
+            port: 54321,
+            bridged: true,
+        };
+        store.put(device.clone(), &token).unwrap();
+        states.push(mijialan_core::DeviceState {
+            device,
+            spec: plug_spec.clone(),
+            values: [("2.1".into(), json!(false))].into_iter().collect(),
+            errors: Default::default(),
+            online: true,
+            error: None,
+            revision: 1,
+        });
+    }
+
+    let engine = Engine::new(store, false);
+    let mut layout = Layout::default();
+    let tail_did = format!("plug-{MAX_BRIDGED_DEVICES:03}");
+    layout.aids.insert(tail_did.clone(), 42);
+
+    let database = build_states(&engine, &mut layout, states);
+    // 1 primary bridge accessory + 149 bridged devices = 150 total.
+    assert_eq!(database.accessories.len(), 1 + MAX_BRIDGED_DEVICES);
+    assert!(!layout.aids.contains_key("000-unsupported"));
+    assert!(
+        database
+            .accessories
+            .iter()
+            .any(|accessory| accessory["aid"].as_u64() == Some(42)),
+        "previously assigned accessory IDs must stay ahead of newly imported devices"
+    );
+}

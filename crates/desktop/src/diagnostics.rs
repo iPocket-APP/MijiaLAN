@@ -1,14 +1,17 @@
-//! Application-owned export tasks survive panel dismissal and never send mail automatically.
-use gpui::{App, Global};
+//! Application-owned diagnostic tasks survive panel dismissal and never send data automatically.
+use gpui::{App, ClipboardItem, Global};
 use mijialan_core::{Engine, localization::text as t};
 use mijialan_homekit::{
     HomeKit,
-    diagnostics::{ApplicationInfo, Checks, report_with_checks, suggested_name, write_report},
+    diagnostics::{
+        ApplicationInfo, Checks, UPLOAD_COOLDOWN, UploadError, UploadPlatform, UploadReceipt,
+        report_with_checks, suggested_name, upload, write_report,
+    },
 };
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const SUPPORT_ADDRESS: &str = "contact@ipocket.xyz";
@@ -21,9 +24,27 @@ pub enum ExportState {
     Exported(PathBuf),
     Failed(String),
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UploadState {
+    #[default]
+    Idle,
+    Sending,
+    Sent(UploadReceipt),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Inner {
+    export: ExportState,
+    upload: UploadState,
+    cooldown_until: Option<Instant>,
+    copied_code: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Diagnostics {
-    state: Arc<Mutex<ExportState>>,
+    inner: Arc<Mutex<Inner>>,
     engine: Arc<Engine>,
     bridge: Arc<HomeKit>,
 }
@@ -31,22 +52,71 @@ impl Global for Diagnostics {}
 impl Diagnostics {
     pub fn new(engine: Arc<Engine>, bridge: Arc<HomeKit>) -> Self {
         Self {
-            state: Arc::new(Mutex::new(ExportState::Idle)),
+            inner: Arc::new(Mutex::new(Inner::default())),
             engine,
             bridge,
         }
     }
     pub fn state(&self) -> ExportState {
-        self.state.lock().unwrap().clone()
+        self.inner.lock().unwrap().export.clone()
+    }
+    pub fn upload_state(&self) -> UploadState {
+        self.inner.lock().unwrap().upload.clone()
+    }
+    pub fn copied_code(&self) -> Option<String> {
+        self.inner.lock().unwrap().copied_code.clone()
     }
     pub fn collecting(&self) -> bool {
         matches!(self.state(), ExportState::Collecting)
     }
+    pub fn sending(&self) -> bool {
+        matches!(self.upload_state(), UploadState::Sending)
+    }
+    pub fn busy(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        matches!(inner.export, ExportState::Collecting)
+            || matches!(inner.upload, UploadState::Sending)
+    }
+    pub fn cooldown_remaining(&self) -> u64 {
+        self.cooldown_remaining_at(Instant::now())
+    }
+    pub fn cooldown_remaining_at(&self, now: Instant) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        let Some(until) = inner.cooldown_until else {
+            return 0;
+        };
+        if now >= until {
+            return 0;
+        }
+        let delta = until - now;
+        let secs = delta.as_secs();
+        if delta.subsec_nanos() > 0 {
+            secs + 1
+        } else {
+            secs.max(1)
+        }
+    }
+    pub fn can_send(&self) -> bool {
+        !self.busy() && self.cooldown_remaining() == 0
+    }
+    pub fn send_button_label(&self) -> String {
+        let base = if matches!(self.upload_state(), UploadState::Sent(_)) {
+            t("重新发送")
+        } else {
+            t("发送诊断")
+        };
+        let remaining = self.cooldown_remaining();
+        if remaining > 0 {
+            format!("{base} ({remaining}s)")
+        } else {
+            base
+        }
+    }
     pub fn subtitle(&self) -> String {
         match self.state() {
-            ExportState::Idle => {
-                t("反馈问题时可附上报告。包含设备名称、读数及配对阶段，已过滤凭据和网络地址。")
-            }
+            ExportState::Idle => t(
+                "在线发送仅上传型号、属性状态与家庭错误码，不含自定义名称、实时读数值、凭据或网络地址。",
+            ),
             ExportState::Collecting => t("正在收集诊断信息…"),
             ExportState::Exported(path) => format!(
                 "{} {}",
@@ -56,13 +126,51 @@ impl Diagnostics {
             ExportState::Failed(error) => format!("{} {error}", t("导出失败：")),
         }
     }
-    fn begin(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if matches!(*state, ExportState::Collecting) {
+    fn begin_export(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.export, ExportState::Collecting)
+            || matches!(inner.upload, UploadState::Sending)
+        {
             return false;
         }
-        *state = ExportState::Collecting;
+        inner.export = ExportState::Collecting;
         true
+    }
+    fn begin_upload_at(&self, now: Instant) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.export, ExportState::Collecting)
+            || matches!(inner.upload, UploadState::Sending)
+        {
+            return false;
+        }
+        if inner.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        inner.upload = UploadState::Sending;
+        inner.copied_code = None;
+        true
+    }
+    fn finish_upload_at(&self, result: Result<UploadReceipt, UploadError>, now: Instant) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let mut armed_cooldown = false;
+        match result {
+            Ok(receipt) => {
+                inner.cooldown_until = Some(now + UPLOAD_COOLDOWN);
+                inner.upload = UploadState::Sent(receipt);
+                armed_cooldown = true;
+            }
+            Err(error) => {
+                if let UploadError::RateLimited(retry_after) = &error {
+                    let secs = retry_after
+                        .unwrap_or(UPLOAD_COOLDOWN.as_secs())
+                        .clamp(1, 3600);
+                    inner.cooldown_until = Some(now + Duration::from_secs(secs));
+                    armed_cooldown = true;
+                }
+                inner.upload = UploadState::Failed(error.to_string());
+            }
+        }
+        armed_cooldown
     }
 }
 
@@ -209,7 +317,7 @@ pub fn export_with_checks(cx: &mut App, email: bool, checks: Checks) {
         deliver(&path, true, &info, cx);
         return;
     }
-    if !diagnostics.begin() {
+    if !diagnostics.begin_export() {
         return;
     }
     cx.refresh_windows();
@@ -229,17 +337,62 @@ pub fn export_with_checks(cx: &mut App, email: bool, checks: Checks) {
         let _ = cx.update(|cx| {
             match result {
                 Ok(path) => {
-                    *diagnostics.state.lock().unwrap() = ExportState::Exported(path.clone());
+                    diagnostics.inner.lock().unwrap().export = ExportState::Exported(path.clone());
                     deliver(&path, email, &info, cx);
                 }
                 Err(error) => {
-                    *diagnostics.state.lock().unwrap() = ExportState::Failed(
+                    diagnostics.inner.lock().unwrap().export = ExportState::Failed(
                         mijialan_homekit::diagnostics::redact(&error.to_string()),
                     )
                 }
             }
             cx.refresh_windows();
         });
+    })
+    .detach();
+}
+
+pub fn copy_code(code: String, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+    if cx.has_global::<Diagnostics>() {
+        cx.global::<Diagnostics>().inner.lock().unwrap().copied_code = Some(code);
+        cx.refresh_windows();
+    }
+}
+
+pub fn send(cx: &mut App) {
+    let diagnostics = cx.global::<Diagnostics>().clone();
+    if !diagnostics.begin_upload_at(Instant::now()) {
+        return;
+    }
+    cx.refresh_windows();
+    let engine = diagnostics.engine.clone();
+    let bridge = diagnostics.bridge.clone();
+    let metadata = application_info();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                upload(
+                    &engine,
+                    &bridge,
+                    &metadata,
+                    UploadPlatform::current_desktop(),
+                    None,
+                )
+            })
+            .await;
+        let armed = diagnostics.finish_upload_at(result, Instant::now());
+        let _ = cx.update(|cx| cx.refresh_windows());
+        if armed {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let remaining = diagnostics.cooldown_remaining();
+                if cx.update(|cx| cx.refresh_windows()).is_err() || remaining == 0 {
+                    break;
+                }
+            }
+        }
     })
     .detach();
 }
@@ -252,12 +405,53 @@ mod tests {
         let engine = Arc::new(Engine::demo());
         let service = Diagnostics::new(engine.clone(), Arc::new(HomeKit::new(engine)));
         let retained = service.clone();
-        assert!(service.begin());
-        assert!(!retained.begin());
+        assert!(service.begin_export());
+        assert!(!retained.begin_export());
+        assert!(!retained.begin_upload_at(Instant::now()));
         drop(service);
         assert!(retained.collecting());
-        *retained.state.lock().unwrap() = ExportState::Exported("report.json".into());
+        retained.inner.lock().unwrap().export = ExportState::Exported("report.json".into());
         assert!(matches!(retained.state(), ExportState::Exported(_)));
+    }
+    #[test]
+    fn one_minute_upload_cooldown_blocks_repeat_sends_until_elapsed() {
+        let engine = Arc::new(Engine::demo());
+        let service = Diagnostics::new(engine.clone(), Arc::new(HomeKit::new(engine)));
+        let start = Instant::now();
+        assert!(service.begin_upload_at(start));
+        assert!(!service.begin_upload_at(start + Duration::from_secs(1)));
+
+        let armed = service.finish_upload_at(
+            Ok(UploadReceipt {
+                code: "MJ-TEST-2345".into(),
+                expires_at: None,
+                retention_days: Some(30),
+            }),
+            start,
+        );
+        assert!(armed);
+        assert_eq!(
+            service.cooldown_remaining_at(start + Duration::from_millis(100)),
+            60
+        );
+        assert_eq!(
+            service.cooldown_remaining_at(start + Duration::from_secs(35)),
+            25
+        );
+        assert!(!service.begin_upload_at(start + Duration::from_secs(59)));
+        assert_eq!(
+            service.cooldown_remaining_at(start + Duration::from_secs(60)),
+            0
+        );
+        assert!(service.begin_upload_at(start + Duration::from_secs(60)));
+
+        // Server 429 Retry-After also arms the client cooldown.
+        let rate_start = start + Duration::from_secs(61);
+        assert!(service.finish_upload_at(Err(UploadError::RateLimited(Some(45))), rate_start));
+        assert_eq!(
+            service.cooldown_remaining_at(rate_start + Duration::from_secs(10)),
+            35
+        );
     }
     #[test]
     fn mail_fallback_preserves_recipient_unicode_ampersands_and_newlines() {

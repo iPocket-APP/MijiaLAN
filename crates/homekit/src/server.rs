@@ -660,6 +660,27 @@ struct Request {
     target: String,
     body: Vec<u8>,
 }
+fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn request(buffer: &mut Vec<u8>) -> Result<Option<Request>> {
     let Some(end) = buffer.windows(4).position(|s| s == b"\r\n\r\n") else {
         if buffer.len() > 16384 {
@@ -672,31 +693,53 @@ fn request(buffer: &mut Vec<u8>) -> Result<Option<Request>> {
     }
     let text = std::str::from_utf8(&buffer[..end])?;
     let mut lines = text.split("\r\n");
-    let mut first = lines
+    let start_line = lines
         .next()
-        .ok_or_else(|| anyhow!("missing HTTP start"))?
-        .split_whitespace();
+        .filter(|line| !line.is_empty())
+        .ok_or_else(|| anyhow!("missing HTTP start"))?;
+    let mut first = start_line.split(' ');
     let method = first
         .next()
-        .ok_or_else(|| anyhow!("missing method"))?
+        .filter(|token| !token.is_empty() && token.bytes().all(is_http_token_byte))
+        .ok_or_else(|| anyhow!("invalid HTTP method"))?
         .to_owned();
     let target = first
         .next()
-        .ok_or_else(|| anyhow!("missing target"))?
+        .filter(|target| target.starts_with('/'))
+        .ok_or_else(|| anyhow!("invalid HTTP target"))?
         .to_owned();
+    let version = first
+        .next()
+        .ok_or_else(|| anyhow!("missing HTTP version"))?;
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") || first.next().is_some() {
+        bail!("invalid HTTP start line");
+    }
     let mut length = None;
     for line in lines {
         let (key, value) = line
             .split_once(':')
             .ok_or_else(|| anyhow!("invalid HTTP header"))?;
+        if key.is_empty() || !key.bytes().all(is_http_token_byte) {
+            bail!("invalid HTTP header name");
+        }
         if key.eq_ignore_ascii_case("transfer-encoding") {
             bail!("transfer encoding unsupported");
         }
         if key.eq_ignore_ascii_case("content-length") {
-            if length.is_some() {
-                bail!("duplicate content length");
+            let digits = value.trim();
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("invalid content length");
             }
-            length = Some(value.trim().parse::<usize>()?);
+            let parsed = digits
+                .parse::<usize>()
+                .map_err(|_| anyhow!("content length overflow"))?;
+            if let Some(existing) = length {
+                if existing != parsed {
+                    bail!("conflicting duplicate content length");
+                }
+            } else {
+                length = Some(parsed);
+            }
         }
     }
     let length = length.unwrap_or(0);
@@ -704,11 +747,14 @@ fn request(buffer: &mut Vec<u8>) -> Result<Option<Request>> {
         bail!("body too large");
     }
     let offset = end + 4;
-    if buffer.len() < offset + length {
+    let frame_end = offset
+        .checked_add(length)
+        .ok_or_else(|| anyhow!("frame size overflow"))?;
+    if buffer.len() < frame_end {
         return Ok(None);
     }
-    let body = buffer[offset..offset + length].to_vec();
-    buffer.drain(..offset + length);
+    let body = buffer[offset..frame_end].to_vec();
+    buffer.drain(..frame_end);
     Ok(Some(Request {
         method,
         target,
@@ -1235,4 +1281,53 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>, id: u64, verified: &mut bo
         *owner = None;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hap_http_parser_accepts_well_formed_requests_and_pipelined_frames() {
+        let mut buf =
+            b"GET /accessories HTTP/1.1\r\nHost: bridge.local\r\n\r\nPOST /identify HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+        let first = request(&mut buf).unwrap().unwrap();
+        assert_eq!(first.method, "GET");
+        assert_eq!(first.target, "/accessories");
+        assert!(first.body.is_empty());
+
+        let second = request(&mut buf).unwrap().unwrap();
+        assert_eq!(second.method, "POST");
+        assert_eq!(second.target, "/identify");
+        assert_eq!(second.body, b"{}");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn hap_http_parser_rejects_malformed_lengths_smuggling_and_oversized_frames() {
+        for invalid in [
+            "POST /pair-setup HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+            "POST /pair-setup HTTP/1.1\r\nContent-Length: +4\r\n\r\ntest",
+            "POST /pair-setup HTTP/1.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+            "POST /pair-setup HTTP/1.1\r\nContent-Length: 262145\r\n\r\n",
+            "POST /pair-setup HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\ntest",
+            "POST /pair-setup HTTP/1.1\r\nContent-Length : 2\r\n\r\n{}",
+            "POST /pair-setup HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "GET accessories HTTP/1.1\r\n\r\n",
+            "GET /accessories HTTP/2.0\r\n\r\n",
+        ] {
+            let mut buf = invalid.as_bytes().to_vec();
+            assert!(
+                request(&mut buf).is_err(),
+                "expected malformed frame to be rejected: {invalid:?}"
+            );
+        }
+
+        let mut oversized_headers = format!(
+            "GET /accessories HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(16385)
+        )
+        .into_bytes();
+        assert!(request(&mut oversized_headers).is_err());
+    }
 }

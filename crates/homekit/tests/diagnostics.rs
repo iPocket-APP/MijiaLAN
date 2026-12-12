@@ -231,3 +231,183 @@ fn failed_credential_reads_clear_probe_activity_and_do_not_retain_removed_device
     assert!(engine.refresh("removed").is_err());
     assert!(!engine.probe_diagnostics().contains_key("removed"));
 }
+
+#[test]
+fn upload_report_enforces_zero_privacy_schema_2_without_names_values_or_dids() {
+    let fixture = support::MiotDevice::start();
+    let store = Arc::new(Store::memory());
+    let secret_token = support::TOKEN;
+    store
+        .put(
+            Device {
+                did: "987654321".into(),
+                name: "日曜的主卧空气净化器".into(),
+                model: "zhimi.airpurifier.rma1".into(),
+                host: Ipv4Addr::LOCALHOST,
+                room: "主卧私密房间".into(),
+                port: fixture.port,
+                bridged: true,
+            },
+            &Token::parse(secret_token).unwrap(),
+        )
+        .unwrap();
+    store
+        .put(
+            Device {
+                did: "112233445".into(),
+                name: "未知实验设备".into(),
+                model: "custom.unknown.v1".into(),
+                host: Ipv4Addr::new(192, 168, 50, 88),
+                room: "书房".into(),
+                port: 54321,
+                bridged: false,
+            },
+            &Token::parse(secret_token).unwrap(),
+        )
+        .unwrap();
+
+    let engine = Arc::new(Engine::new(store, false));
+    fixture.phase.store(1, Ordering::SeqCst);
+    engine.refresh("987654321").unwrap();
+
+    let bridge = HomeKit::new(engine.clone());
+    bridge
+        .start_at(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), false)
+        .unwrap();
+
+    let app = ApplicationInfo {
+        version: "0.5.0".into(),
+        build: "18".into(),
+        os_version: "Version 15.4.1 (Build 24E263)".into(),
+    };
+    let payload =
+        diagnostics::upload_report(&engine, &bridge, &app, diagnostics::UploadPlatform::Windows);
+    bridge.stop();
+
+    assert_eq!(payload["schema"], 2);
+    assert_eq!(payload["platform"], "windows");
+    assert_eq!(payload["macOS"], "15.4.1");
+    assert_eq!(payload["app"], json!({"version": "0.5.0", "build": "18"}));
+    assert!(payload.get("recordedAt").is_none());
+    assert!(payload.get("language").is_none());
+
+    let devices = payload["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    let purifier = &devices[0];
+    assert_eq!(purifier["id"], "device-1");
+    assert_eq!(purifier["model"], "zhimi.airpurifier.rma1");
+    assert!(purifier.get("did").is_none());
+    assert!(purifier.get("name").is_none());
+    assert!(purifier.get("lastSeen").is_none());
+
+    let readings = purifier["readings"].as_array().unwrap();
+    assert!(!readings.is_empty());
+    for reading in readings {
+        assert!(
+            reading.get("value").is_none(),
+            "raw value must never be uploaded"
+        );
+        assert!(reading.get("updatedAt").is_none());
+        assert!(reading["valueKind"].as_str().is_some());
+    }
+    let failures = purifier["homeKitReadFailures"].as_array().unwrap();
+    assert!(!failures.is_empty());
+    for failure in failures {
+        assert!(failure.get("aid").is_none());
+        assert!(failure.get("iid").is_none());
+    }
+
+    let missing = payload["devicesWithoutSpecs"].as_array().unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0]["id"], "device-2");
+    assert_eq!(missing[0]["model"], "custom.unknown.v1");
+
+    let serialized = serde_json::to_string(&payload).unwrap();
+    for forbidden in [
+        secret_token,
+        "987654321",
+        "112233445",
+        "日曜的主卧空气净化器",
+        "未知实验设备",
+        "主卧私密房间",
+        "书房",
+        "192.168.50.88",
+        "127.0.0.1",
+        "24E263",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "upload payload leaked forbidden text: {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn upload_client_enforces_https_fixed_headers_and_parses_receipt_and_rate_limits() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    for rejected in [
+        "http://diagnostics.ipocket.xyz/api/v1/diagnostics",
+        "http://192.168.1.10:8787/api/v1/diagnostics",
+        "ftp://diagnostics.ipocket.xyz/api/v1/diagnostics",
+    ] {
+        let url = reqwest::Url::parse(rejected).unwrap();
+        assert_eq!(
+            diagnostics::validate_upload_endpoint(&url),
+            Err(diagnostics::UploadError::InsecureEndpoint)
+        );
+    }
+    for allowed in [
+        "https://diagnostics.ipocket.xyz/api/v1/diagnostics",
+        "http://127.0.0.1:8787/api/v1/diagnostics",
+        "http://localhost:8787/api/v1/diagnostics",
+    ] {
+        let url = reqwest::Url::parse(allowed).unwrap();
+        assert!(diagnostics::validate_upload_endpoint(&url).is_ok());
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = reqwest::Url::parse(&format!(
+        "http://{}/api/v1/diagnostics",
+        server.local_addr().unwrap()
+    ))
+    .unwrap();
+
+    let handle = std::thread::spawn(move || {
+        // First request: 201 Created with receipt
+        let (mut stream, _) = server.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+        assert!(raw.contains("user-agent: mijialan\r\n"));
+        assert!(raw.contains("accept-language: en\r\n"));
+        assert!(!raw.contains("cookie:"));
+        let body =
+            r#"{"code":"MJ-ABCD-2345","expiresAt":"2027-01-12T00:00:00Z","retentionDays":30}"#;
+        let reply = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+
+        // Second request: 429 Too Many Requests with Retry-After: 48
+        let (mut stream, _) = server.accept().unwrap();
+        let _ = stream.read(&mut buf).unwrap();
+        let body = r#"{"error":"rate limit exceeded"}"#;
+        let reply = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 48\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+
+    let receipt = diagnostics::send_upload_payload(b"{}", &endpoint).unwrap();
+    assert_eq!(receipt.code, "MJ-ABCD-2345");
+    assert_eq!(receipt.retention_days, Some(30));
+
+    let limited = diagnostics::send_upload_payload(b"{}", &endpoint).unwrap_err();
+    assert_eq!(limited, diagnostics::UploadError::RateLimited(Some(48)));
+
+    handle.join().unwrap();
+}

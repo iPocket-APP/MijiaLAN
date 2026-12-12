@@ -16,5 +16,5 @@ pub mod vacuum;
 pub use client::MiioClient;
 pub use engine::{DeviceState, Engine};
 pub use packet::{Error, Result, Token};
-pub use spec::{Property, Specification};
+pub use spec::{Property, PurifierMetric, PurifierReadings, Specification};
 pub use store::{Device, Store};

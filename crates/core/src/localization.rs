@@ -19,6 +19,13 @@ pub fn text(value: impl AsRef<str>) -> String {
     let translated = match value {
         "设备离线" => "Device offline",
         "暂无读数" => "No reading yet",
+        "尚无读数" => "No reading",
+        "温度" => "Temperature",
+        "湿度" => "Humidity",
+        "滤芯剩余" => "Filter remaining",
+        "米家登录已过期，用米家 App 扫码后继续导入" => {
+            "Your sign-in expired. Scan with Xiaomi Home to continue importing."
+        }
         "正在获取设备规格…" => "Loading device specification…",
         "设备未响应，请检查 IP、网络权限和设备电源" => {
             "No response. Check the IP address, network permissions and device power."
@@ -47,9 +54,18 @@ pub fn text(value: impl AsRef<str>) -> String {
         "退出时自动安装" => "Install Automatically on Quit",
         "导出诊断信息…" => "Export Diagnostics…",
         "导出诊断信息" => "Export Diagnostics",
+        "诊断报告" => "Diagnostic Report",
         "诊断信息" => "Diagnostics",
         "诊断" => "Diagnostics",
+        "发送诊断" => "Send Report",
+        "重新发送" => "Send Again",
+        "正在读取并发送…" => "Reading & sending…",
+        "复制诊断码" => "Copy Code",
+        "已复制" => "Copied",
+        "反馈问题时请附上该诊断码。" => "Include this code when reporting your issue.",
+        "发送失败：" => "Could not send:",
         "导出" => "Export",
+        "正在导出…" => "Exporting…",
         "用邮件发送" => "Send by Email",
         "在文件夹中显示" => "Show in Folder",
         "正在收集诊断信息…" => "Collecting diagnostics…",
@@ -57,6 +73,9 @@ pub fn text(value: impl AsRef<str>) -> String {
         "导出失败：" => "Could not export:",
         "反馈问题时可附上报告。包含设备名称、读数及配对阶段，已过滤凭据和网络地址。" => {
             "Attach the report to feedback. It includes device names, readings, and pairing stages. Credentials and network addresses are redacted."
+        }
+        "在线发送仅上传型号、属性状态与家庭错误码，不含自定义名称、实时读数值、凭据或网络地址。" => {
+            "Send Report uploads only models, property statuses, and Home error codes—never custom names, live values, credentials, or addresses."
         }
         "引导教程" => "Setup Guide",
         "返回引导教程" => "Back to Setup Guide",

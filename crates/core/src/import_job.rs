@@ -154,7 +154,27 @@ impl ImportJob {
         Ok(())
     }
 
+    fn forget_expired_login(&self, generation: u64, engine: &Engine) -> crate::Result<()> {
+        cloud::Session::forget(&engine.store.vault)?;
+        let mut state = self.0.lock().unwrap();
+        if state.generation == generation {
+            state.saved_region = None;
+            state.saved_revision += 1;
+        }
+        Ok(())
+    }
+
     fn start_with_default(self: &Arc<Self>, engine: Arc<Engine>, login: Login, bridged: bool) {
+        self.start_with_backend(engine, login, bridged, RealCloud);
+    }
+
+    fn start_with_backend<B: CloudBackend>(
+        self: &Arc<Self>,
+        engine: Arc<Engine>,
+        login: Login,
+        bridged: bool,
+        backend: B,
+    ) {
         if engine.is_demo() {
             self.0.lock().unwrap().progress =
                 Progress::Failed("请启动正式模式后扫码导入设备".into());
@@ -175,7 +195,6 @@ impl ImportJob {
         };
         let job = self.clone();
         std::thread::spawn(move || {
-            let is_saved = matches!(login, Login::Saved);
             let result = (|| -> crate::Result<(String, Option<cloud::Session>)> {
                 #[cfg(target_os = "linux")]
                 engine.store.vault.prepare_credentials().map_err(|error| {
@@ -189,43 +208,66 @@ impl ImportJob {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(crate::Error::Validation("导入已取消".into()));
                 }
-                let (mut session, offer_remember) = match login {
-                    Login::Saved => (
-                        cloud::Session::load(&engine.store.vault)?
-                            .ok_or(crate::Error::CloudSessionExpired)?,
-                        false,
-                    ),
+                let summarize = |report: &cloud::ImportReport| {
+                    if crate::localization::english() {
+                        format!(
+                            "Imported {} devices from {}; skipped {} without LAN credentials",
+                            report.imported,
+                            report.region,
+                            report.skipped.len()
+                        )
+                    } else {
+                        format!(
+                            "已从 {} 导入 {} 台设备，跳过 {} 台无局域网凭据的设备",
+                            report.region,
+                            report.imported,
+                            report.skipped.len()
+                        )
+                    }
+                };
+                let (region, offer_remember, renewing_login, try_other_regions) = match login {
+                    Login::Saved => {
+                        if let Some(saved) = cloud::Session::load(&engine.store.vault)? {
+                            let region = saved.region().to_owned();
+                            match backend.import(&saved, &engine, &cancel, bridged, false) {
+                                Ok(report) => return Ok((summarize(&report), None)),
+                                Err(crate::Error::CloudSessionExpired) => {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return Err(crate::Error::Validation("导入已取消".into()));
+                                    }
+                                    job.forget_expired_login(generation, &engine)?;
+                                    job.set(generation, Progress::Fetching);
+                                    (region, true, true, false)
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            job.forget_expired_login(generation, &engine)?;
+                            job.set(generation, Progress::Fetching);
+                            ("cn".to_owned(), true, true, true)
+                        }
+                    }
                     Login::Scan {
                         region,
                         offer_remember,
-                    } => {
-                        let ticket = cloud::start()?;
-                        if cancel.load(Ordering::Relaxed) {
-                            return Err(crate::Error::Validation("导入已取消".into()));
-                        }
-                        job.set(generation, Progress::Waiting(ticket.clone()));
-                        (cloud::wait(&ticket, &region, &cancel)?, offer_remember)
-                    }
+                    } => (region, offer_remember, false, true),
                 };
+
+                let mut ticket = backend.start()?;
+                ticket.renewing_login = renewing_login;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(crate::Error::Validation("导入已取消".into()));
+                }
+                job.set(generation, Progress::Waiting(ticket.clone()));
+                let mut session = backend.wait(&ticket, &region, &cancel)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(crate::Error::Validation("导入已取消".into()));
+                }
                 job.set(generation, Progress::Importing);
-                let report = session.import_with_default(&engine, &cancel, bridged, !is_saved)?;
+                let report =
+                    backend.import(&session, &engine, &cancel, bridged, try_other_regions)?;
                 session.set_region(report.region.clone());
-                let summary = if crate::localization::english() {
-                    format!(
-                        "Imported {} devices from {}; skipped {} without LAN credentials",
-                        report.imported,
-                        report.region,
-                        report.skipped.len()
-                    )
-                } else {
-                    format!(
-                        "已从 {} 导入 {} 台设备，跳过 {} 台无局域网凭据的设备",
-                        report.region,
-                        report.imported,
-                        report.skipped.len()
-                    )
-                };
-                Ok((summary, offer_remember.then_some(session)))
+                Ok((summarize(&report), offer_remember.then_some(session)))
             })();
             let mut state = job.0.lock().unwrap();
             if state.generation != generation {
@@ -236,18 +278,202 @@ impl ImportJob {
                     state.session_to_remember = session;
                     Progress::Done(text)
                 }
-                Err(crate::Error::CloudSessionExpired) if is_saved => {
-                    state.saved_region = None;
-                    state.saved_revision += 1;
-                    let error = crate::Error::CloudSessionExpired.to_string();
-                    let message = match cloud::Session::forget(&engine.store.vault) {
-                        Ok(()) => error,
-                        Err(storage) => format!("{error}\n{storage}"),
-                    };
-                    Progress::Failed(message)
-                }
                 Err(error) => Progress::Failed(error.to_string()),
             };
         });
+    }
+}
+
+trait CloudBackend: Send + 'static {
+    fn start(&self) -> crate::Result<cloud::Ticket>;
+    fn wait(
+        &self,
+        ticket: &cloud::Ticket,
+        region: &str,
+        cancelled: &AtomicBool,
+    ) -> crate::Result<cloud::Session>;
+    fn import(
+        &self,
+        session: &cloud::Session,
+        engine: &Engine,
+        cancelled: &AtomicBool,
+        bridged: bool,
+        try_other_regions: bool,
+    ) -> crate::Result<cloud::ImportReport>;
+}
+
+struct RealCloud;
+
+impl CloudBackend for RealCloud {
+    fn start(&self) -> crate::Result<cloud::Ticket> {
+        cloud::start()
+    }
+    fn wait(
+        &self,
+        ticket: &cloud::Ticket,
+        region: &str,
+        cancelled: &AtomicBool,
+    ) -> crate::Result<cloud::Session> {
+        cloud::wait(ticket, region, cancelled)
+    }
+    fn import(
+        &self,
+        session: &cloud::Session,
+        engine: &Engine,
+        cancelled: &AtomicBool,
+        bridged: bool,
+        try_other_regions: bool,
+    ) -> crate::Result<cloud::ImportReport> {
+        session.import_with_default(engine, cancelled, bridged, try_other_regions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::VecDeque, time::Duration};
+
+    #[derive(Clone)]
+    struct StubCloud {
+        imports: Arc<Mutex<VecDeque<crate::Result<cloud::ImportReport>>>>,
+        used_tokens: Arc<Mutex<Vec<(String, String, bool)>>>,
+        qr_requests: Arc<Mutex<usize>>,
+        on_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl CloudBackend for StubCloud {
+        fn start(&self) -> crate::Result<cloud::Ticket> {
+            *self.qr_requests.lock().unwrap() += 1;
+            Ok(cloud::Ticket {
+                login_url: "https://account.xiaomi.com/qr".into(),
+                poll_url: "https://account.xiaomi.com/lp".into(),
+                timeout: Duration::from_secs(60),
+                renewing_login: false,
+            })
+        }
+        fn wait(
+            &self,
+            ticket: &cloud::Ticket,
+            region: &str,
+            cancelled: &AtomicBool,
+        ) -> crate::Result<cloud::Session> {
+            assert!(ticket.renewing_login);
+            if let Some(hook) = &self.on_wait {
+                hook();
+            }
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(crate::Error::Validation("扫码导入已取消".into()));
+            }
+            Ok(cloud::Session::fixture(region, "scanned-token"))
+        }
+        fn import(
+            &self,
+            session: &cloud::Session,
+            _engine: &Engine,
+            _cancelled: &AtomicBool,
+            _bridged: bool,
+            try_other_regions: bool,
+        ) -> crate::Result<cloud::ImportReport> {
+            self.used_tokens.lock().unwrap().push((
+                session.service_token().to_owned(),
+                session.region().to_owned(),
+                try_other_regions,
+            ));
+            self.imports.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Ok(cloud::ImportReport {
+                    imported: 1,
+                    skipped: vec![],
+                    region: session.region().to_owned(),
+                })
+            })
+        }
+    }
+
+    fn wait_until_finished(job: &ImportJob) -> Option<std::result::Result<String, String>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Some(done) = job.take_finished() {
+                return Some(done);
+            }
+            if matches!(job.snapshot(), Progress::Idle) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("import job timed out");
+    }
+
+    #[test]
+    fn expired_saved_login_automatically_resumes_via_qr_without_losing_region() {
+        let store = Arc::new(crate::Store::memory());
+        cloud::Session::fixture("de", "remembered-token")
+            .remember(&store.vault)
+            .unwrap();
+        let engine = Arc::new(Engine::new(store, false));
+        let job = Arc::new(ImportJob::default());
+        job.load_remembered(&engine).unwrap();
+        assert_eq!(job.saved_region().as_deref(), Some("de"));
+
+        let backend = StubCloud {
+            imports: Arc::new(Mutex::new(VecDeque::from([
+                Err(crate::Error::Timeout),
+                Err(crate::Error::CloudSessionExpired),
+                Ok(cloud::ImportReport {
+                    imported: 2,
+                    skipped: vec![],
+                    region: "de".into(),
+                }),
+            ]))),
+            used_tokens: Arc::new(Mutex::new(Vec::new())),
+            qr_requests: Arc::new(Mutex::new(0)),
+            on_wait: None,
+        };
+
+        // A transient failure preserves the remembered login.
+        job.start_with_backend(engine.clone(), Login::Saved, true, backend.clone());
+        assert!(wait_until_finished(&job).unwrap().is_err());
+        assert_eq!(job.saved_region().as_deref(), Some("de"));
+        assert!(cloud::Session::load(&engine.store.vault).unwrap().is_some());
+        assert_eq!(*backend.qr_requests.lock().unwrap(), 0);
+
+        // An expired login clears the stale session, fetches one QR code, and finishes importing.
+        job.start_with_backend(engine.clone(), Login::Saved, true, backend.clone());
+        let outcome = wait_until_finished(&job).unwrap();
+        assert!(outcome.is_ok());
+        assert_eq!(*backend.qr_requests.lock().unwrap(), 1);
+        assert!(job.saved_region().is_none());
+        assert!(cloud::Session::load(&engine.store.vault).unwrap().is_none());
+        assert!(job.can_remember());
+        assert_eq!(
+            *backend.used_tokens.lock().unwrap(),
+            vec![
+                ("remembered-token".into(), "de".into(), false),
+                ("remembered-token".into(), "de".into(), false),
+                ("scanned-token".into(), "de".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejected_scanned_renewal_does_not_loop_into_another_qr() {
+        let store = Arc::new(crate::Store::memory());
+        cloud::Session::fixture("cn", "remembered-token")
+            .remember(&store.vault)
+            .unwrap();
+        let engine = Arc::new(Engine::new(store, false));
+        let job = Arc::new(ImportJob::default());
+        let backend = StubCloud {
+            imports: Arc::new(Mutex::new(VecDeque::from([
+                Err(crate::Error::CloudSessionExpired),
+                Err(crate::Error::CloudSessionExpired),
+            ]))),
+            used_tokens: Arc::new(Mutex::new(Vec::new())),
+            qr_requests: Arc::new(Mutex::new(0)),
+            on_wait: None,
+        };
+        job.start_with_backend(engine, Login::Saved, true, backend.clone());
+        assert!(wait_until_finished(&job).unwrap().is_err());
+        assert_eq!(*backend.qr_requests.lock().unwrap(), 1);
+        assert!(!job.can_remember());
     }
 }

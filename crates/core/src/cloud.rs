@@ -22,6 +22,7 @@ pub struct Ticket {
     pub login_url: String,
     pub poll_url: String,
     pub timeout: Duration,
+    pub renewing_login: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -103,6 +104,7 @@ pub fn start() -> Result<Ticket> {
         login_url,
         poll_url,
         timeout: Duration::from_secs(value["timeout"].as_u64().unwrap_or(300).clamp(1, 600)),
+        renewing_login: false,
     })
 }
 pub fn wait(ticket: &Ticket, region: &str, cancelled: &AtomicBool) -> Result<Session> {
@@ -286,6 +288,21 @@ fn signature(path: &str, fields: &[(String, String)], signed: &str) -> String {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn fixture(region: &str, token: &str) -> Self {
+        Self {
+            user_id: "fixture-user".into(),
+            ssecurity: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            service_token: token.into(),
+            region: region.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn service_token(&self) -> &str {
+        &self.service_token
+    }
+
     pub(crate) fn region(&self) -> &str {
         &self.region
     }
@@ -383,25 +400,24 @@ impl Session {
             .form(&fields)
             .send()
             .map_err(|_| Error::Response("无法获取小米设备列表".into()))?;
-        if matches!(response.status().as_u16(), 401 | 403) {
+        let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
             return Err(Error::CloudSessionExpired);
-        }
-        if !response.status().is_success() {
-            return Err(Error::Response(format!(
-                "小米云返回 HTTP {}",
-                response.status().as_u16()
-            )));
         }
         let text = response
             .text()
             .map_err(|_| Error::Response("无法读取云响应".into()))?;
-        let value: Value = if let Ok(value) = serde_json::from_str(&text) {
-            value
-        } else {
-            serde_json::from_slice(&rc4(&signed_key, &base64(&text)?)?)
-                .map_err(|_| Error::Response("无法解密云响应".into()))?
-        };
-        cloud_result(value)
+        if let Ok(plain) = serde_json::from_str::<Value>(&text)
+            && plain.is_object()
+        {
+            return cloud_result(plain, status);
+        }
+        if !(200..300).contains(&status) {
+            return Err(Error::Response(format!("小米云返回 HTTP {status}")));
+        }
+        let value: Value = serde_json::from_slice(&rc4(&signed_key, &base64(&text)?)?)
+            .map_err(|_| Error::Response("无法解密云响应".into()))?;
+        cloud_result(value, status)
     }
     pub fn import(&self, engine: &Engine, cancelled: &AtomicBool) -> Result<ImportReport> {
         self.import_with_default(engine, cancelled, true, true)
@@ -426,9 +442,16 @@ impl Session {
             let mut scoped = self.clone();
             scoped.region = region.into();
             let result = scoped.request("home/device_list",json!({"getVirtualModel":false,"getHuamiDevices":0,"get_split_device":false,"support_smart_home":true}))?;
-            let Some(list) = result["list"].as_array().filter(|l| !l.is_empty()) else {
-                continue;
+            let Some(list) = result["list"].as_array() else {
+                return Err(Error::Response(if crate::localization::english() {
+                    "Missing device list".into()
+                } else {
+                    "小米云响应缺少设备清单".into()
+                }));
             };
+            if list.is_empty() {
+                continue;
+            }
             let rooms = match scoped.request("v2/homeroom/gethome_merged",json!({"fg":true,"fetch_share":true,"fetch_share_dev":true,"limit":300,"app_ver":7})) {
                 Err(Error::CloudSessionExpired) => return Err(Error::CloudSessionExpired),
                 result => result.unwrap_or(Value::Null),
@@ -485,29 +508,32 @@ impl Session {
     }
 }
 
-fn cloud_result(value: Value) -> Result<Value> {
+fn cloud_result(value: Value, status: u16) -> Result<Value> {
     let code = value["code"].as_i64().unwrap_or_default();
-    if code == 0 {
-        return Ok(value["result"].clone());
-    }
     let message = value["message"]
         .as_str()
         .or_else(|| value["desc"].as_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
+    let lower = message.trim().to_ascii_lowercase();
+    // Xiaomi can return code 0 with SERVICETOKEN_EXPIRED, even on HTTP 426.
+    let mentions_login =
+        lower.contains("token") || lower.contains("session") || lower.contains("login");
+    let expired_login =
+        (mentions_login && lower.contains("expired")) || (status == 426 && lower == "expired");
     if matches!(code, 2 | 3)
-        || [
-            "auth err",
-            "servicetoken_expired",
-            "token expired",
-            "invalid signature",
-        ]
-        .iter()
-        .any(|reason| message.contains(reason))
+        || expired_login
+        || lower.contains("auth err")
+        || lower.contains("invalid signature")
     {
         return Err(Error::CloudSessionExpired);
     }
-    Err(Error::Response(format!("小米云返回错误 {code}")))
+    if code != 0 {
+        return Err(Error::Response(format!("小米云返回错误 {code}")));
+    }
+    if !(200..300).contains(&status) {
+        return Err(Error::Response(format!("小米云返回 HTTP {status}")));
+    }
+    Ok(value["result"].clone())
 }
 
 #[derive(Debug, Default)]
@@ -607,18 +633,29 @@ mod tests {
 
     #[test]
     fn cloud_errors_distinguish_expired_logins_from_other_failures() {
-        for response in [
-            json!({"code":3}),
-            json!({"code":42,"message":"ServiceToken_Expired"}),
+        for (status, response) in [
+            (200, json!({"code":3})),
+            (200, json!({"code":42,"message":"ServiceToken_Expired"})),
+            (200, json!({"code":0,"message":"SERVICETOKEN_EXPIRED"})),
+            (426, json!({"code":0,"message":"Service token has expired"})),
+            (426, json!({"code":0,"message":"expired"})),
+            (200, json!({"code":0,"message":"invalid signature"})),
         ] {
             assert!(matches!(
-                cloud_result(response),
+                cloud_result(response, status),
                 Err(Error::CloudSessionExpired)
             ));
         }
         assert!(matches!(
-            cloud_result(json!({"code":42,"message":"maintenance"})),
+            cloud_result(json!({"code":42,"message":"maintenance"}), 200),
             Err(Error::Response(_))
+        ));
+        assert!(matches!(
+            cloud_result(
+                json!({"code":0,"message":"upgrade required","result":{"list":[]}}),
+                426
+            ),
+            Err(Error::Response(message)) if message.contains("426")
         ));
     }
 }

@@ -48,6 +48,8 @@ struct Wizard {
     origin: String,
     deadline: Instant,
     auth: Mutex<Auth>,
+    next_upload: Mutex<Option<Instant>>,
+    uploading: AtomicBool,
     closed: AtomicBool,
     finished: Notify,
 }
@@ -131,6 +133,8 @@ pub(super) async fn run(
             code: Some(code.clone()),
             session: hex::encode(rand::random::<[u8; 24]>()),
         }),
+        next_upload: Mutex::new(None),
+        uploading: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         finished: Notify::new(),
     });
@@ -210,7 +214,10 @@ async fn guard(State(wizard): State<Arc<Wizard>>, request: Request, next: Next) 
     } else if path.starts_with("/api/") && path != "/api/unlock" && !wizard.authenticated(headers) {
         (StatusCode::UNAUTHORIZED, "请输入一次性设置码").into_response()
     } else {
-        let deadline = wizard.deadline.min(Instant::now() + Duration::from_secs(8));
+        let timeout_secs = if path == "/api/pairing" { 20 } else { 8 };
+        let deadline = wizard
+            .deadline
+            .min(Instant::now() + Duration::from_secs(timeout_secs));
         time::timeout_at(deadline, next.run(request))
             .await
             .unwrap_or_else(|_| (StatusCode::REQUEST_TIMEOUT, "请求超时，请重试").into_response())
@@ -354,6 +361,7 @@ enum PairingOperation {
     MarkAttempt,
     Record { result: HomeResult },
     Export,
+    Send,
 }
 
 async fn pairing(
@@ -388,6 +396,53 @@ async fn pairing(
             .await
             .map_err(storage_failure)?;
             return Ok(Json(report).into_response());
+        }
+        PairingOperation::Send => {
+            let now = Instant::now();
+            if let Some(until) = *wizard.next_upload.lock().unwrap()
+                && now < until
+            {
+                let remaining = (until - now).as_secs().max(1);
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("发送过于频繁，请 {remaining} 秒后再试"),
+                ));
+            }
+            if wizard.uploading.swap(true, Ordering::AcqRel) {
+                return Err((StatusCode::CONFLICT, "正在发送诊断报告，请稍候".into()));
+            }
+            let target = wizard.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                diagnostics::upload(
+                    &target.service.engine,
+                    &target.service.bridge,
+                    &diagnostics::ApplicationInfo::default(),
+                    diagnostics::UploadPlatform::Nas,
+                    None,
+                )
+            })
+            .await;
+            wizard.uploading.store(false, Ordering::Release);
+            let result = outcome.map_err(storage_failure)?;
+            return match result {
+                Ok(receipt) => {
+                    *wizard.next_upload.lock().unwrap() =
+                        Some(Instant::now() + diagnostics::UPLOAD_COOLDOWN);
+                    Ok(Json(receipt).into_response())
+                }
+                Err(diagnostics::UploadError::RateLimited(retry_after)) => {
+                    let secs = retry_after
+                        .unwrap_or(diagnostics::UPLOAD_COOLDOWN.as_secs())
+                        .clamp(1, 3600);
+                    *wizard.next_upload.lock().unwrap() =
+                        Some(Instant::now() + Duration::from_secs(secs));
+                    Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        diagnostics::UploadError::RateLimited(retry_after).to_string(),
+                    ))
+                }
+                Err(error) => Err((StatusCode::BAD_GATEWAY, error.to_string())),
+            };
         }
     }
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -511,6 +566,8 @@ mod tests {
                 code: Some("fixture-code".into()),
                 session: "fixture-session".into(),
             }),
+            next_upload: Mutex::new(None),
+            uploading: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             finished: Notify::new(),
         })

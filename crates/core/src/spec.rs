@@ -1,7 +1,11 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Choice {
@@ -70,6 +74,23 @@ impl Property {
             crate::localization::english(),
         )
     }
+    /// Locale-independent English technical label for privacy-minimized diagnostic uploads.
+    pub fn english_label(&self) -> &str {
+        if let Some(title) = &self.title {
+            let label = title.get(true);
+            if !label.is_empty() {
+                return label;
+            }
+        }
+        let label = Self::label_for(
+            &self.service,
+            &self.name,
+            &self.description,
+            &self.description_en,
+            true,
+        );
+        if label.is_empty() { "Property" } else { label }
+    }
     pub(crate) fn label_for<'a>(
         service: &str,
         name: &str,
@@ -91,10 +112,13 @@ impl Property {
                 "color-temperature" => "Color Temperature",
                 "speed-level" => "Fan speed",
                 "fan-level" => "Fan level",
+                "temperature" => "Temperature",
                 "pm2.5-density" => "PM2.5",
                 "relative-humidity" => "Humidity",
                 "target-temperature" => "Target temperature",
                 "physical-controls-locked" => "Child lock",
+                "filter-life-level" => "Filter life",
+                "filter-left-time" => "Filter remaining time",
                 _ => description_en,
             };
         }
@@ -116,6 +140,7 @@ impl Property {
             "physical-controls-locked" => "童锁",
             "indicator-light" => "指示灯",
             "filter-life-level" => "滤芯寿命",
+            "filter-left-time" => "滤芯剩余时间",
             "air-quality" => "空气质量",
             _ => description,
         }
@@ -215,6 +240,132 @@ impl Property {
             other => other,
         };
         format!("{text}{unit}")
+    }
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self.format.as_str(),
+            "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "int"
+                | "float"
+        )
+    }
+    pub fn display_unit(&self, english: bool) -> String {
+        match self.unit.as_str() {
+            "percentage" | "%" => "%".into(),
+            "celsius" | "°C" | "℃" => "℃".into(),
+            "kelvin" | "K" => "K".into(),
+            "micrograms-per-cubic-meter" | "μg/m3" | "ug/m3" | "µg/m³" => " µg/m³".into(),
+            "days" | "day" => if english { " d" } else { " 天" }.into(),
+            "hours" | "hour" => if english { " h" } else { " 小时" }.into(),
+            "minutes" | "minute" => if english { " min" } else { " 分钟" }.into(),
+            "seconds" | "second" => if english { " s" } else { " 秒" }.into(),
+            "none" | "" => String::new(),
+            other if other.starts_with(' ') => other.into(),
+            other => format!(" {other}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PurifierMetric {
+    pub value: Option<f64>,
+    pub unit: String,
+}
+
+impl PurifierMetric {
+    pub fn number(&self) -> Option<String> {
+        self.value.map(format_metric_number)
+    }
+
+    pub fn formatted(&self) -> Option<String> {
+        self.number().map(|number| format!("{number}{}", self.unit))
+    }
+}
+
+fn format_metric_number(value: f64) -> String {
+    if value.fract().abs() < 0.001 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.1}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PurifierReadings {
+    pub particulate: Option<PurifierMetric>,
+    pub temperature: Option<PurifierMetric>,
+    pub humidity: Option<PurifierMetric>,
+    pub filter_life: Option<PurifierMetric>,
+    pub filter_time: Option<PurifierMetric>,
+}
+
+impl PurifierReadings {
+    pub fn from_state(state: &crate::DeviceState) -> Option<Self> {
+        Self::from_state_for_locale(state, crate::localization::english())
+    }
+
+    pub fn from_state_for_locale(state: &crate::DeviceState, english: bool) -> Option<Self> {
+        if !state.online || state.spec.kind != "air-purifier" {
+            return None;
+        }
+        let metric = |service: &str, name: &str| -> Option<PurifierMetric> {
+            let property =
+                state.spec.properties.iter().find(|p| {
+                    p.service == service && p.name == name && p.readable && p.is_numeric()
+                })?;
+            let key = property.key();
+            let value = if state.errors.contains_key(&key) {
+                None
+            } else {
+                state
+                    .values
+                    .get(&key)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+            };
+            Some(PurifierMetric {
+                value,
+                unit: property.display_unit(english),
+            })
+        };
+        let readings = Self {
+            particulate: metric("environment", "pm2.5-density"),
+            temperature: metric("environment", "temperature"),
+            humidity: metric("environment", "relative-humidity"),
+            filter_life: metric("filter", "filter-life-level"),
+            filter_time: metric("filter", "filter-left-time"),
+        };
+        (readings.has_environment() || readings.has_filter()).then_some(readings)
+    }
+
+    pub fn has_environment(&self) -> bool {
+        self.particulate.is_some() || self.temperature.is_some() || self.humidity.is_some()
+    }
+
+    pub fn has_filter(&self) -> bool {
+        self.filter_life.is_some() || self.filter_time.is_some()
+    }
+
+    pub fn filter_text(&self) -> Option<String> {
+        let parts: Vec<_> = [
+            self.filter_life
+                .as_ref()
+                .and_then(PurifierMetric::formatted),
+            self.filter_time
+                .as_ref()
+                .and_then(PurifierMetric::formatted),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 
@@ -532,32 +683,143 @@ impl Specification {
     }
 }
 
+fn resolve_model_type(http: &reqwest::blocking::Client, model: &str) -> Result<String> {
+    static TYPE_INDEX: OnceLock<Mutex<Option<BTreeMap<String, String>>>> = OnceLock::new();
+    let index_mutex = TYPE_INDEX.get_or_init(|| Mutex::new(None));
+    let mut cached = index_mutex.lock().unwrap();
+    if cached.is_none() {
+        let instances: Value = http
+            .get("https://miot-spec.org/miot-spec-v2/instances?status=all")
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(|e| Error::Spec(e.to_string()))?;
+        let mut best: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for item in instances["instances"].as_array().into_iter().flatten() {
+            let (Some(item_model), Some(item_type)) =
+                (item["model"].as_str(), item["type"].as_str())
+            else {
+                continue;
+            };
+            let version = item["version"].as_u64().unwrap_or(0);
+            match best.get(item_model) {
+                Some((prev, _)) if *prev >= version => {}
+                _ => {
+                    best.insert(item_model.to_owned(), (version, item_type.to_owned()));
+                }
+            }
+        }
+        if !best.is_empty() {
+            *cached = Some(best.into_iter().map(|(m, (_, t))| (m, t)).collect());
+        }
+    }
+    cached
+        .as_ref()
+        .and_then(|map| map.get(model).cloned())
+        .ok_or_else(|| Error::Spec(format!("{model} 暂无 MIoT 规格")))
+}
+
 pub fn fetch(model: &str) -> Result<String> {
     let http = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| Error::Spec(e.to_string()))?;
-    let instances: Value = http
-        .get("https://miot-spec.org/miot-spec-v2/instances?status=all")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
-        .map_err(|e| Error::Spec(e.to_string()))?;
-    let kind = instances["instances"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|i| i["model"].as_str() == Some(model))
-        .max_by_key(|i| i["version"].as_u64().unwrap_or(0))
-        .and_then(|i| i["type"].as_str())
-        .ok_or_else(|| Error::Spec(format!("{model} 暂无 MIoT 规格")))?;
+    let kind = resolve_model_type(&http, model)?;
     let text = http
         .get("https://miot-spec.org/miot-spec-v2/instance")
-        .query(&[("type", kind)])
+        .query(&[("type", kind.as_str())])
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.text())
         .map_err(|e| Error::Spec(e.to_string()))?;
+    let document: Value =
+        serde_json::from_str(&text).map_err(|_| Error::Spec("无法解析设备规格".into()))?;
+    if document["type"].as_str() != Some(kind.as_str()) {
+        return Err(Error::Spec("下载的设备规格类型不匹配".into()));
+    }
     Specification::parse(&text)?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Device, DeviceState};
+    use serde_json::json;
+    use std::net::Ipv4Addr;
+
+    fn purifier_state() -> DeviceState {
+        let model = "zhimi.airpurifier.rma1";
+        let text = Specification::bundled(model).unwrap();
+        let spec = Specification::for_model(model, text).unwrap();
+        DeviceState {
+            device: Device {
+                did: "purifier".into(),
+                name: "Purifier".into(),
+                model: model.into(),
+                host: Ipv4Addr::new(192, 0, 2, 2),
+                room: "Bedroom".into(),
+                port: crate::packet::PORT,
+                bridged: true,
+            },
+            spec,
+            values: BTreeMap::new(),
+            errors: BTreeMap::new(),
+            online: true,
+            error: None,
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn purifier_readings_appear_on_standby_and_while_running() {
+        for on in [false, true] {
+            let mut state = purifier_state();
+            state.values.extend([
+                ("2.1".into(), json!(on)),
+                ("3.4".into(), json!(0)),
+                ("3.7".into(), json!(23.4)),
+                ("3.1".into(), json!(52)),
+                ("4.1".into(), json!(76)),
+                ("4.4".into(), json!(137)),
+                ("4.3".into(), json!(44)),
+            ]);
+            let en = PurifierReadings::from_state_for_locale(&state, true).unwrap();
+            assert_eq!(
+                en.particulate.as_ref().unwrap().formatted().as_deref(),
+                Some("0 µg/m³")
+            );
+            assert_eq!(en.temperature.as_ref().unwrap().value, Some(23.4));
+            assert_eq!(en.temperature.as_ref().unwrap().unit, "℃");
+            assert_eq!(
+                en.humidity.as_ref().unwrap().formatted().as_deref(),
+                Some("52%")
+            );
+            assert_eq!(en.filter_text().as_deref(), Some("76% · 137 d"));
+
+            let zh = PurifierReadings::from_state_for_locale(&state, false).unwrap();
+            assert_eq!(zh.filter_text().as_deref(), Some("76% · 137 天"));
+        }
+    }
+
+    #[test]
+    fn failed_or_offline_purifier_readings_never_show_stale_values() {
+        let mut state = purifier_state();
+        state.values.extend([
+            ("3.4".into(), json!(12)),
+            ("4.1".into(), json!(76)),
+            ("4.4".into(), json!(0)),
+        ]);
+        state.errors.insert("3.4".into(), "设备返回 -4003".into());
+        state.errors.insert("4.1".into(), "read failed".into());
+
+        let en = PurifierReadings::from_state_for_locale(&state, true).unwrap();
+        assert_eq!(en.particulate.as_ref().unwrap().value, None);
+        assert_eq!(en.temperature.as_ref().unwrap().value, None);
+        assert_eq!(en.filter_life.as_ref().unwrap().value, None);
+        assert_eq!(en.filter_text().as_deref(), Some("0 d"));
+
+        state.online = false;
+        assert!(PurifierReadings::from_state_for_locale(&state, true).is_none());
+    }
 }

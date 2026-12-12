@@ -13,6 +13,9 @@ pub fn load(path: &str) -> Option<&'static [u8]> {
         "windows/icons/cooking-pot.svg" => Some(include_bytes!(
             "../../../resources/windows/icons/cooking-pot.svg"
         )),
+        "windows/icons/droplet.svg" => Some(include_bytes!(
+            "../../../resources/windows/icons/droplet.svg"
+        )),
         "windows/icons/fan.svg" => Some(include_bytes!("../../../resources/windows/icons/fan.svg")),
         "windows/icons/hard-drive.svg" => Some(include_bytes!(
             "../../../resources/windows/icons/hard-drive.svg"
@@ -44,6 +47,9 @@ pub fn load(path: &str) -> Option<&'static [u8]> {
         "windows/icons/server.svg" => Some(include_bytes!(
             "../../../resources/windows/icons/server.svg"
         )),
+        "windows/icons/thermometer.svg" => Some(include_bytes!(
+            "../../../resources/windows/icons/thermometer.svg"
+        )),
         "windows/icons/wifi-off.svg" => Some(include_bytes!(
             "../../../resources/windows/icons/wifi-off.svg"
         )),
@@ -73,6 +79,8 @@ pub fn symbol_path(name: &str) -> String {
         "wifi.slash" => "windows/icons/wifi-off.svg",
         "arrow.clockwise" => "windows/icons/refresh-cw.svg",
         "externaldrive" => "windows/icons/hard-drive.svg",
+        "thermometer" => "windows/icons/thermometer.svg",
+        "drop" => "windows/icons/droplet.svg",
         "chevron.left" => "icons/chevron-left.svg",
         "chevron.right" => "icons/chevron-right.svg",
         "chevron.down" => "icons/chevron-down.svg",

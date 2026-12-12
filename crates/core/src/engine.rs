@@ -196,11 +196,30 @@ impl Engine {
         }
         let engine = Self::new(store, true);
         for state in engine.states.write().unwrap().values_mut() {
-            if state.device.did != "02" && state.device.did != "06" {
+            if state.device.did != "02" && state.device.did != "03" && state.device.did != "06" {
                 state.error = Some(Error::Timeout.to_string());
                 continue;
             }
             state.online = true;
+            if state.device.did == "03" {
+                state.values.extend([
+                    ("2.1".into(), json!(false)),
+                    ("2.2".into(), json!(0)),
+                    ("2.4".into(), json!(1)),
+                    ("3.1".into(), json!(52)),
+                    ("3.4".into(), json!(8)),
+                    ("3.7".into(), json!(23.4)),
+                    ("4.1".into(), json!(76)),
+                    ("4.3".into(), json!(44)),
+                    ("4.4".into(), json!(137)),
+                    ("6.1".into(), json!(true)),
+                    ("8.1".into(), json!(false)),
+                    ("9.1".into(), json!(0)),
+                    ("9.2".into(), json!(14)),
+                    ("13.2".into(), json!(1)),
+                ]);
+                continue;
+            }
             for property in &state.spec.properties {
                 let value = if property.format == "bool" {
                     json!(property.name == "on")
@@ -490,12 +509,24 @@ impl Engine {
         // an old failed read can publish after a successful command/recovery.
         let mut client = client.lock().unwrap();
         let result = (|| {
-            let spec = self
+            let spec = match self
                 .state(did)
                 .map(|s| s.spec)
                 .filter(|s| !s.properties.is_empty())
-                .map(Ok)
-                .unwrap_or_else(|| self.load_spec(&device.model, true))?;
+            {
+                Some(existing) => existing,
+                None => {
+                    let loaded = self.load_spec(&device.model, true)?;
+                    if let Some(current) = self.states.write().unwrap().get_mut(did)
+                        && current.device.model == device.model
+                        && current.spec.properties.is_empty()
+                    {
+                        current.spec = loaded.clone();
+                        current.revision += 1;
+                    }
+                    loaded
+                }
+            };
             let profile = Profile::for_model(&device.model);
             let mut errors = BTreeMap::new();
             let values = if let Some(profile) = profile {
@@ -972,6 +1003,22 @@ impl Engine {
             }
         });
     }
+    /// Queues an immediate poll for every configured device, resetting exponential backoff after wake/network recovery.
+    pub fn schedule_immediate_probes(&self) {
+        let dids: Vec<_> = self
+            .store
+            .config()
+            .devices
+            .into_iter()
+            .map(|device| device.did)
+            .collect();
+        for did in &dids {
+            if let Some(client) = self.clients.lock().unwrap().get(did).cloned() {
+                client.lock().unwrap().reset_read_backoff();
+            }
+        }
+        self.probe_requests.lock().unwrap().extend(dids);
+    }
     pub fn start_polling(self: &Arc<Self>) -> Poller {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if !self.demo {
@@ -982,10 +1029,23 @@ impl Engine {
                 let mut active: HashMap<String, std::thread::JoinHandle<bool>> = HashMap::new();
                 let mut discovery: Option<std::thread::JoinHandle<()>> = None;
                 let mut discovery_due = Instant::now() + Duration::from_secs(30);
+                let mut last_wall = SystemTime::now();
+                let mut last_tick = Instant::now();
                 while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     let Some(engine) = engine.upgrade() else {
                         break;
                     };
+                    let now_wall = SystemTime::now();
+                    let wall_jump = now_wall.duration_since(last_wall).unwrap_or_default()
+                        > Duration::from_secs(15);
+                    let tick_jump = last_tick.elapsed() > Duration::from_secs(15);
+                    last_wall = now_wall;
+                    last_tick = Instant::now();
+                    if wall_jump || tick_jump {
+                        // System resumed from sleep: reset exponential backoff and trigger LAN rediscovery.
+                        engine.schedule_immediate_probes();
+                        discovery_due = Instant::now();
+                    }
                     let completed: Vec<_> = active
                         .iter()
                         .filter(|(_, task)| task.is_finished())

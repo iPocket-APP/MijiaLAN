@@ -952,6 +952,9 @@ impl Dashboard {
         } else if state.spec.properties.is_empty() {
             content = content.child(div().child(t("正在获取设备规格…")));
         }
+        if let Some(readings) = mijialan_core::PurifierReadings::from_state(&state) {
+            content = content.child(self.purifier_readings_card(&readings, cx));
+        }
         for p in &state.spec.properties {
             if p.readable || p.writable {
                 content = content.child(self.property(&state, p, window, cx));
@@ -1016,6 +1019,123 @@ impl Dashboard {
                 ),
         );
         content.into_any_element()
+    }
+    fn purifier_readings_card(&self, readings: &mijialan_core::PurifierReadings, cx: &App) -> Div {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_xl()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().accent);
+        if readings.has_environment() {
+            let mut env = div().flex().items_center().gap_6();
+            if let Some(pm) = &readings.particulate {
+                env = env.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("PM2.5"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_3xl()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(pm.number().unwrap_or_else(|| "—".into())),
+                                )
+                                .when(pm.value.is_some(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(pm.unit.trim().to_owned()),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            if readings.temperature.is_some() || readings.humidity.is_some() {
+                let mut side = div().flex_1().flex().flex_col().gap_2();
+                if let Some(temperature) = &readings.temperature {
+                    side = side.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t("温度")),
+                            )
+                            .child(temperature.formatted().unwrap_or_else(|| "—".into())),
+                    );
+                }
+                if let Some(humidity) = &readings.humidity {
+                    side = side.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t("湿度")),
+                            )
+                            .child(humidity.formatted().unwrap_or_else(|| "—".into())),
+                    );
+                }
+                env = env.child(side);
+            }
+            card = card.child(env);
+        }
+        if readings.has_filter() {
+            let mut row = div().flex().items_center().justify_between().gap_3().child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t("滤芯剩余")),
+            );
+            let mut right = div().flex().items_center().gap_2();
+            if let Some(percent) = readings
+                .filter_life
+                .as_ref()
+                .filter(|m| m.unit == "%")
+                .and_then(|m| m.value)
+            {
+                let ratio = (percent / 100.).clamp(0., 1.) as f32;
+                right = right.child(
+                    div()
+                        .w(px(56.))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(cx.theme().border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio))
+                                .rounded_full()
+                                .bg(rgb(0x22a693)),
+                        ),
+                );
+            }
+            right = right.child(readings.filter_text().unwrap_or_else(|| "—".into()));
+            row = row.child(right);
+            card = card.child(row);
+        }
+        card
     }
     fn add_page(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -1567,20 +1687,106 @@ impl Dashboard {
                     .text_sm()
                     .child(cx.global::<crate::diagnostics::Diagnostics>().subtitle()),
             )
+            .when_some(
+                match cx
+                    .global::<crate::diagnostics::Diagnostics>()
+                    .upload_state()
+                {
+                    crate::diagnostics::UploadState::Sent(receipt) => Some(Ok(receipt.code)),
+                    crate::diagnostics::UploadState::Failed(err) => Some(Err(err)),
+                    _ => None,
+                },
+                |view, status| match status {
+                    Ok(code) => view.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_sm()
+                            .child(format!(
+                                "{}{code}",
+                                if mijialan_core::localization::english() {
+                                    "Sent · Code "
+                                } else {
+                                    "已发送 · 诊断码 "
+                                }
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t("反馈问题时请附上该诊断码。")),
+                            ),
+                    ),
+                    Err(message) => view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(format!("{} {message}", t("发送失败："))),
+                    ),
+                },
+            )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
+                    .when_some(
+                        match cx
+                            .global::<crate::diagnostics::Diagnostics>()
+                            .upload_state()
+                        {
+                            crate::diagnostics::UploadState::Sent(receipt) => Some(receipt.code),
+                            _ => None,
+                        },
+                        |row, code| {
+                            let copied = cx
+                                .global::<crate::diagnostics::Diagnostics>()
+                                .copied_code()
+                                .as_deref()
+                                == Some(code.as_str());
+                            row.child(
+                                Button::new("desktop-copy-diagnostic-code")
+                                    .primary()
+                                    .label(t(if copied {
+                                        "已复制"
+                                    } else {
+                                        "复制诊断码"
+                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        crate::diagnostics::copy_code(code.clone(), cx)
+                                    }),
+                            )
+                        },
+                    )
+                    .child({
+                        let diag = cx.global::<crate::diagnostics::Diagnostics>();
+                        let sending = diag.sending();
+                        let sent_before = matches!(
+                            diag.upload_state(),
+                            crate::diagnostics::UploadState::Sent(_)
+                        );
+                        let label = if sending {
+                            t("正在读取并发送…")
+                        } else {
+                            diag.send_button_label()
+                        };
+                        Button::new("desktop-send-diagnostics")
+                            .when(!sent_before, |b| b.primary())
+                            .label(label)
+                            .disabled(!diag.can_send() || self.engine.is_demo())
+                            .on_click(|_, _, cx| crate::diagnostics::send(cx))
+                    })
                     .child(
                         Button::new("desktop-export-diagnostics")
                             .label(t("导出诊断信息"))
-                            .disabled(cx.global::<crate::diagnostics::Diagnostics>().collecting())
+                            .disabled(cx.global::<crate::diagnostics::Diagnostics>().busy())
                             .on_click(|_, _, cx| crate::diagnostics::export(cx, false)),
                     )
                     .child(
                         Button::new("desktop-email-diagnostics")
                             .label(t("用邮件发送"))
-                            .disabled(cx.global::<crate::diagnostics::Diagnostics>().collecting())
+                            .disabled(cx.global::<crate::diagnostics::Diagnostics>().busy())
                             .on_click(|_, _, cx| crate::diagnostics::export(cx, true)),
                     )
                     .when(
@@ -1758,7 +1964,11 @@ impl Render for Dashboard {
                 self.qr_counter += 1;
                 self.qr = self.assets.qr(&ticket.login_url, self.qr_counter);
                 if self.page == Page::Login {
-                    self.status = "用米家 App 扫描二维码，并在手机上确认".into();
+                    self.status = if ticket.renewing_login {
+                        "米家登录已过期，用米家 App 扫码后继续导入".into()
+                    } else {
+                        "用米家 App 扫描二维码，并在手机上确认".into()
+                    };
                 }
             }
             mijialan_core::import_job::Progress::Fetching => {

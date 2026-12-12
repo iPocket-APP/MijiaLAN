@@ -211,6 +211,16 @@ fn power_value(state: &DeviceState) -> Option<bool> {
 }
 fn issue(state: &DeviceState) -> (String, String, bool) {
     let raw = state.error.as_deref().unwrap_or_default();
+    if state.spec.properties.is_empty() && (raw.contains("规格") || raw.contains("MIoT")) {
+        return (
+            l("缺少设备规格", "Device Specification Missing"),
+            l(
+                "连接互联网后点「重试」，即可重新获取此型号的控制项。",
+                "Connect to the internet and choose Retry to fetch the controls for this model.",
+            ),
+            true,
+        );
+    }
     if raw.contains("Token") || raw.contains("凭据") || raw.contains("校验") {
         return (
             l("需要重新导入", "Re-import Required"),
@@ -663,6 +673,10 @@ impl Dashboard {
             );
         }
         let text = match progress {
+            mijialan_core::import_job::Progress::Waiting(ticket) if ticket.renewing_login => l(
+                "米家登录已过期，用米家 App 扫码后继续导入",
+                "Your sign-in expired. Scan with Xiaomi Home to continue importing.",
+            ),
             mijialan_core::import_job::Progress::Waiting(_) => {
                 l("等待手机确认…", "Waiting for phone confirmation…")
             }
@@ -1592,6 +1606,9 @@ impl Dashboard {
         if !state.online {
             content = content.child(self.compact_offline_card(&state, false, cx));
         }
+        if let Some(readings) = mijialan_core::PurifierReadings::from_state(&state) {
+            content = content.child(self.compact_purifier_readings(&readings, p));
+        }
         let mut excluded = BTreeSet::new();
         if let Some(power) = primary_power(&state) {
             excluded.insert(power.key());
@@ -2055,6 +2072,122 @@ impl Dashboard {
                     })))));
         }
         content.into_any_element()
+    }
+    fn compact_purifier_readings(
+        &self,
+        readings: &mijialan_core::PurifierReadings,
+        p: Palette,
+    ) -> Div {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .bg(p.subtle);
+        if readings.has_environment() {
+            let mut row = div().flex().items_center().gap(px(12.));
+            if let Some(pm) = &readings.particulate {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(label("PM2.5", 11., p.secondary))
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(4.))
+                                .child(
+                                    label(
+                                        pm.number().unwrap_or_else(|| "—".into()),
+                                        29.,
+                                        p.primary,
+                                    )
+                                    .font_weight(FontWeight::MEDIUM),
+                                )
+                                .when(pm.value.is_some(), |line| {
+                                    line.child(label(pm.unit.trim().to_owned(), 11., p.secondary))
+                                }),
+                        ),
+                );
+            }
+            if readings.temperature.is_some() || readings.humidity.is_some() {
+                if readings.particulate.is_some() {
+                    row = row.child(div().w(px(0.5)).h(px(38.)).flex_shrink_0().bg(p.line));
+                }
+                let mut side = div().flex_1().flex().flex_col().gap(px(6.));
+                if let Some(temperature) = &readings.temperature {
+                    side = side.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(self.compact_icon("thermometer", 12., p.secondary))
+                            .child(label(l("温度", "Temperature"), 12., p.secondary).flex_1())
+                            .child(label(
+                                temperature.formatted().unwrap_or_else(|| "—".into()),
+                                12.,
+                                p.primary,
+                            )),
+                    );
+                }
+                if let Some(humidity) = &readings.humidity {
+                    side = side.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(self.compact_icon("drop", 12., p.secondary))
+                            .child(label(l("湿度", "Humidity"), 12., p.secondary).flex_1())
+                            .child(label(
+                                humidity.formatted().unwrap_or_else(|| "—".into()),
+                                12.,
+                                p.primary,
+                            )),
+                    );
+                }
+                row = row.child(side);
+            }
+            card = card.child(row);
+        }
+        if readings.has_filter() {
+            if readings.has_environment() {
+                card = card.child(divider(p));
+            }
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(label(l("滤芯剩余", "Filter remaining"), 12., p.secondary).flex_1());
+            if let Some(percent) = readings
+                .filter_life
+                .as_ref()
+                .filter(|m| m.unit == "%")
+                .and_then(|m| m.value)
+            {
+                let ratio = (percent / 100.).clamp(0., 1.) as f32;
+                row = row.child(
+                    div()
+                        .w(px(40.))
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(p.icon)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(ratio)).rounded_full().bg(p.blue)),
+                );
+            }
+            row = row.child(label(
+                readings.filter_text().unwrap_or_else(|| "—".into()),
+                12.,
+                p.primary,
+            ));
+            card = card.child(row);
+        }
+        card
     }
     fn compact_set_bridged(&mut self, did: &str, bridged: bool, cx: &mut Context<Self>) {
         self.change_home_selection(did.into(), None, bridged, cx);
@@ -3357,11 +3490,14 @@ impl Dashboard {
         );
         let diagnostics = cx.global::<crate::diagnostics::Diagnostics>();
         let collecting = diagnostics.collecting();
-        let exported = matches!(
-            diagnostics.state(),
-            crate::diagnostics::ExportState::Exported(_)
-        );
-        let subtitle = diagnostics.subtitle();
+        let sending = diagnostics.sending();
+        let busy_diagnostics = diagnostics.busy();
+        let can_send = diagnostics.can_send() && !self.engine.is_demo();
+        let send_label = diagnostics.send_button_label();
+        let upload_state = diagnostics.upload_state();
+        let copied_code = diagnostics.copied_code();
+        let export_state = diagnostics.state();
+        let exported = matches!(export_state, crate::diagnostics::ExportState::Exported(_));
         body = body.child(divider(p)).child(
             section(l("诊断", "Diagnostics"), p).child(
                 group(p).child(
@@ -3378,14 +3514,215 @@ impl Dashboard {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(5.))
+                                .gap(px(6.))
                                 .child(label(
-                                    l("导出诊断信息", "Export Diagnostics"),
+                                    l("诊断报告", "Diagnostic Report"),
                                     13.,
                                     p.primary,
                                 ))
-                                .child(label(subtitle, 11., p.secondary))
-                                .when(!collecting, |column| {
+                                .child(label(
+                                    l(
+                                        "在线发送仅上传型号、属性状态与家庭错误码，不含自定义名称、实时读数值、凭据或网络地址。",
+                                        "Send Report uploads only models, property statuses, and Home error codes—never custom names, live values, credentials, or addresses.",
+                                    ),
+                                    11.,
+                                    p.secondary,
+                                ))
+                                .when_some(
+                                    match &upload_state {
+                                        crate::diagnostics::UploadState::Sent(receipt) => {
+                                            Some(Ok(receipt.code.clone()))
+                                        }
+                                        crate::diagnostics::UploadState::Failed(message) => {
+                                            Some(Err(message.clone()))
+                                        }
+                                        _ => None,
+                                    },
+                                    |column, outcome| match outcome {
+                                        Ok(code) => column.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.))
+                                                                .rounded_full()
+                                                                .bg(rgb(0x30d158)),
+                                                        )
+                                                        .child(label(
+                                                            l("已发送 · 诊断码", "Sent · Code"),
+                                                            11.,
+                                                            p.secondary,
+                                                        ))
+                                                        .child(
+                                                            label(code, 11., p.primary)
+                                                                .font_family("Menlo")
+                                                                .font_weight(FontWeight::SEMIBOLD),
+                                                        ),
+                                                )
+                                                .child(label(
+                                                    l(
+                                                        "反馈问题时请附上该诊断码。",
+                                                        "Include this code when reporting your issue.",
+                                                    ),
+                                                    10.5,
+                                                    p.secondary,
+                                                )),
+                                        ),
+                                        Err(message) => column.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(rgb(0xff9f0a)),
+                                                )
+                                                .child(label(
+                                                    format!(
+                                                        "{}{message}",
+                                                        l("发送失败：", "Could not send: ")
+                                                    ),
+                                                    11.,
+                                                    p.secondary,
+                                                )),
+                                        ),
+                                    },
+                                )
+                                .when_some(
+                                    match &export_state {
+                                        crate::diagnostics::ExportState::Exported(path) => Some(Ok(
+                                            path.file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                                .into_owned(),
+                                        )),
+                                        crate::diagnostics::ExportState::Failed(message) => {
+                                            Some(Err(message.clone()))
+                                        }
+                                        _ => None,
+                                    },
+                                    |column, outcome| match outcome {
+                                        Ok(file_name) => column.child(label(
+                                            format!("{} {file_name}", l("已保存", "Saved")),
+                                            11.,
+                                            p.secondary,
+                                        )),
+                                        Err(message) => column.child(label(
+                                            format!(
+                                                "{} {message}",
+                                                l("导出失败：", "Could not export:")
+                                            ),
+                                            11.,
+                                            rgb(0xff9f0a).into(),
+                                        )),
+                                    },
+                                )
+                                .child({
+                                    let mut actions =
+                                        div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(2.));
+                                    match &upload_state {
+                                        crate::diagnostics::UploadState::Sending => {
+                                            actions = actions.child(label(
+                                                l("正在读取并发送…", "Reading & sending…"),
+                                                11.,
+                                                p.secondary,
+                                            ));
+                                        }
+                                        crate::diagnostics::UploadState::Sent(receipt) => {
+                                            let code = receipt.code.clone();
+                                            let is_copied =
+                                                copied_code.as_deref() == Some(code.as_str());
+                                            actions = actions
+                                                .child(
+                                                    self.compact_button(
+                                                        "copy-diagnostic-code",
+                                                        if is_copied {
+                                                            l("已复制", "Copied")
+                                                        } else {
+                                                            l("复制诊断码", "Copy Code")
+                                                        },
+                                                        p,
+                                                        true,
+                                                    )
+                                                    .h(px(22.))
+                                                    .on_click(move |_, _, cx| {
+                                                        crate::diagnostics::copy_code(
+                                                            code.clone(),
+                                                            cx,
+                                                        )
+                                                    }),
+                                                )
+                                                .child(
+                                                    self.compact_button(
+                                                        "send-diagnostics-again",
+                                                        send_label,
+                                                        p,
+                                                        false,
+                                                    )
+                                                    .h(px(22.))
+                                                    .when(!can_send, |b| b.opacity(0.45))
+                                                    .when(can_send, |b| {
+                                                        b.on_click(|_, _, cx| {
+                                                            crate::diagnostics::send(cx)
+                                                        })
+                                                    }),
+                                                );
+                                        }
+                                        crate::diagnostics::UploadState::Idle
+                                        | crate::diagnostics::UploadState::Failed(_) => {
+                                            actions = actions.child(
+                                                self.compact_button(
+                                                    "send-diagnostics",
+                                                    send_label,
+                                                    p,
+                                                    true,
+                                                )
+                                                .h(px(22.))
+                                                .when(!can_send, |b| b.opacity(0.45))
+                                                .when(can_send, |b| {
+                                                    b.on_click(|_, _, cx| {
+                                                        crate::diagnostics::send(cx)
+                                                    })
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    if collecting {
+                                        actions = actions.child(label(
+                                            l("正在导出…", "Exporting…"),
+                                            11.,
+                                            p.secondary,
+                                        ));
+                                    } else {
+                                        actions = actions.child(
+                                            self.compact_button(
+                                                "export-diagnostics",
+                                                l("导出", "Export"),
+                                                p,
+                                                false,
+                                            )
+                                            .h(px(22.))
+                                            .when(busy_diagnostics, |button| button.opacity(0.45))
+                                            .when(!busy_diagnostics, |button| {
+                                                button.on_click(|_, _, cx| {
+                                                    crate::diagnostics::export(cx, false)
+                                                })
+                                            }),
+                                        );
+                                    }
+                                    actions
+                                })
+                                .when(!sending && !collecting, |column| {
                                     column.child(
                                         div()
                                             .flex()
@@ -3419,18 +3756,6 @@ impl Dashboard {
                                             ),
                                     )
                                 }),
-                        )
-                        .child(
-                            self.compact_button(
-                                "export-diagnostics",
-                                l("导出", "Export"),
-                                p,
-                                false,
-                            )
-                            .when(collecting, |button| button.opacity(0.5))
-                            .when(!collecting, |button| {
-                                button.on_click(|_, _, cx| crate::diagnostics::export(cx, false))
-                            }),
                         ),
                 ),
             ),

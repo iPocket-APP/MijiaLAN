@@ -764,21 +764,34 @@ fn build_states(engine: &Engine, layout: &mut Layout, states: Vec<DeviceState>) 
         .filter(|d| d.bridged)
         .map(|d| d.did.as_str())
         .collect();
-    for state in states
+    let mut visible: Vec<_> = states
         .iter()
         .filter(|s| included.contains(s.device.did.as_str()))
-    {
+        .collect();
+    visible.sort_by_key(|s| !layout.aids.contains_key(&s.device.did));
+    for state in visible {
         if database.accessories.len() > MAX_BRIDGED_DEVICES {
             break;
         }
-        let mut builder = plan_device(state, layout, &config.homekit_names);
-        if let Some(excluded) = config.homekit_excluded_services.get(&state.device.did) {
-            builder.exclude_services(excluded);
-        }
-        if builder.services.len() == 1 {
-            continue;
-        }
-        if builder.omitted_services > 0 {
+        let mut candidate_layout = layout.clone();
+        let (aid, services, bindings, names, omitted_services) = {
+            let mut builder = plan_device(state, &mut candidate_layout, &config.homekit_names);
+            if let Some(excluded) = config.homekit_excluded_services.get(&state.device.did) {
+                builder.exclude_services(excluded);
+            }
+            if builder.services.len() == 1 {
+                continue;
+            }
+            (
+                builder.aid,
+                builder.services,
+                builder.bindings,
+                builder.names,
+                builder.omitted_services,
+            )
+        };
+        *layout = candidate_layout;
+        if omitted_services > 0 {
             database.warnings.push(if mijialan_core::localization::english() {
                 format!("Some extra Home controls for {} exceed the bridge limit; use the client for those controls.", state.device.name)
             } else {
@@ -787,9 +800,9 @@ fn build_states(engine: &Engine, layout: &mut Layout, states: Vec<DeviceState>) 
         }
         database
             .accessories
-            .push(json!({"aid":builder.aid,"services":builder.services}));
-        database.bindings.extend(builder.bindings);
-        database.names.extend(builder.names);
+            .push(json!({"aid":aid,"services":services}));
+        database.bindings.extend(bindings);
+        database.names.extend(names);
     }
     database
 }
