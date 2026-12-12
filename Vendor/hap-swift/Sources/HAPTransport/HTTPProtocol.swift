@@ -44,8 +44,62 @@ public enum HTTPProtocol {
 
     public static let hapJSON = "application/hap+json"
     public static let pairingTLV8 = "application/pairing+tlv8"
+    /// Maximum accepted HTTP request body size (matches HAPConnectionContext's buffer cap).
+    public static let maxBodyLength = 64 * 1024
+
+    public enum RequestFrameStatus: Equatable, Sendable {
+        case incomplete
+        case complete(Int)
+        case invalid
+    }
 
     // MARK: - Parse Request
+
+    /// Inspects whether `data` starts with an incomplete, complete, or malformed HTTP/1.1 request.
+    /// Rejects negative, non-numeric, conflicting, or oversized `Content-Length` headers instead of trapping or buffering unbounded input.
+    public static func inspectRequest(
+        in data: Data,
+        maxBodyLength: Int = HTTPProtocol.maxBodyLength,
+        maxRequestLength: Int? = nil
+    ) -> RequestFrameStatus {
+        let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let separatorRange = data.range(of: crlfcrlf) else { return .incomplete }
+
+        let headerSection = data[data.startIndex ..< separatorRange.lowerBound]
+        guard let headerString = String(data: headerSection, encoding: .utf8) else { return .invalid }
+
+        let lines = headerString.components(separatedBy: "\r\n")
+        guard let firstLine = lines.first, firstLine.split(separator: " ", maxSplits: 2).count >= 2 else {
+            return .invalid
+        }
+
+        var contentLength: Int? = nil
+        for line in lines.dropFirst() {
+            guard !line.isEmpty else { break }
+            guard let colonIndex = line.firstIndex(of: ":") else { return .invalid }
+            let name = line[..<colonIndex].trimmingCharacters(in: .whitespaces)
+            guard name.lowercased() == "content-length" else { continue }
+            let value = line[line.index(after: colonIndex)...].trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty,
+                  value.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let length = Int(value),
+                  length >= 0,
+                  length <= maxBodyLength else {
+                return .invalid
+            }
+            if let existing = contentLength, existing != length {
+                return .invalid
+            }
+            contentLength = length
+        }
+
+        let headerLength = separatorRange.upperBound - data.startIndex
+        let bodyLength = contentLength ?? 0
+        let (total, overflow) = headerLength.addingReportingOverflow(bodyLength)
+        guard !overflow, total >= headerLength else { return .invalid }
+        if let maxRequestLength, total > maxRequestLength { return .invalid }
+        return data.count >= total ? .complete(total) : .incomplete
+    }
 
     /// Parses an HTTP/1.1 request from raw bytes.
     ///
@@ -55,6 +109,8 @@ public enum HTTPProtocol {
     /// payloads that are NOT valid UTF-8. Converting them through a String would
     /// corrupt or silently drop bytes and cause iOS to time out waiting for M4/M6.
     public static func parseRequest(from data: Data) -> HTTPRequest? {
+        guard case .complete = inspectRequest(in: data) else { return nil }
+
         // Locate the header/body boundary.
         let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
         guard let separatorRange = data.range(of: crlfcrlf) else { return nil }
@@ -82,7 +138,7 @@ public enum HTTPProtocol {
                 let name = String(lines[i][..<colonIndex]).trimmingCharacters(in: .whitespaces)
                 let value = String(lines[i][lines[i].index(after: colonIndex)...]).trimmingCharacters(in: .whitespaces)
                 headers.append((name: name, value: value))
-                if name.lowercased() == "content-length", let length = Int(value) {
+                if name.lowercased() == "content-length", let length = Int(value), length >= 0 {
                     contentLength = length
                 }
             }
@@ -95,7 +151,7 @@ public enum HTTPProtocol {
         let body: Data
         if let expectedLength = contentLength {
             // Require exactly Content-Length bytes — return nil if incomplete.
-            guard availableBody.count >= expectedLength else { return nil }
+            guard expectedLength <= Self.maxBodyLength, availableBody.count >= expectedLength else { return nil }
             body = Data(availableBody.prefix(expectedLength))
         } else {
             body = Data(availableBody)
@@ -105,24 +161,13 @@ public enum HTTPProtocol {
     }
 
     /// Byte length of the first complete request in `data` (headers plus `Content-Length` body bytes), or nil
-    /// while more bytes are needed. Over an encrypted session a request larger than one HAP frame (1024 plaintext
-    /// bytes) arrives in pieces; the caller keeps the decrypted bytes until this returns a length.
+    /// while more bytes are needed or when headers are invalid. Over an encrypted session a request larger than
+    /// one HAP frame (1024 plaintext bytes) arrives in pieces; the caller keeps the decrypted bytes until complete.
     public static func requestLength(in data: Data) -> Int? {
-        let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
-        guard let separatorRange = data.range(of: crlfcrlf) else { return nil }
-        let headerLength = separatorRange.upperBound - data.startIndex
-        var bodyLength = 0
-        if let headerString = String(data: data[data.startIndex ..< separatorRange.lowerBound], encoding: .utf8) {
-            for line in headerString.components(separatedBy: "\r\n").dropFirst() {
-                guard let colonIndex = line.firstIndex(of: ":"),
-                      line[..<colonIndex].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" else {
-                    continue
-                }
-                bodyLength = max(0, Int(line[line.index(after: colonIndex)...].trimmingCharacters(in: .whitespaces)) ?? 0)
-            }
+        if case .complete(let total) = inspectRequest(in: data) {
+            return total
         }
-        let total = headerLength + bodyLength
-        return data.count >= total ? total : nil
+        return nil
     }
 
     // MARK: - Serialize Response

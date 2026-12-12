@@ -1,0 +1,420 @@
+import type {
+	DiagnosticReportDetailRow,
+	DiagnosticReportSummaryRow,
+} from "./store.ts";
+import type { DiagnosticReportPayload } from "./validation.ts";
+
+function formatOsLabel(raw: string): string {
+	return /^(?:Windows|Linux|NAS)\b/i.test(raw) ? raw : `macOS ${raw}`;
+}
+
+export function escapeHtml(value: string | number | boolean | null | undefined): string {
+	return String(value ?? "")
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&#39;");
+}
+
+const BASE_STYLES = `
+:root {
+	color-scheme: light dark;
+	--bg: #f5f5f7;
+	--card: #ffffff;
+	--border: rgba(0, 0, 0, 0.09);
+	--fg: #1d1d1f;
+	--muted: #6e6e73;
+	--accent: #0071e3;
+	--ok-bg: rgba(40, 167, 69, 0.14);
+	--ok-fg: #1e7e34;
+	--warn-bg: rgba(255, 149, 0, 0.16);
+	--warn-fg: #b25e00;
+	--err-bg: rgba(255, 59, 48, 0.14);
+	--err-fg: #c5221f;
+	--code-bg: rgba(127, 127, 127, 0.12);
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #121214;
+		--card: #1c1c1e;
+		--border: rgba(255, 255, 255, 0.11);
+		--fg: #f5f5f7;
+		--muted: #98989d;
+		--accent: #2997ff;
+		--ok-bg: rgba(48, 209, 88, 0.16);
+		--ok-fg: #30d158;
+		--warn-bg: rgba(255, 159, 10, 0.18);
+		--warn-fg: #ff9f0a;
+		--err-bg: rgba(255, 69, 58, 0.18);
+		--err-fg: #ff6961;
+		--code-bg: rgba(255, 255, 255, 0.09);
+	}
+}
+* { box-sizing: border-box; }
+body {
+	margin: 0;
+	padding: 24px 16px 48px;
+	background: var(--bg);
+	color: var(--fg);
+	font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+}
+.container { max-width: 1080px; margin: 0 auto; }
+.header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 18px;
+}
+h1 { font-size: 20px; font-weight: 650; margin: 0; }
+h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
+.card {
+	background: var(--card);
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	padding: 16px;
+	margin-bottom: 14px;
+}
+.muted { color: var(--muted); font-size: 12.5px; }
+.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
+.badge {
+	display: inline-block;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 11.5px;
+	font-weight: 600;
+	background: var(--code-bg);
+}
+.badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
+.badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
+.badge-err { background: var(--err-bg); color: var(--err-fg); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+input[type="text"], input[type="password"] {
+	background: var(--bg);
+	color: var(--fg);
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	padding: 7px 11px;
+	font-size: 13px;
+}
+button, .btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	background: var(--accent);
+	color: #fff;
+	border: none;
+	border-radius: 8px;
+	padding: 7px 13px;
+	font-size: 13px;
+	font-weight: 550;
+	cursor: pointer;
+	text-decoration: none;
+}
+button.secondary, .btn.secondary {
+	background: var(--code-bg);
+	color: var(--fg);
+}
+button.danger {
+	background: var(--err-bg);
+	color: var(--err-fg);
+}
+table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 13px;
+}
+th, td {
+	text-align: left;
+	padding: 9px 10px;
+	border-bottom: 1px solid var(--border);
+	vertical-align: top;
+}
+th { color: var(--muted); font-weight: 550; font-size: 12px; }
+tr:last-child td { border-bottom: none; }
+.grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+	gap: 10px;
+}
+.kv-label { color: var(--muted); font-size: 11.5px; }
+.kv-val { font-weight: 550; margin-top: 2px; word-break: break-word; }
+pre {
+	background: var(--bg);
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	padding: 12px;
+	overflow-x: auto;
+	font-size: 12px;
+	margin: 8px 0 0;
+}
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+`;
+
+function layout(title: string, bodyHtml: string): string {
+	return `<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(title)} · MijiaLAN Diagnostics</title>
+<style>${BASE_STYLES}</style>
+</head>
+<body>
+<div class="container">
+${bodyHtml}
+</div>
+</body>
+</html>`;
+}
+
+export function renderLoginPage(errorMessage?: string): string {
+	const errHtml = errorMessage
+		? `<p class="badge badge-err" style="display:block;padding:8px 12px;border-radius:8px;margin-bottom:12px;">${escapeHtml(errorMessage)}</p>`
+		: "";
+	return layout(
+		"管理员登录",
+		`<div class="card" style="max-width:400px;margin:56px auto;">
+			<h1 style="margin-bottom:6px;">MijiaLAN 诊断管理</h1>
+			<p class="muted" style="margin-top:0;margin-bottom:16px;">仅接收用户手动发送的零隐私技术元数据（不含设备名称、实时读数、ID 或网络地址）。</p>
+			${errHtml}
+			<form method="post" action="/admin/login" style="display:flex;flex-direction:column;gap:10px;">
+				<input type="password" name="token" placeholder="输入 ADMIN_TOKEN" autocomplete="current-password" required autofocus>
+				<button type="submit">进入诊断台</button>
+			</form>
+		</div>`,
+	);
+}
+
+export function renderDashboardPage(
+	rows: DiagnosticReportSummaryRow[],
+	query: string,
+): string {
+	const tableRows =
+		rows.length === 0
+			? `<tr><td colspan="6" class="muted" style="text-align:center;padding:28px;">暂无匹配的诊断报告</td></tr>`
+			: rows
+					.map((r) => {
+						const pairedBadge = r.paired
+							? `<span class="badge badge-ok">已配对</span>`
+							: `<span class="badge badge-warn">未配对</span>`;
+						const offlineBadge =
+							r.offline_count > 0
+								? `<span class="badge badge-warn">${r.offline_count} 离线</span>`
+								: "";
+						const failBadge =
+							r.failure_count > 0
+								? `<span class="badge badge-err">${r.failure_count} 感叹号</span>`
+								: "";
+						const missingBadge =
+							r.missing_spec_count > 0
+								? `<span class="badge badge-warn">${r.missing_spec_count} 缺规格</span>`
+								: "";
+						return `<tr>
+							<td class="mono"><a href="/admin/reports/${encodeURIComponent(r.code)}"><strong>${escapeHtml(r.code)}</strong></a></td>
+							<td class="mono muted">${escapeHtml(r.day)}</td>
+							<td>${escapeHtml(r.app_version)} (${escapeHtml(r.build)})<div class="muted">${escapeHtml(formatOsLabel(r.macos))}</div></td>
+							<td>${pairedBadge} <span class="muted">${escapeHtml(r.bridge_status)}</span></td>
+							<td>
+								<span class="badge">${r.device_count} 台</span>
+								${offlineBadge} ${failBadge} ${missingBadge}
+							</td>
+							<td class="mono muted">${escapeHtml(r.models_summary || "—")}</td>
+						</tr>`;
+					})
+					.join("\n");
+
+	return layout(
+		"诊断报告列表",
+		`<div class="header">
+			<div>
+				<h1>MijiaLAN 诊断台</h1>
+				<div class="muted">零隐私模式：不含设备自定义名称、房间、实时读数值、DID 或网络地址 · 到期自动物理删除</div>
+			</div>
+			<div class="toolbar">
+				<form method="get" action="/admin" class="toolbar">
+					<input type="text" name="q" value="${escapeHtml(query)}" placeholder="搜索诊断码 MJ-... 或型号" style="min-width:230px;">
+					<button type="submit" class="secondary">查询</button>
+					${query ? `<a class="btn secondary" href="/admin">清除</a>` : ""}
+				</form>
+				<form method="post" action="/admin/logout">
+					<button type="submit" class="secondary">退出</button>
+				</form>
+			</div>
+		</div>
+		<div class="card" style="padding:6px 12px;">
+			<table>
+				<thead>
+					<tr>
+						<th>诊断码</th>
+						<th>接收日期 (UTC)</th>
+						<th>客户端环境</th>
+						<th>家庭桥接</th>
+						<th>设备状态</th>
+						<th>主要型号</th>
+					</tr>
+				</thead>
+				<tbody>${tableRows}</tbody>
+			</table>
+		</div>`,
+	);
+}
+
+export function renderReportDetailPage(
+	row: DiagnosticReportDetailRow,
+	payload: DiagnosticReportPayload,
+): string {
+	const allFailures = payload.devices.flatMap((d) =>
+		d.homeKitReadFailures.map((f) => ({ device: d, failure: f })),
+	);
+
+	const failuresSection =
+		allFailures.length > 0
+			? `<div class="card">
+				<h2>HomeKit 读取失败项（家庭 App 感叹号来源 · ${allFailures.length} 项）</h2>
+				<table>
+					<thead>
+						<tr><th>序号</th><th>型号</th><th>Service</th><th>Characteristic</th><th>Source</th><th>HAP Status</th></tr>
+					</thead>
+					<tbody>
+						${allFailures
+							.map(
+								({ device, failure }) => `<tr>
+									<td class="mono">${escapeHtml(device.id)}</td>
+									<td class="mono"><strong>${escapeHtml(device.model)}</strong></td>
+									<td class="mono">${escapeHtml(failure.service)}</td>
+									<td class="mono">${escapeHtml(failure.characteristic)}</td>
+									<td class="mono">${escapeHtml(failure.source)}</td>
+									<td class="mono"><span class="badge badge-err">${failure.status}</span></td>
+								</tr>`,
+							)
+							.join("\n")}
+					</tbody>
+				</table>
+			</div>`
+			: "";
+
+	const missingSpecsSection =
+		payload.devicesWithoutSpecs.length > 0
+			? `<div class="card">
+				<h2>缺少本地规格的设备（${payload.devicesWithoutSpecs.length} 台）</h2>
+				<table>
+					<thead>
+						<tr><th>序号</th><th>型号</th><th>Spec URN</th></tr>
+					</thead>
+					<tbody>
+						${payload.devicesWithoutSpecs
+							.map(
+								(d) => `<tr>
+									<td class="mono">${escapeHtml(d.id)}</td>
+									<td class="mono"><strong>${escapeHtml(d.model)}</strong></td>
+									<td class="mono muted">${escapeHtml(d.specType || "—")}</td>
+								</tr>`,
+							)
+							.join("\n")}
+					</tbody>
+				</table>
+			</div>`
+			: "";
+
+	const devicesHtml =
+		payload.devices.length === 0
+			? `<div class="card muted">报告中没有已加载规格的设备快照。</div>`
+			: payload.devices
+					.map((d) => {
+						const healthClass =
+							d.health === "online" ? "badge-ok" : "badge-warn";
+						const readingErrorCount = d.readings.filter(
+							(r) => Boolean(r.error) || (r.code !== undefined && r.code !== 0),
+						).length;
+						const readingsRows =
+							d.readings.length === 0
+								? `<tr><td colspan="5" class="muted">无可读属性</td></tr>`
+								: d.readings
+										.map((r) => {
+											const kindLabel =
+												r.valueKind && r.valueKind !== "none"
+													? `<span class="badge badge-ok">${escapeHtml(r.valueKind)}</span>`
+													: `<span class="muted">none</span>`;
+											return `<tr>
+												<td class="mono">${escapeHtml(r.id)}</td>
+												<td>${escapeHtml(r.name || "—")}</td>
+												<td class="mono">${kindLabel}</td>
+												<td class="mono">${r.code !== undefined ? (r.code === 0 ? "0" : `<span class="badge badge-err">${r.code}</span>`) : "—"}</td>
+												<td class="muted">${escapeHtml(r.error ?? "")}</td>
+											</tr>`;
+										})
+										.join("\n");
+
+						const shouldOpen =
+							d.homeKitReadFailures.length > 0 || readingErrorCount > 0;
+
+						return `<div class="card">
+							<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:8px;">
+								<div>
+									<strong class="mono">${escapeHtml(d.model)}</strong>
+									<span class="mono muted"> · ${escapeHtml(d.id)}</span>
+								</div>
+								<div class="toolbar">
+									<span class="badge ${healthClass}">${escapeHtml(d.health)}</span>
+									<span class="badge">${d.homeKitSupported ? (d.homeIncluded ? "已加入家庭" : "家庭已隐藏") : "无家庭映射"}</span>
+									${readingErrorCount > 0 ? `<span class="badge badge-err">${readingErrorCount} 项属性异常</span>` : ""}
+									${d.retryFailures ? `<span class="badge badge-warn">重试失败 ${d.retryFailures} 次</span>` : ""}
+								</div>
+							</div>
+							<div class="muted mono" style="margin-bottom:6px;">Spec: ${escapeHtml(d.specType ?? "—")}</div>
+							${d.lastError ? `<div class="badge badge-err" style="margin-bottom:8px;">最近错误：${escapeHtml(d.lastError)}</div>` : ""}
+							<details${shouldOpen ? " open" : ""}>
+								<summary class="muted" style="cursor:pointer;">查看属性读取状态（${d.readings.length} 项 · 不采集具体数值）</summary>
+								<table style="margin-top:6px;">
+									<thead><tr><th>ID</th><th>Spec 属性</th><th>读取类型</th><th>状态码</th><th>错误说明</th></tr></thead>
+									<tbody>${readingsRows}</tbody>
+								</table>
+							</details>
+						</div>`;
+					})
+					.join("\n");
+
+	const prettyJson = JSON.stringify(payload, null, 2);
+
+	return layout(
+		row.code,
+		`<div class="header">
+			<div>
+				<div class="muted"><a href="/admin">← 返回诊断列表</a></div>
+				<h1 class="mono" style="margin-top:4px;">${escapeHtml(row.code)}</h1>
+			</div>
+			<div class="toolbar">
+				<a class="btn secondary" href="/admin/reports/${encodeURIComponent(row.code)}/raw.json">下载 JSON</a>
+				<form method="post" action="/admin/reports/${encodeURIComponent(row.code)}/delete">
+					<button type="submit" class="danger">删除此报告</button>
+				</form>
+			</div>
+		</div>
+
+		<div class="card">
+			<div class="grid">
+				<div><div class="kv-label">App 版本</div><div class="kv-val">${escapeHtml(row.app_version)} (${escapeHtml(row.build)})</div></div>
+				<div><div class="kv-label">系统平台</div><div class="kv-val">${escapeHtml(formatOsLabel(row.macos))}</div></div>
+				<div><div class="kv-label">桥接状态</div><div class="kv-val">${escapeHtml(row.bridge_status)} · ${row.paired ? "已配对" : "未配对"}（${row.accessories} 个配件）</div></div>
+				<div><div class="kv-label">保持唤醒</div><div class="kv-val">${payload.keepsMacAwake ? "开启" : "关闭"}</div></div>
+				<div><div class="kv-label">接收日期 (UTC)</div><div class="kv-val mono">${escapeHtml(row.day)}</div></div>
+				<div><div class="kv-label">到期销毁日期 (UTC)</div><div class="kv-val mono">${escapeHtml(row.expires_at.slice(0, 10))}</div></div>
+			</div>
+		</div>
+
+		${failuresSection}
+		${missingSpecsSection}
+		${devicesHtml}
+
+		<div class="card">
+			<details>
+				<summary style="cursor:pointer;font-weight:600;">查看完整原始 JSON</summary>
+				<pre class="mono">${escapeHtml(prettyJson)}</pre>
+			</details>
+		</div>`,
+	);
+}

@@ -145,17 +145,64 @@ private actor HAPConnectionContext {
                     logger.error("Connection \(connectionID): no complete request in \(pendingPlaintext.count) decrypted bytes, closing connection")
                     return .requestTooLarge
                 }
-                while let length = HTTPProtocol.requestLength(in: pendingPlaintext) {
-                    let requestData = Data(pendingPlaintext.prefix(length))
-                    pendingPlaintext.removeFirst(length)
+                loop: while true {
+                    switch HTTPProtocol.inspectRequest(in: pendingPlaintext, maxRequestLength: Self.maxPendingPlaintext) {
+                    case .invalid:
+                        logger.debug("Connection \(connectionID): malformed decrypted HTTP request header, closing connection")
+                        return .invalidRequest
+                    case .incomplete:
+                        break loop
+                    case .complete(let length):
+                        let requestData = Data(pendingPlaintext.prefix(length))
+                        pendingPlaintext.removeFirst(length)
+                        guard let request = HTTPProtocol.parseRequest(from: requestData) else {
+                            logger.debug("Connection \(connectionID): failed to parse decrypted request (\(requestData.count) bytes plaintext)")
+                            return .invalidRequest
+                        }
+
+                        let diagnosticRequest = trace.receive(request)
+                        trace.buffering(buffer.count + pendingPlaintext.count)
+                        let started = MonotonicClock.now
+                        let response: HTTPResponse
+                        do {
+                            response = try await charProtocol.handleRequest(request)
+                        } catch {
+                            logger.error("Connection \(connectionID): request handler error: \(error)")
+                            response = HTTPProtocol.errorResponse(status: 500, message: "Internal Server Error")
+                        }
+
+                        let responseData = HTTPProtocol.serializeResponse(response)
+                        if let diagnosticRequest { trace.response(diagnosticRequest, response) }
+                        logger.debug("Connection \(connectionID): response \(response.statusCode), \(response.body.count) body bytes after \(started.duration(to: .now))")
+                        do {
+                            try await session.encryptAndSend(responseData) { [send] in send($0, diagnosticRequest) }
+                        } catch {
+                            logger.error("Connection \(connectionID): response encryption failed: \(error)")
+                            return .responseEncryptionFailed
+                        }
+                    }
+                }
+                if !pendingPlaintext.isEmpty {
+                    logger.debug("Connection \(connectionID): request incomplete (\(pendingPlaintext.count) bytes so far), waiting for the next frame")
+                }
+
+            } else {
+                // --- Plaintext phase (pair-setup / pair-verify) ---
+                switch HTTPProtocol.inspectRequest(in: buffer, maxRequestLength: Self.maxPendingPlaintext) {
+                case .invalid:
+                    logger.debug("Connection \(connectionID): malformed plaintext HTTP request header, closing connection")
+                    return .invalidRequest
+                case .incomplete:
+                    break
+                case .complete(let length):
+                    let requestData = Data(buffer.prefix(length))
                     guard let request = HTTPProtocol.parseRequest(from: requestData) else {
-                        logger.debug("Connection \(connectionID): failed to parse decrypted request (\(requestData.count) bytes plaintext)")
                         return .invalidRequest
                     }
+                    buffer.removeFirst(length)
 
                     let diagnosticRequest = trace.receive(request)
-                    trace.buffering(buffer.count + pendingPlaintext.count)
-                    let started = MonotonicClock.now
+                    trace.buffering(pendingPlaintext.count)
                     let response: HTTPResponse
                     do {
                         response = try await charProtocol.handleRequest(request)
@@ -166,54 +213,21 @@ private actor HAPConnectionContext {
 
                     let responseData = HTTPProtocol.serializeResponse(response)
                     if let diagnosticRequest { trace.response(diagnosticRequest, response) }
-                    logger.debug("Connection \(connectionID): response \(response.statusCode), \(response.body.count) body bytes after \(started.duration(to: .now))")
-                    do {
-                        try await session.encryptAndSend(responseData) { [send] in send($0, diagnosticRequest) }
-                    } catch {
-                        logger.error("Connection \(connectionID): response encryption failed: \(error)")
-                        return .responseEncryptionFailed
+                    send(responseData, diagnosticRequest)
+
+                    // If pair-verify just completed (M4 sent), promote this connection
+                    // to encrypted mode.  All subsequent data from iOS will be encrypted.
+                    if let keys = await pairVerifyStateMachine.sessionKeys() {
+                        if let controller = await pairVerifyStateMachine.verifiedControllerIdentifier {
+                            trace.linkToPairSetup(pairingConnections.connection(for: controller))
+                        }
+                        await session.establishSession(readKey: keys.readKey, writeKey: keys.writeKey)
+                        trace.encrypted()
+                        logger.info("Connection \(connectionID): session encryption established")
                     }
+                    continue
                 }
-                if !pendingPlaintext.isEmpty {
-                    logger.debug("Connection \(connectionID): request incomplete (\(pendingPlaintext.count) bytes so far), waiting for the next frame")
-                }
-
-            } else {
-                // --- Plaintext phase (pair-setup / pair-verify) ---
-                guard let request = HTTPProtocol.parseRequest(from: buffer) else {
-                    break // incomplete or unparseable — wait for more data
-                }
-
-                // Consume the request from the buffer.
-                // HTTPProtocol.parseRequest does not report how many bytes it consumed,
-                // so we clear the whole buffer — during the plaintext phase iOS sends
-                // exactly one request and waits for a full response before sending the next.
-                buffer.removeAll()
-
-                let diagnosticRequest = trace.receive(request)
-                trace.buffering(pendingPlaintext.count)
-                let response: HTTPResponse
-                do {
-                    response = try await charProtocol.handleRequest(request)
-                } catch {
-                    logger.error("Connection \(connectionID): request handler error: \(error)")
-                    response = HTTPProtocol.errorResponse(status: 500, message: "Internal Server Error")
-                }
-
-                let responseData = HTTPProtocol.serializeResponse(response)
-                if let diagnosticRequest { trace.response(diagnosticRequest, response) }
-                send(responseData, diagnosticRequest)
-
-                // If pair-verify just completed (M4 sent), promote this connection
-                // to encrypted mode.  All subsequent data from iOS will be encrypted.
-                if let keys = await pairVerifyStateMachine.sessionKeys() {
-                    if let controller = await pairVerifyStateMachine.verifiedControllerIdentifier {
-                        trace.linkToPairSetup(pairingConnections.connection(for: controller))
-                    }
-                    await session.establishSession(readKey: keys.readKey, writeKey: keys.writeKey)
-                    trace.encrypted()
-                    logger.info("Connection \(connectionID): session encryption established")
-                }
+                break
             }
         }
         // All complete HTTP responses have been submitted through HAPSession. A remaining partial frame or

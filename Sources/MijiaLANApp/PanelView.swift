@@ -12,7 +12,12 @@ struct PanelView: View {
     var scrolls = true
     @StateObject private var session: PanelSession
     @State private var panelHeight: CGFloat?
+    /// Non-animated AppKit window envelope height: grows immediately before expanding, and shrinks once after
+    /// settling so WindowServer never recomputes transparent window shadows per frame or clips taller outgoing pages.
+    @State private var hostHeight: CGFloat?
     @State private var generation = 0
+    @State private var heightAnimationToken = 0
+    @State private var lastHandledRoute: ControlCenterRoute
     @State private var movesForward = true
     @AppStorage("control_center_appearance") private var appearance = "system"
     @Environment(\.colorScheme) private var scheme
@@ -31,45 +36,104 @@ struct PanelView: View {
         self.reduceMotionOverride = reduceMotionOverride
         let state = session ?? PanelSession(route: initialRoute)
         _session = StateObject(wrappedValue: state)
-        _panelHeight = State(initialValue: state.layouts[state.route]?.totalHeight)
+        _lastHandledRoute = State(initialValue: state.route)
+        let initialHeight = state.layouts[state.route]?.totalHeight
+        _panelHeight = State(initialValue: initialHeight)
+        _hostHeight = State(initialValue: initialHeight)
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
+        let palette = ControlCenterPalette(scheme: scheme)
+        let card = ZStack(alignment: .top) {
             PanelPage(model: model, updater: updater, session: session, route: route, scrolls: scrolls, appearance: $appearance,
-                      cachedLayout: session.layouts[route], navigate: navigate, measured: recordLayout)
-                .background(ControlCenterPalette(scheme: scheme).panel)
+                      cachedLayout: session.layouts[route], fallbackTotalHeight: panelHeight,
+                      navigate: navigate, measured: recordLayout)
+                .frame(width: Self.width, height: scrolls ? panelHeight : nil, alignment: .top)
+                .background(palette.panel)
                 // Separate identities keep native controls from morphing into
                 // controls on the next route while the page layers overlap.
                 .id(route)
                 .transition(pageTransition)
-                .zIndex(Double(generation + 1))
+                .zIndex(pageZIndex(for: route))
         }
+        .environment(\.navigationMovesForward, movesForward)
         .frame(width: Self.width, height: scrolls ? panelHeight : nil, alignment: .top)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(ControlCenterPalette(scheme: scheme).panel)
+        .clipped()
+        .background(palette.panel)
         .clipShape(.rect(cornerRadius: 18))
-        .panelWindowBackground(ControlCenterPalette(scheme: scheme).panel)
-        .background(PanelWindowAppearance(preference: appearance).allowsHitTesting(false))
-        .tint(.blue)
-        .environmentObject(session)
-        .environmentObject(model.devices)
-        .onAppear { if scrolls { model.store.setPanelVisible(panelPresented) } }
-        .onDisappear { if scrolls { model.store.setPanelVisible(false) } }
-        .onValueChange(of: panelPresented) { presented in
-            if scrolls { model.store.setPanelVisible(presented) }
-        }
-        .onValueChange(of: model.config.devices.map(\.did)) { ids in
-            session.prune(deviceIDs: Set(ids))
-        }
+
+        card
+            .frame(width: Self.width, height: scrolls ? (hostHeight ?? panelHeight) : nil, alignment: .top)
+            .fixedSize(horizontal: false, vertical: true)
+            .panelWindowBackground(palette.panel)
+            .background(PanelWindowAppearance(preference: appearance).allowsHitTesting(false))
+            .tint(.blue)
+            .environmentObject(session)
+            .environmentObject(model.devices)
+            .onAppear {
+                model.warmHomeKitCaches()
+                if scrolls { model.store.setPanelVisible(panelPresented) }
+            }
+            .onDisappear { if scrolls { model.store.setPanelVisible(false) } }
+            .onValueChange(of: model.devices.structureRevision) { _ in
+                model.warmHomeKitCaches()
+            }
+            .onValueChange(of: route) { destination in
+                guard scrolls, destination != lastHandledRoute else { return }
+                movesForward = destination.depth >= lastHandledRoute.depth
+                lastHandledRoute = destination
+                generation += 1
+                if let known = session.layouts[destination]?.totalHeight {
+                    applyTargetHeight(known, animated: panelPresented && panelHeight != nil && !reduceMotion)
+                }
+            }
+            .onValueChange(of: panelPresented) { presented in
+                if scrolls { model.store.setPanelVisible(presented) }
+            }
+            .onValueChange(of: model.config.devices.map(\.did)) { ids in
+                session.prune(deviceIDs: Set(ids))
+            }
     }
 
     private var pageTransition: AnyTransition {
         if reduceMotion { return .opacity }
         return .asymmetric(
-            insertion: .opacity.combined(with: .offset(x: movesForward ? 20 : -20)),
-            removal: .offset(x: movesForward ? -12 : 12)
+            insertion: .modifier(active: PanelSlideFadeModifier(progress: 0, isInsertion: true),
+                                 identity: PanelSlideFadeModifier(progress: 1, isInsertion: true)),
+            removal: .modifier(active: PanelSlideFadeModifier(progress: 0, isInsertion: false),
+                               identity: PanelSlideFadeModifier(progress: 1, isInsertion: false))
         )
+    }
+
+    private func pageZIndex(for screen: ControlCenterRoute) -> Double {
+        Double(screen.depth * 10_000 + generation + 1)
+    }
+
+    private func applyTargetHeight(_ height: CGFloat, animated: Bool) {
+        var immediate = Transaction(animation: nil)
+        immediate.disablesAnimations = true
+        heightAnimationToken += 1
+        let token = heightAnimationToken
+
+        if !animated {
+            withTransaction(immediate) {
+                hostHeight = height
+                panelHeight = height
+            }
+            PanelTransitionDiagnostics.flushSoon()
+            return
+        }
+
+        if height > (hostHeight ?? panelHeight ?? 0) {
+            withTransaction(immediate) { hostHeight = height }
+        }
+        PanelMotion.animate(reducedMotion: false) {
+            panelHeight = height
+        } completion: {
+            guard token == heightAnimationToken else { return }
+            withTransaction(immediate) { hostHeight = panelHeight }
+            PanelTransitionDiagnostics.flushSoon()
+        }
     }
 
     private func recordLayout(_ screen: ControlCenterRoute, _ layout: PanelPageLayout) {
@@ -77,24 +141,22 @@ struct PanelView: View {
         // A disappearing page can still report geometry. Its measurement must
         // never resize the window for a newer destination.
         guard screen == route else { return }
-        var immediate = Transaction(animation: nil)
-        immediate.disablesAnimations = true
         // The cache is not observable: saving geometry must not invalidate the
         // page stack in the middle of its insertion/removal animation.
         session.layouts[screen] = layout
         let height = layout.totalHeight
-        guard panelHeight.map({ abs($0 - height) > 0.5 }) ?? true else { return }
+        guard panelHeight.map({ abs($0 - height) > 0.5 }) ?? true else {
+            if hostHeight == nil {
+                var immediate = Transaction(animation: nil)
+                immediate.disablesAnimations = true
+                withTransaction(immediate) { hostHeight = height }
+            }
+            return
+        }
         let animate = panelPresented && panelHeight != nil && !reduceMotion
         PanelTransitionDiagnostics.record("heightTarget", ["route": screen.diagnosticName,
             "generation": generation, "height": height, "animated": animate])
-        if animate {
-            PanelMotion.animate(reducedMotion: false) {
-                panelHeight = height
-            } completion: { PanelTransitionDiagnostics.flushSoon() }
-        } else {
-            withTransaction(immediate) { panelHeight = height }
-            PanelTransitionDiagnostics.flushSoon()
-        }
+        applyTargetHeight(height, animated: animate)
     }
 
     private func navigate(_ destination: ControlCenterRoute) {
@@ -102,8 +164,17 @@ struct PanelView: View {
         if route.ownsCloudImport { model.cancelImport() }
         if destination == .setupGuide { session.setupGuideUsesExistingDevices = false }
         movesForward = destination.depth >= route.depth
+        lastHandledRoute = destination
         generation += 1
         let currentGeneration = generation
+        let knownHeight = session.layouts[destination]?.totalHeight
+        var immediate = Transaction(animation: nil)
+        immediate.disablesAnimations = true
+        if scrolls, let knownHeight, knownHeight > (hostHeight ?? panelHeight ?? 0) {
+            withTransaction(immediate) { hostHeight = knownHeight }
+        }
+        heightAnimationToken += 1
+        let heightToken = heightAnimationToken
         PanelTransitionDiagnostics.record("navigationBegin", ["from": route.diagnosticName,
             "to": destination.diagnosticName, "generation": generation,
             "forward": movesForward, "reducedMotion": reduceMotion, "height": panelHeight ?? 0])
@@ -111,8 +182,11 @@ struct PanelView: View {
         // on return. An uncached page measures itself before choosing a height.
         PanelMotion.animate(reducedMotion: reduceMotion) {
             session.route = destination
-            if let known = session.layouts[destination] { panelHeight = known.totalHeight }
+            if let knownHeight { panelHeight = knownHeight }
         } completion: {
+            if scrolls, heightToken == heightAnimationToken, let panelHeight {
+                withTransaction(immediate) { hostHeight = panelHeight }
+            }
             guard currentGeneration == generation else { return }
             PanelTransitionDiagnostics.record("navigationEnd", ["route": destination.diagnosticName,
                 "generation": currentGeneration, "height": panelHeight ?? 0])
@@ -130,6 +204,7 @@ private struct PanelPage: View {
     let route: ControlCenterRoute
     let scrolls: Bool
     @Binding var appearance: String
+    let fallbackTotalHeight: CGFloat?
     let navigate: (ControlCenterRoute) -> Void
     let measured: (ControlCenterRoute, PanelPageLayout) -> Void
     @State private var contentHeight: CGFloat?
@@ -140,10 +215,12 @@ private struct PanelPage: View {
     private var headerSideWidth: CGFloat { L10n.isEnglish ? 80 : 62 }
 
     init(model: AppModel, updater: AppUpdater?, session: PanelSession, route: ControlCenterRoute, scrolls: Bool, appearance: Binding<String>,
-         cachedLayout: PanelPageLayout?, navigate: @escaping (ControlCenterRoute) -> Void,
+         cachedLayout: PanelPageLayout?, fallbackTotalHeight: CGFloat?,
+         navigate: @escaping (ControlCenterRoute) -> Void,
          measured: @escaping (ControlCenterRoute, PanelPageLayout) -> Void) {
         self.model = model; self.updater = updater; self.session = session; self.route = route; self.scrolls = scrolls
-        self._appearance = appearance; self.navigate = navigate; self.measured = measured
+        self._appearance = appearance; self.fallbackTotalHeight = fallbackTotalHeight
+        self.navigate = navigate; self.measured = measured
         _contentHeight = State(initialValue: cachedLayout?.contentHeight)
         _headerHeight = State(initialValue: cachedLayout?.headerHeight)
         _footerHeight = State(initialValue: cachedLayout?.footerHeight)
@@ -156,6 +233,13 @@ private struct PanelPage: View {
                                footerHeight: route == .home ? (footerHeight ?? 0) : 0)
     }
 
+    private var viewportHeight: CGFloat? {
+        if let layout { return layout.viewportHeight }
+        guard let fallbackTotalHeight else { return nil }
+        let chrome = (headerHeight ?? 48) + (route == .home ? (footerHeight ?? 36) : 0)
+        return max(120, fallbackTotalHeight - chrome)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header.readPanelHeight { headerHeight = $0 }
@@ -166,7 +250,7 @@ private struct PanelPage: View {
                         .readPanelHeight { contentHeight = $0 }
                         .background(PanelScrollState(session: session, route: route, isPresented: panelPresented))
                 }
-                .frame(height: layout?.viewportHeight ?? 360)
+                .frame(height: viewportHeight)
             } else { page }
             if route == .home {
                 footer.readPanelHeight { footerHeight = $0 }
@@ -197,6 +281,7 @@ private struct PanelPage: View {
                     if model.isRediscovering { ProgressView().controlSize(.small).frame(width: 30, height: 30) }
                     else { ControlCenterIconButton(title: L10n.tr("重新扫描局域网", "Scan the LAN Again"), symbol: "arrow.clockwise") { model.rediscoverNow() } }
                     ControlCenterIconButton(title: L10n.tr("设置", "Settings"), symbol: "gearshape") { navigate(.settings) }
+                        .keyboardShortcut(",", modifiers: .command)
                 }
             }
             .padding(.leading, 16).padding(.trailing, 12).padding(.top, 14).padding(.bottom, 12)
@@ -326,8 +411,31 @@ struct PanelTimelineSchedule: TimelineSchedule {
     }
 }
 
+private struct PanelSlideFadeModifier: ViewModifier {
+    let progress: CGFloat
+    let isInsertion: Bool
+    @Environment(\.navigationMovesForward) private var movesForward
+
+    func body(content: Content) -> some View {
+        let travel: CGFloat = isInsertion ? (movesForward ? 26 : -26) : (movesForward ? -14 : 14)
+        let opacity: Double = isInsertion ? Double(progress) : Double(0.35 + 0.65 * progress)
+        content
+            .compositingGroup()
+            .opacity(opacity)
+            .offset(x: (1 - progress) * travel)
+    }
+}
+
 enum QRCode {
+    private nonisolated(unsafe) static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 16
+        return cache
+    }()
+
     static func image(for string: String) -> NSImage? {
+        let key = string as NSString
+        if let cached = cache.object(forKey: key) { return cached }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
         filter.correctionLevel = "M"
@@ -335,6 +443,7 @@ enum QRCode {
         let rep = NSCIImageRep(ciImage: output.transformed(by: CGAffineTransform(scaleX: 8, y: 8)))
         let image = NSImage(size: rep.size)
         image.addRepresentation(rep)
+        cache.setObject(image, forKey: key)
         return image
     }
 }

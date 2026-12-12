@@ -1,0 +1,281 @@
+import {
+	applyD1Migrations,
+	createExecutionContext,
+	createScheduledController,
+	reset,
+	waitOnExecutionContext,
+} from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vite-plus/test";
+import initSql from "../migrations/0001_init.sql?raw";
+import worker from "../src/index.ts";
+
+const ADMIN_TOKEN = "local-vitest-only-admin-passphrase";
+
+const MIGRATIONS = [
+	{
+		name: "0001_init.sql",
+		queries: initSql
+			.split(";")
+			.map((s) => s.trim())
+			.filter((s) => s.length > 0),
+	},
+];
+
+function validReportPayload(overrides: Record<string, unknown> = {}) {
+	return {
+		schema: 2,
+		app: { version: "0.1.5", build: "6" },
+		macOS: "15.4.1",
+		bridge: "running",
+		accessories: 2,
+		paired: true,
+		keepsMacAwake: false,
+		devices: [
+			{
+				id: "device-1",
+				model: "dmaker.fan.p28",
+				health: "online",
+				homeIncluded: true,
+				homeKitSupported: true,
+				specType: "urn:miot-spec-v2:device:fan:0000A005:dmaker-p28:1",
+				lastError: "UDP timeout talking to [redacted-ip] <script>alert(1)</script>",
+				retryFailures: 1,
+				isProbing: false,
+				readings: [
+					{
+						id: "p:2:1",
+						name: "Switch Status",
+						valueKind: "bool",
+						code: 0,
+					},
+				],
+				homeKitReadFailures: [
+					{
+						service: "49",
+						characteristic: "25",
+						source: "p:2:1 direct",
+						status: -70402,
+					},
+				],
+			},
+		],
+		devicesWithoutSpecs: [
+			{
+				id: "device-2",
+				model: "vendor.light.unbundled",
+				specType: "urn:miot-spec-v2:device:light:0000A001:vendor-unbundled:1",
+			},
+		],
+		...overrides,
+	};
+}
+
+async function postReport(
+	body: unknown,
+	ip = "203.0.113.10",
+	extraHeaders: Record<string, string> = {},
+): Promise<Response> {
+	return exports.default.fetch("https://diagnostics.ipocket.xyz/api/v1/diagnostics", {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json; charset=utf-8",
+			"CF-Connecting-IP": ip,
+			...extraHeaders,
+		},
+		body: typeof body === "string" ? body : JSON.stringify(body),
+	});
+}
+
+describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
+	beforeEach(async () => {
+		await reset();
+		await applyD1Migrations(env.DB, MIGRATIONS);
+	});
+
+	it("accepts a privacy-minimized report, assigns an MJ-* code, and renders escaped admin views", async () => {
+		const uploadRes = await postReport(validReportPayload());
+		expect(uploadRes.status).toBe(201);
+		const receipt = (await uploadRes.json()) as {
+			code: string;
+			expiresAt: string;
+			retentionDays: number;
+		};
+		expect(receipt.code).toMatch(/^MJ-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+		expect(receipt.retentionDays).toBe(30);
+
+		const unauthApi = await exports.default.fetch(
+			"https://diagnostics.ipocket.xyz/admin/api/reports",
+		);
+		expect(unauthApi.status).toBe(401);
+
+		const csrfLogin = await exports.default.fetch(
+			"https://diagnostics.ipocket.xyz/admin/login",
+			{
+				method: "POST",
+				headers: {
+					Origin: "https://evil.example",
+					"Content-Type": "application/x-www-form-urlencoded",
+				},
+				body: new URLSearchParams({ token: ADMIN_TOKEN }),
+			},
+		);
+		expect(csrfLogin.status).toBe(403);
+
+		const crossSiteNullOrigin = await exports.default.fetch(
+			"https://diagnostics.ipocket.xyz/admin/login",
+			{
+				method: "POST",
+				headers: {
+					Origin: "null",
+					"Sec-Fetch-Site": "cross-site",
+					"Content-Type": "application/x-www-form-urlencoded",
+				},
+				body: new URLSearchParams({ token: ADMIN_TOKEN }),
+			},
+		);
+		expect(crossSiteNullOrigin.status).toBe(403);
+
+		const loginRes = await exports.default.fetch(
+			"https://diagnostics.ipocket.xyz/admin/login",
+			{
+				method: "POST",
+				redirect: "manual",
+				headers: {
+					Origin: "null",
+					"Sec-Fetch-Site": "same-origin",
+					"Content-Type": "application/x-www-form-urlencoded",
+				},
+				body: new URLSearchParams({ token: ADMIN_TOKEN }),
+			},
+		);
+		expect(loginRes.status).toBe(303);
+		const setCookie = loginRes.headers.get("set-cookie") ?? "";
+		expect(setCookie).toContain("__Host-mijialan_diag_admin=");
+		const cookiePair = setCookie.split(";")[0] ?? "";
+
+		const detailHtmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${receipt.code.toLowerCase()}`,
+			{ headers: { Cookie: cookiePair } },
+		);
+		expect(detailHtmlRes.status).toBe(200);
+		expect(detailHtmlRes.headers.get("content-security-policy")).toContain(
+			"script-src 'none'",
+		);
+		const html = await detailHtmlRes.text();
+		expect(html).toContain(receipt.code);
+		expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+		expect(html).not.toContain("<script>alert(1)</script>");
+		expect(html).toContain("-70402");
+
+		const apiDel = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/api/reports/${receipt.code}`,
+			{
+				method: "DELETE",
+				headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+			},
+		);
+		expect(apiDel.status).toBe(200);
+	});
+
+	it("strictly rejects custom device names, live reading values, schema 1, raw DIDs, tokens, IPs, and MACs", async () => {
+		// Reject legacy schema 1
+		expect(
+			(await postReport(validReportPayload({ schema: 1 }), "198.51.100.10")).status,
+		).toBe(400);
+
+		// Reject custom device name field
+		const withDeviceName = validReportPayload();
+		(withDeviceName.devices[0] as Record<string, unknown>).name = "客厅插座";
+		expect((await postReport(withDeviceName, "198.51.100.11")).status).toBe(400);
+
+		// Reject live reading value field
+		const withLiveValue = validReportPayload();
+		(withLiveValue.devices[0]!.readings[0] as Record<string, unknown>).value = "23.5";
+		expect((await postReport(withLiveValue, "198.51.100.12")).status).toBe(400);
+
+		// Raw cloud DID instead of device-N
+		const rawDidPayload = validReportPayload();
+		rawDidPayload.devices[0]!.id = "108472912";
+		expect((await postReport(rawDidPayload, "198.51.100.2")).status).toBe(400);
+
+		// Leaked 32-hex miIO token inside error string
+		const leakedToken = validReportPayload();
+		leakedToken.devices[0]!.lastError =
+			"token=00112233445566778899aabbccddeeff";
+		expect((await postReport(leakedToken, "198.51.100.3")).status).toBe(400);
+
+		// Leaked LAN IPv4 address
+		const leakedIp = validReportPayload();
+		leakedIp.devices[0]!.lastError = "connect 192.168.31.57 failed";
+		expect((await postReport(leakedIp, "198.51.100.4")).status).toBe(400);
+
+		// Leaked MAC address
+		const leakedMac = validReportPayload();
+		leakedMac.devices[0]!.lastError = "Fan AA:BB:CC:DD:EE:FF";
+		expect((await postReport(leakedMac, "198.51.100.5")).status).toBe(400);
+
+		// Compressed body rejected
+		expect(
+			(
+				await postReport(validReportPayload(), "198.51.100.6", {
+					"Content-Encoding": "gzip",
+				})
+			).status,
+		).toBe(415);
+
+		// > 64 KiB body rejected with 413
+		const huge = JSON.stringify({
+			...validReportPayload(),
+			bridge: "x".repeat(70 * 1024),
+		});
+		expect((await postReport(huge, "198.51.100.7")).status).toBe(413);
+	});
+
+	it("enforces 1-request-per-minute per-IP edge rate limiting", async () => {
+		const ip = "203.0.113.99";
+		const first = await postReport(validReportPayload(), ip);
+		expect(first.status).toBe(201);
+
+		const second = await postReport(validReportPayload(), ip);
+		expect(second.status).toBe(429);
+		expect(second.headers.get("retry-after")).toBe("60");
+	});
+
+	it("accepts cross-platform Rust reports (windows/linux/nas)", async () => {
+		const winRes = await postReport(
+			validReportPayload({ platform: "windows", macOS: "10.0.22631" }),
+			"198.51.100.88",
+		);
+		expect(winRes.status).toBe(201);
+		const { code } = (await winRes.json()) as { code: string };
+		const apiGet = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/api/reports/${code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		const detail = (await apiGet.json()) as { macos: string };
+		expect(detail.macos).toBe("Windows 10.0.22631");
+	});
+
+	it("purges expired reports on the scheduled cron trigger", async () => {
+		const res = await postReport(validReportPayload(), "203.0.113.77");
+		const { code } = (await res.json()) as { code: string };
+
+		await env.DB.prepare(
+			"UPDATE diagnostic_reports SET expires_at = ?1 WHERE code = ?2",
+		)
+			.bind("2020-01-01T00:00:00.000Z", code)
+			.run();
+
+		const controller = createScheduledController({ cron: "0 3 * * *" });
+		const ctx = createExecutionContext();
+		await worker.scheduled(controller, env, ctx);
+		await waitOnExecutionContext(ctx);
+
+		const check = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/api/reports/${code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		expect(check.status).toBe(404);
+	});
+});

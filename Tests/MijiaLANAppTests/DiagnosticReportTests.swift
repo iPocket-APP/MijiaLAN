@@ -136,4 +136,197 @@ struct DiagnosticReportTests {
         #expect(components.queryItems?.first { $0.name == "body" }?.value == body)
         #expect(!url.absoluteString.contains(" "))
     }
+
+    @Test("Upload payload strips custom device names, live reading values, timestamps, ports, cloud DIDs, IPs, MACs, and tokens")
+    func uploadPayloadRedaction() throws {
+        let token = "00112233445566778899aabbccddeeff"
+        let schema = try #require(DeviceSchema.bundled(model: "dmaker.fan.p28"))
+        let device = LocalDevice(did: "109823741", name: "客厅-张三的卧室风扇", model: "dmaker.fan.p28",
+                                 host: "192.168.31.57", token: token, mac: "AA:BB:CC:DD:EE:FF", specType: schema.type)
+        var snapshot = DeviceSnapshot(
+            device: device, schema: schema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: device.model),
+            health: LANDeviceHealth(
+                state: .offline,
+                lastError: "UDP timeout talking to 192.168.31.57 / fe80::1a2b:3c4d%en0 mac AA:BB:CC:DD:EE:FF key \(token) uri X-HM://0023ISYWY1A2B",
+                lastSeen: ISO8601DateFormatter().date(from: "2026-12-13T01:00:00Z")
+            )
+        )
+        snapshot.readings["p:2:1"] = DeviceReading(
+            value: .bool(true),
+            updatedAt: ISO8601DateFormatter().date(from: "2026-12-13T02:05:00Z"),
+            code: -4001,
+            error: "peer 192.168.31.57 rejected"
+        )
+        snapshot.readings["p:9:1"] = DeviceReading(
+            value: .number(23.7),
+            updatedAt: ISO8601DateFormatter().date(from: "2026-12-13T02:05:00Z"),
+            code: 0
+        )
+        let missing = LocalDevice(did: "998877665", name: "主卧私密台灯", model: "vendor.light.unbundled",
+                                  host: "192.168.31.58", token: token, mac: "AA:BB:CC:DD:EE:01",
+                                  specType: "urn:miot-spec-v2:device:light:0000A001:vendor-unbundled:1")
+
+        let data = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [snapshot], retryStates: [:], hidden: [], failures: [],
+            bridge: .init(status: "running(port: 60973)", paired: true, accessories: 1, keepsMacAwake: false),
+            withoutSpecs: [missing]
+        ))
+
+        let text = String(decoding: data, as: UTF8.self)
+        for forbidden in [
+            "客厅-张三的卧室风扇", "主卧私密台灯",
+            "23.7", "60973", "2026-12-13T01:00:00Z", "2026-12-13T02:05:00Z",
+            "109823741", "998877665", token, "Build ",
+            "192.168.31.57", "192.168.31.58",
+            "fe80::1a2b:3c4d", "AA:BB:CC:DD:EE:FF", "X-HM://0023ISYWY1A2B",
+        ] {
+            #expect(!text.contains(forbidden), "Leaked private fragment: \(forbidden)")
+        }
+        #expect(text.contains("urn:miot-spec-v2:device:light:0000A001:vendor-unbundled:1"))
+
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["schema"] as? Int == 2)
+        #expect(json["recordedAt"] == nil)
+        #expect(json["language"] == nil)
+        #expect(json["bridge"] as? String == "running")
+        let row = try #require((json["devices"] as? [[String: Any]])?.first)
+        #expect(row["id"] as? String == "device-1")
+        #expect(row["name"] == nil)
+        #expect(row["did"] == nil)
+        #expect(row["lastSeen"] == nil)
+        let readings = try #require(row["readings"] as? [[String: Any]])
+        let tempReading = try #require(readings.first { $0["id"] as? String == "p:9:1" })
+        #expect(tempReading["value"] == nil)
+        #expect(tempReading["valueKind"] as? String == "number")
+        let missingRow = try #require((json["devicesWithoutSpecs"] as? [[String: Any]])?.first)
+        #expect(missingRow["id"] as? String == "device-2")
+        #expect(missingRow["name"] == nil)
+    }
+
+    @Test("Upload endpoint validation requires HTTPS outside localhost and parses receipt or rate-limit responses")
+    func uploadTransportAndEndpointSecurity() async throws {
+        #expect(throws: DiagnosticReport.UploadError.insecureEndpoint) {
+            try DiagnosticReport.validateUploadEndpoint(try #require(URL(string: "http://diagnostics.ipocket.xyz/api/v1/diagnostics")))
+        }
+        try DiagnosticReport.validateUploadEndpoint(try #require(URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics")))
+        try DiagnosticReport.validateUploadEndpoint(try #require(URL(string: "http://127.0.0.1:8787/api/v1/diagnostics")))
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubDiagnosticsURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let endpoint = try #require(URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics?case=transport"))
+        StubDiagnosticsURLProtocol.setHandler(for: endpoint) { request in
+            #expect(request.httpMethod == "POST")
+            #expect(request.value(forHTTPHeaderField: "Content-Type")?.contains("application/json") == true)
+            let response = try #require(HTTPURLResponse(
+                url: endpoint, statusCode: 201, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            ))
+            let body = Data(#"{"code":"MJ-7K4P-9X2A","expiresAt":"2027-01-12T00:00:00Z","retentionDays":30}"#.utf8)
+            return (response, body)
+        }
+        defer { StubDiagnosticsURLProtocol.removeHandler(for: endpoint) }
+
+        let receipt = try await DiagnosticReport.sendUploadPayload(Data(#"{"schema":2}"#.utf8), to: endpoint, session: session)
+        #expect(receipt == .init(code: "MJ-7K4P-9X2A", expiresAt: "2027-01-12T00:00:00Z", retentionDays: 30))
+
+        StubDiagnosticsURLProtocol.setHandler(for: endpoint) { _ in
+            let response = try #require(HTTPURLResponse(
+                url: endpoint, statusCode: 429, httpVersion: nil,
+                headerFields: ["Retry-After": "45"]
+            ))
+            return (response, Data(#"{"error":"rate limit exceeded"}"#.utf8))
+        }
+        await #expect(throws: DiagnosticReport.UploadError.rateLimited(retryAfterSeconds: 45)) {
+            _ = try await DiagnosticReport.sendUploadPayload(Data(#"{"schema":2}"#.utf8), to: endpoint, session: session)
+        }
+    }
+
+    @Test("AppModel enforces a 60-second cooldown after sending a diagnostic report")
+    func clientOneMinuteCooldown() async throws {
+        let suiteName = "com.mijialan.tests.cooldown.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let model = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: .memory(),
+            ephemeralDefaultsSuite: suiteName
+        )
+        defer { model.shutdown() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubDiagnosticsURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let endpoint = try #require(URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics?case=cooldown"))
+        let counter = LockedCounter()
+        StubDiagnosticsURLProtocol.setHandler(for: endpoint) { _ in
+            counter.increment()
+            let response = try #require(HTTPURLResponse(
+                url: endpoint, statusCode: 201, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            ))
+            let body = Data(#"{"code":"MJ-7K4P-9X2A","expiresAt":"2027-01-12T00:00:00Z","retentionDays":30}"#.utf8)
+            return (response, body)
+        }
+        defer { StubDiagnosticsURLProtocol.removeHandler(for: endpoint) }
+
+        model.sendDiagnostics(endpoint: endpoint, session: session)
+        for _ in 0..<80 where model.diagnosticsUpload == .sending {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(counter.value == 1)
+        #expect(model.diagnosticsUpload == .sent(.init(code: "MJ-7K4P-9X2A", expiresAt: "2027-01-12T00:00:00Z", retentionDays: 30)))
+        #expect(model.remainingDiagnosticsCooldownSeconds() > 0)
+        #expect(model.remainingDiagnosticsCooldownSeconds() <= 60)
+
+        // Immediate second attempt within the 1-minute window is blocked locally without firing HTTP.
+        model.sendDiagnostics(endpoint: endpoint, session: session)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(counter.value == 1)
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
+}
+
+private final class StubDiagnosticsURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlers: [URL: (URLRequest) throws -> (HTTPURLResponse, Data)] = [:]
+
+    static func setHandler(for url: URL, _ handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)) {
+        lock.withLock { handlers[url] = handler }
+    }
+
+    static func removeHandler(for url: URL) {
+        lock.withLock { handlers[url] = nil }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let handler = Self.lock.withLock { request.url.flatMap { Self.handlers[$0] } }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

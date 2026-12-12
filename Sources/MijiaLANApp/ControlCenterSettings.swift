@@ -144,6 +144,8 @@ private struct StartupAndWakeSettings: View {
     @Environment(\.panelPresented) private var panelPresented
     @State private var status: LaunchAtLogin.Status?
     @State private var errorMessage: String?
+    @State private var isUpdating = false
+    @State private var queryGeneration = 0
 
     private let isEphemeral = ProcessInfo.processInfo.environment["MIJIALAN_EPHEMERAL"] == "1" ||
         ProcessInfo.processInfo.environment["MIJIALAN_UI_PREVIEW"] == "1"
@@ -154,7 +156,7 @@ private struct StartupAndWakeSettings: View {
                 SettingsToggleRow(L10n.tr("登录时启动", "Launch at Login"), symbol: "power",
                                   isOn: Binding(get: { registered == true }, set: setRegistered),
                                   subtitle: subtitle, statusColor: status == .requiresApproval ? .orange : nil)
-                    .disabled(registered == nil)
+                    .disabled(registered == nil || isUpdating)
                 if status == .requiresApproval {
                     Button(L10n.tr("打开登录项设置…", "Open Login Items Settings…")) {
                         LaunchAtLogin.openSystemSettings()
@@ -177,8 +179,7 @@ private struct StartupAndWakeSettings: View {
         }
         .onValueChange(of: panelPresented, initial: true) { presented in
             guard presented, !isEphemeral else { return }
-            status = LaunchAtLogin.status
-            errorMessage = nil
+            refreshStatusAsync()
         }
     }
 
@@ -196,20 +197,40 @@ private struct StartupAndWakeSettings: View {
         return L10n.tr("登录 Mac 后在菜单栏启动 MijiaLAN。", "Start MijiaLAN in the menu bar when you log in.")
     }
 
-    private func setRegistered(_ requested: Bool) {
-        guard !isEphemeral else { return }
-        status = LaunchAtLogin.status
+    private func refreshStatusAsync() {
+        queryGeneration += 1
+        let token = queryGeneration
         errorMessage = nil
-        guard let registered, registered != requested else { return }
-
-        var failure: String?
-        do {
-            try LaunchAtLogin.setEnabled(requested)
-        } catch {
-            failure = error.localizedDescription
+        Task {
+            let latest = await LaunchAtLogin.statusAsync()
+            guard token == queryGeneration else { return }
+            status = latest
         }
-        status = LaunchAtLogin.status
-        if self.registered != requested { errorMessage = failure }
+    }
+
+    private func setRegistered(_ requested: Bool) {
+        guard !isEphemeral, !isUpdating else { return }
+        guard let registered, registered != requested else { return }
+        queryGeneration += 1
+        let token = queryGeneration
+        isUpdating = true
+        errorMessage = nil
+
+        Task {
+            defer { if token == queryGeneration { isUpdating = false } }
+            do {
+                let updated = try await LaunchAtLogin.setEnabledAsync(requested)
+                guard token == queryGeneration else { return }
+                status = updated
+            } catch {
+                let fallback = await LaunchAtLogin.statusAsync()
+                guard token == queryGeneration else { return }
+                status = fallback
+                if self.registered != requested {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 }
 
@@ -952,46 +973,146 @@ private struct SettingsToggleRow: View {
     }
 }
 
-/// Saves the file a problem report needs in one click, so nobody has to run the app from Terminal.
+/// Sends or saves the diagnostic snapshot on explicit user click—never in the background.
 private struct DiagnosticsExportRow: View {
     @ObservedObject var model: AppModel
+    @Environment(\.panelPresented) private var panelPresented
+    @State private var copiedCode: String?
 
     var body: some View {
         HStack(spacing: 10) {
             SettingsSymbol("stethoscope")
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.tr("导出诊断信息", "Export Diagnostics")).font(.system(size: 13))
-                HStack(spacing: 5) {
-                    if case .failed = model.diagnosticsExport { Circle().fill(.orange).frame(width: 6, height: 6) }
-                    Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if model.diagnosticsExport != .collecting {
-                    HStack(spacing: 12) {
-                        if case .exported(let url) = model.diagnosticsExport {
-                            Button(L10n.tr("在访达中显示", "Show in Finder")) { DiagnosticReport.reveal(url) }
-                        }
-                        Button(L10n.tr("用邮件发送", "Send by Email")) { model.emailDiagnostics() }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(L10n.tr("诊断报告", "Diagnostic Report")).font(.system(size: 13))
+                Text(L10n.tr("一键发送仅含设备型号与错误状态，不含设备名称、实时读数、token、IP 或配对信息；导出文件保存在本机。",
+                             "Sending shares only device models and error codes—no device names, live readings, tokens, IPs or pairing keys. Export saves a local file."))
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                uploadStatusView
+                exportStatusView
+
+                if model.diagnosticsUploadCooldownUntil != nil {
+                    TimelineView(PanelTimelineSchedule(interval: 1, isActive: panelPresented)) { context in
+                        actionButtons(cooldownRemaining: model.remainingDiagnosticsCooldownSeconds(at: context.date))
                     }
-                    .buttonStyle(.link).font(.system(size: 11))
+                    .padding(.top, 2)
+                } else {
+                    actionButtons(cooldownRemaining: 0)
+                        .padding(.top, 2)
                 }
+
+                HStack(spacing: 12) {
+                    if case .exported(let url) = model.diagnosticsExport {
+                        Button(L10n.tr("在访达中显示", "Show in Finder")) { DiagnosticReport.reveal(url) }
+                    }
+                    Button(L10n.tr("用邮件发送", "Send by Email")) { model.emailDiagnostics() }
+                        .disabled(model.isBusyWithDiagnostics)
+                }
+                .buttonStyle(.link).font(.system(size: 11))
             }
-            Spacer(minLength: 4)
-            if model.diagnosticsExport == .collecting {
-                ProgressView().controlSize(.small)
-            } else {
-                Button(L10n.tr("导出", "Export")) { model.exportDiagnostics() }.controlSize(.small)
-            }
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12).padding(.vertical, 11)
     }
 
-    private var subtitle: String {
+    @ViewBuilder
+    private func actionButtons(cooldownRemaining: Int) -> some View {
+        let onCooldown = cooldownRemaining > 0
+        HStack(spacing: 8) {
+            switch model.diagnosticsUpload {
+            case .sending:
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("正在读取并发送…", "Reading & sending…"))
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            case .sent(let receipt):
+                Button(copiedCode == receipt.code ? L10n.tr("已复制", "Copied") : L10n.tr("复制诊断码", "Copy Code")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(receipt.code, forType: .string)
+                    copiedCode = receipt.code
+                }
+                .buttonStyle(.borderedProminent).controlSize(.small)
+
+                Button(onCooldown ? L10n.tr("重新发送 (\(cooldownRemaining)s)", "Send Again (\(cooldownRemaining)s)") : L10n.tr("重新发送", "Send Again")) {
+                    copiedCode = nil
+                    model.sendDiagnostics()
+                }
+                .monospacedDigit()
+                .controlSize(.small)
+                .disabled(model.isBusyWithDiagnostics || onCooldown)
+            case .idle, .failed:
+                Button(onCooldown ? L10n.tr("发送诊断 (\(cooldownRemaining)s)", "Send Report (\(cooldownRemaining)s)") : L10n.tr("发送诊断", "Send Report")) {
+                    copiedCode = nil
+                    model.sendDiagnostics()
+                }
+                .monospacedDigit()
+                .buttonStyle(.borderedProminent).controlSize(.small)
+                .disabled(model.isBusyWithDiagnostics || onCooldown)
+            }
+
+            if model.diagnosticsExport == .collecting {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("正在导出…", "Exporting…"))
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            } else {
+                Button(L10n.tr("导出", "Export")) { model.exportDiagnostics() }
+                    .controlSize(.small)
+                    .disabled(model.isBusyWithDiagnostics)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var uploadStatusView: some View {
+        switch model.diagnosticsUpload {
+        case .idle, .sending:
+            EmptyView()
+        case .sent(let receipt):
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Circle().fill(.green).frame(width: 6, height: 6)
+                    HStack(spacing: 0) {
+                        Text(L10n.tr("已发送 · 诊断码 ", "Sent · Code "))
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(receipt.code)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.primary)
+                    }
+                    .textSelection(.enabled)
+                }
+                Text(L10n.tr("反馈问题时请附上该诊断码。", "Include this code when reporting your issue."))
+                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Circle().fill(.orange).frame(width: 6, height: 6)
+                Text(L10n.tr("发送失败：\(message)", "Could not send: \(message)"))
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var exportStatusView: some View {
         switch model.diagnosticsExport {
-        case .idle: L10n.tr("反馈问题时附上。包含设备名称、读数和桥接状态。", "Attach to a problem report. Includes device names, readings, and bridge status.")
-        case .collecting: L10n.tr("正在收集设备和桥接诊断…", "Collecting device and bridge diagnostics…")
-        case .exported(let url): L10n.tr("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)")
-        case .failed(let message): L10n.tr("导出失败：\(message)", "Could not export: \(message)")
+        case .idle, .collecting:
+            EmptyView()
+        case .exported(let url):
+            Text(L10n.tr("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)"))
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .failed(let message):
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Circle().fill(.orange).frame(width: 6, height: 6)
+                Text(L10n.tr("导出失败：\(message)", "Could not export: \(message)"))
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

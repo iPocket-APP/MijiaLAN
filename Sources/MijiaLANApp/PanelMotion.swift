@@ -3,10 +3,16 @@ import SwiftUI
 
 /// One motion language for page navigation and the menu-bar panel itself.
 enum PanelMotion {
-    static let duration: TimeInterval = 0.24
-    static let animation = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: duration)
+    static let duration: TimeInterval = 0.26
+    static var animation: Animation {
+        if #available(macOS 14.0, *) {
+            return Animation.smooth(duration: duration, extraBounce: 0)
+        } else {
+            return Animation.interpolatingSpring(mass: 1, stiffness: 380, damping: 39)
+        }
+    }
     static var timingFunction: CAMediaTimingFunction {
-        CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+        CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
     }
 
     @MainActor
@@ -16,7 +22,7 @@ enum PanelMotion {
             withAnimation(animation, completionCriteria: .logicallyComplete, changes) { completion() }
         } else {
             withAnimation(animation, changes)
-            // Completions only record diagnostics. The view state changes in the transaction above.
+            // Completions only record diagnostics or shrink the window envelope once settled.
             if reducedMotion { completion() }
             else { DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: completion) }
         }
@@ -27,9 +33,18 @@ private struct PanelPresentedKey: EnvironmentKey {
     static let defaultValue = true
 }
 
+private struct NavigationMovesForwardKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
 extension EnvironmentValues {
     var panelPresented: Bool {
         get { self[PanelPresentedKey.self] }
         set { self[PanelPresentedKey.self] = newValue }
+    }
+
+    var navigationMovesForward: Bool {
+        get { self[NavigationMovesForwardKey.self] }
+        set { self[NavigationMovesForwardKey.self] = newValue }
     }
 }

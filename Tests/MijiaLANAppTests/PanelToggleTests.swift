@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import MijiaLANApp
 
@@ -39,6 +40,65 @@ struct PanelToggleTests {
         panel.hideForOutsideMouseDown(at: .zero, statusItemFrame: nil)
         #expect(!panel.isPresented)
         panel.stop()
+    }
+
+    @Test("QRCode caches generated images across repeated renders")
+    func qrCodeCacheReuse() throws {
+        let first = try #require(QRCode.image(for: "X-HM://0023ISYWY1A2B"))
+        let second = try #require(QRCode.image(for: "X-HM://0023ISYWY1A2B"))
+        #expect(first === second)
+    }
+
+    @Test("Window envelope settles cleanly when navigating between compact home and taller settings routes")
+    func windowHeightSettlesAcrossRoutes() async throws {
+        let suite = "test.mijialan.panel.sizing.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: .memory(),
+            ephemeralDefaultsSuite: suite
+        )
+        defer { model.shutdown() }
+        let session = PanelSession(route: .home)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -3000, y: -3000, width: PanelView.width, height: PanelView.maxHeight),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let presentation = PanelPresentation(window: window, reduceMotion: { false })
+        defer { presentation.stop() }
+
+        let host = NSHostingView(rootView: PresentedPanel(presentation: presentation) {
+            PanelView(model: model, reduceMotionOverride: false, session: session)
+                .background(PanelWindowSizing())
+        })
+        if #available(macOS 13, *) { host.sizingOptions = [] }
+        window.contentView = host
+        presentation.show()
+
+        for _ in 0..<20 {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let homeHeight = try #require(session.layouts[.home]?.totalHeight)
+        #expect(abs(window.frame.height - homeHeight) <= 2)
+
+        withAnimation(PanelMotion.animation) { session.route = .settings }
+        for _ in 0..<30 {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let settingsHeight = try #require(session.layouts[.settings]?.totalHeight)
+        #expect(settingsHeight > homeHeight)
+        #expect(abs(window.frame.height - settingsHeight) <= 2)
+
+        withAnimation(PanelMotion.animation) { session.route = .home }
+        for _ in 0..<30 {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(abs(window.frame.height - homeHeight) <= 2)
     }
 
     private func makePresentation() -> PanelPresentation {

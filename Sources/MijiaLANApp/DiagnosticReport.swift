@@ -19,6 +19,78 @@ enum DiagnosticReport {
         var keepsMacAwake: Bool
     }
 
+    struct UploadReceipt: Equatable, Sendable {
+        let code: String
+        let expiresAt: String?
+        let retentionDays: Int?
+    }
+
+    enum UploadError: LocalizedError, Equatable {
+        case invalidPayload
+        case insecureEndpoint
+        case payloadTooLarge
+        case rateLimited(retryAfterSeconds: Int?)
+        case rejected(statusCode: Int, message: String?)
+        case invalidResponse
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidPayload:
+                L10n.tr("无法生成诊断报告", "Could not build the diagnostic report.")
+            case .insecureEndpoint:
+                L10n.tr("诊断服务地址必须使用 HTTPS", "The diagnostics endpoint must use HTTPS.")
+            case .payloadTooLarge:
+                L10n.tr("诊断报告体积过大，请改用导出文件", "The diagnostic report is too large to send directly. Please export it as a file instead.")
+            case .rateLimited(let seconds):
+                if let seconds, seconds > 0 {
+                    L10n.tr("发送过于频繁，请 \(seconds) 秒后再试", "Too many reports sent recently. Please try again in \(seconds) s.")
+                } else {
+                    L10n.tr("发送过于频繁，请稍后再试", "Too many reports sent recently. Please try again later.")
+                }
+            case .rejected(let code, let message):
+                if let message, !message.isEmpty {
+                    L10n.tr("服务暂时拒绝接收（\(code)）：\(message)", "Server rejected the report (\(code)): \(message)")
+                } else {
+                    L10n.tr("服务返回错误（HTTP \(code)）", "Server returned HTTP \(code).")
+                }
+            case .invalidResponse:
+                L10n.tr("诊断服务返回了无法识别的响应", "Received an unexpected response from the diagnostics service.")
+            }
+        }
+    }
+
+    nonisolated static let uploadSchemaVersion = 2
+    nonisolated static let maxUploadBytes = 64 * 1024
+    nonisolated static let endpointEnvKey = "MIJIALAN_DIAGNOSTICS_ENDPOINT"
+    nonisolated static let endpointInfoPlistKey = "MijiaLANDiagnosticsEndpoint"
+    nonisolated static let defaultUploadEndpoint = URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics")!
+
+    private nonisolated static let redactionRules: [(NSRegularExpression, String)] = {
+        let patterns: [(String, String)] = [
+            (#"X-HM://[0-9A-Za-z]+"#, "[redacted-setup-uri]"),
+            (#"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32}(?![0-9A-Fa-f])"#, "[redacted-token]"),
+            (#"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])"#, "[redacted-mac]"),
+            (#"(?<![0-9A-Fa-f-])(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f-])"#, "[redacted-mac]"),
+            (#"(?<![0-9.])(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?![0-9.])"#, "[redacted-ip]"),
+            (#"\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[0-9A-Za-z._-]+)?\b"#, "[redacted-ip]"),
+            (#"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5}(?:%[0-9A-Za-z._-]+)?(?![0-9A-Fa-f:])"#, "[redacted-ip]"),
+            (#"(?<![0-9A-Fa-f:])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}::(?:%[0-9A-Za-z._-]+)?(?![0-9A-Fa-f:])"#, "[redacted-ip]"),
+        ]
+        return patterns.compactMap { pattern, replacement in
+            (try? NSRegularExpression(pattern: pattern)).map { ($0, replacement) }
+        }
+    }()
+
+    /// Strips accidental IPs, MACs, 32-hex tokens, or HomeKit setup URIs from free-form error strings.
+    nonisolated static func redactSensitiveText(_ text: String) -> String {
+        var current = text
+        for (regex, replacement) in redactionRules {
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            current = regex.stringByReplacingMatches(in: current, options: [], range: range, withTemplate: replacement)
+        }
+        return current
+    }
+
     static func json(model: AppModel, lan: [String: LANDeviceDiagnostics] = [:],
                      pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
                      exportDiscovery: AppModel.RediscoveryEvidence? = nil) -> Data? {
@@ -119,6 +191,238 @@ enum DiagnosticReport {
         output["lanDiscovery"] = jsonObject(discovery)
         output["lanExportDiscovery"] = jsonObject(exportDiscovery)
         return try? JSONSerialization.data(withJSONObject: output, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    static func uploadJSON(model: AppModel) -> Data? {
+        let bridgeLabel: String = switch model.bridge.status {
+        case .stopped: "stopped"
+        case .waitingForDevices: "waitingForDevices"
+        case .starting: "starting"
+        case .running: "running"
+        case .failed(let reason): "failed: \(redactSensitiveText(reason))"
+        }
+        let snapshots = Array(model.devices.snapshots.values)
+        let snapshotIDs = Set(snapshots.map(\.id))
+        let missing = model.config.devices.filter { !snapshotIDs.contains($0.did) }
+        return uploadJSON(
+            snapshots: snapshots, retryStates: model.devices.retryStates,
+            hidden: model.store.hiddenDeviceIds, failures: model.bridge.readFailures,
+            bridge: Bridge(status: bridgeLabel, paired: model.bridge.isPaired,
+                           accessories: model.bridge.exposedDeviceCount, keepsMacAwake: model.bridge.keepsMacAwake),
+            withoutSpecs: missing
+        )
+    }
+
+    nonisolated private static func sanitizeBridgeStatus(_ raw: String) -> String {
+        if raw.hasPrefix("running(") { return "running" }
+        return redactSensitiveText(raw)
+    }
+
+    nonisolated private static func readingValueKind(_ value: JSONValue?) -> String {
+        guard let value else { return "none" }
+        return switch value {
+        case .bool: "bool"
+        case .number: "number"
+        case .string: "string"
+        case .array: "array"
+        case .object: "object"
+        case .null: "null"
+        }
+    }
+
+    /// Zero-privacy network upload payload: strips custom device/room names, live sensor/state values,
+    /// activity timestamps, local port numbers, OS build/language fingerprints, and cloud device IDs (`did`).
+    static func uploadJSON(
+        snapshots: [DeviceSnapshot], retryStates: [String: ProbeRetryState], hidden: Set<String>,
+        failures: [HomeKitBridgeController.ReadFailure], bridge: Bridge,
+        withoutSpecs: [LocalDevice] = []
+    ) -> Data? {
+        let sortedSnapshots = snapshots.sorted {
+            ($0.device.model, $0.schema.type, $0.id) < ($1.device.model, $1.schema.type, $1.id)
+        }
+        let sortedMissing = withoutSpecs.sorted {
+            ($0.model, $0.specType ?? "", $0.did) < ($1.model, $1.specType ?? "", $1.did)
+        }
+        var anonymousIDs: [String: String] = [:]
+        var nextOrdinal = 1
+        for did in sortedSnapshots.map(\.id) + sortedMissing.map(\.did) where anonymousIDs[did] == nil {
+            anonymousIDs[did] = "device-\(nextOrdinal)"
+            nextOrdinal += 1
+        }
+
+        let failuresByDevice = Dictionary(grouping: failures, by: \.deviceID)
+        let rows: [[String: Any]] = sortedSnapshots.map { s in
+            var row: [String: Any] = [
+                "id": anonymousIDs[s.id] ?? "device-0",
+                "model": s.device.model,
+                "health": redactSensitiveText(String(describing: s.health.state)),
+                "homeIncluded": !hidden.contains(s.id),
+                "homeKitSupported": CapabilityHomeKitMapper.mapsToHome(s),
+                "readings": s.capabilities.filter(\.readable).prefix(120).map { c -> [String: Any] in
+                    let reading = s.readings[c.id]
+                    var entry: [String: Any] = [
+                        "id": c.id,
+                        "name": redactSensitiveText(c.title),
+                        "valueKind": readingValueKind(reading?.value),
+                    ]
+                    if let reading {
+                        entry["code"] = reading.code
+                        if let error = reading.error {
+                            entry["error"] = redactSensitiveText(error)
+                        }
+                    }
+                    return entry
+                },
+                "homeKitReadFailures": (failuresByDevice[s.id] ?? []).prefix(60).map {
+                    [
+                        "service": $0.service,
+                        "characteristic": $0.characteristic,
+                        "source": redactSensitiveText($0.source),
+                        "status": $0.status,
+                    ]
+                },
+            ]
+            row["specType"] = s.schema.type
+            if let lastError = s.health.lastError {
+                row["lastError"] = redactSensitiveText(lastError)
+            }
+            if let retry = retryStates[s.id] {
+                row["retryFailures"] = retry.consecutiveFailures
+                row["isProbing"] = retry.isProbing
+            }
+            return row
+        }
+
+        let info = Bundle.main.infoDictionary
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let coarseMacOS = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        let output: [String: Any] = [
+            "schema": uploadSchemaVersion,
+            "app": [
+                "version": info?["CFBundleShortVersionString"] as? String ?? "",
+                "build": info?["CFBundleVersion"] as? String ?? "",
+            ],
+            "macOS": coarseMacOS,
+            "bridge": sanitizeBridgeStatus(bridge.status),
+            "accessories": bridge.accessories,
+            "paired": bridge.paired,
+            "keepsMacAwake": bridge.keepsMacAwake,
+            "devices": Array(rows.prefix(200)),
+            "devicesWithoutSpecs": sortedMissing.prefix(200).map { d -> [String: Any] in
+                var row: [String: Any] = [
+                    "id": anonymousIDs[d.did] ?? "device-0",
+                    "model": d.model,
+                ]
+                row["specType"] = d.specType
+                return row
+            },
+        ]
+        return try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
+    }
+
+    nonisolated static func resolvedUploadEndpoint(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) throws -> URL {
+        let configured = [
+            environment[endpointEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            (infoDictionary?[endpointInfoPlistKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        ].compactMap { $0 }.first { !$0.isEmpty }
+
+        let url: URL
+        if let configured {
+            guard let parsed = URL(string: configured) else { throw UploadError.insecureEndpoint }
+            url = parsed
+        } else {
+            url = defaultUploadEndpoint
+        }
+        try validateUploadEndpoint(url)
+        return url
+    }
+
+    nonisolated static func validateUploadEndpoint(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+            throw UploadError.insecureEndpoint
+        }
+        if scheme == "https" { return }
+        if scheme == "http", host == "127.0.0.1" || host == "localhost" || host == "::1" { return }
+        throw UploadError.insecureEndpoint
+    }
+
+    /// Refreshes device readings once and posts the zero-privacy technical snapshot when the user clicks Send.
+    static func upload(model: AppModel, endpoint: URL? = nil, session: URLSession? = nil) async throws -> UploadReceipt {
+        let targetURL = try endpoint.map {
+            try validateUploadEndpoint($0)
+            return $0
+        } ?? resolvedUploadEndpoint()
+
+        await model.devices.refreshForDiagnostics()
+        try? await MonotonicClock.sleep(for: .milliseconds(300))
+        guard let payload = uploadJSON(model: model) else { throw UploadError.invalidPayload }
+        return try await sendUploadPayload(payload, to: targetURL, session: session)
+    }
+
+    nonisolated static func sendUploadPayload(_ payload: Data, to endpoint: URL, session: URLSession? = nil) async throws -> UploadReceipt {
+        try validateUploadEndpoint(endpoint)
+        guard payload.count <= maxUploadBytes else { throw UploadError.payloadTooLarge }
+
+        let ownedSession: URLSession?
+        let activeSession: URLSession
+        if let session {
+            ownedSession = nil
+            activeSession = session
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieAcceptPolicy = .never
+            configuration.httpShouldUsePipelining = false
+            configuration.urlCache = nil
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.httpAdditionalHeaders = [
+                "User-Agent": "MijiaLAN",
+                "Accept-Language": "en",
+            ]
+            configuration.timeoutIntervalForRequest = 15
+            configuration.timeoutIntervalForResource = 20
+            let created = URLSession(configuration: configuration)
+            ownedSession = created
+            activeSession = created
+        }
+        defer { ownedSession?.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("MijiaLAN", forHTTPHeaderField: "User-Agent")
+        request.setValue("en", forHTTPHeaderField: "Accept-Language")
+        request.httpBody = payload
+
+        let (data, response) = try await activeSession.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw UploadError.invalidResponse }
+
+        switch http.statusCode {
+        case 200, 201:
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawCode = object["code"] as? String else {
+                throw UploadError.invalidResponse
+            }
+            let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty, code.count <= 32 else { throw UploadError.invalidResponse }
+            return UploadReceipt(
+                code: code,
+                expiresAt: object["expiresAt"] as? String,
+                retentionDays: object["retentionDays"] as? Int
+            )
+        case 413:
+            throw UploadError.payloadTooLarge
+        case 429:
+            let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+            throw UploadError.rateLimited(retryAfterSeconds: retryAfter)
+        default:
+            let serverMessage = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw UploadError.rejected(statusCode: http.statusCode, message: serverMessage)
+        }
     }
 
     private static func addLANEvidence(_ device: LANDeviceDiagnostics, to row: inout [String: Any]) {

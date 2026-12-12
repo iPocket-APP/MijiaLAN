@@ -154,6 +154,8 @@ struct ControlCenterButtonStyle: ButtonStyle {
         configuration.label
             .contentShape(.rect(cornerRadius: radius))
             .background(Color.primary.opacity(configuration.isPressed ? 0.12 : hovered ? 0.055 : 0), in: .rect(cornerRadius: radius))
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
             .onHover { hovered = $0 }
     }
 }

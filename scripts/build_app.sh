@@ -141,6 +141,14 @@ plutil -lint "$LOGIN_ITEM/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Merge '$APP/Contents/Resources/AppIcon-info.plist'" "$APP/Contents/Info.plist"
 rm "$APP/Contents/Resources/AppIcon-info.plist"
 python3 "$ROOT/scripts/sparkle_updates.py" configure-app "$APP"
+if [[ -n "${MIJIALAN_DIAGNOSTICS_ENDPOINT:-}" ]]; then
+    [[ "$MIJIALAN_DIAGNOSTICS_ENDPOINT" =~ ^https://[^[:space:]]+$ ]] || {
+        echo "MIJIALAN_DIAGNOSTICS_ENDPOINT must be an https:// URL" >&2
+        exit 1
+    }
+    /usr/libexec/PlistBuddy -c "Add :MijiaLANDiagnosticsEndpoint string" "$APP/Contents/Info.plist"
+    plutil -replace MijiaLANDiagnosticsEndpoint -string "$MIJIALAN_DIAGNOSTICS_ENDPOINT" "$APP/Contents/Info.plist"
+fi
 plutil -lint "$APP/Contents/Info.plist"
 if [[ "${MIJIALAN_UNIVERSAL:-0}" == 1 ]]; then
     for ARCH in arm64 x86_64; do

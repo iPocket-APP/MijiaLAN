@@ -96,6 +96,9 @@ public actor HAPSession {
 
         // Header encodes PLAINTEXT length N; ciphertext occupies N bytes, auth tag 16 bytes.
         let plaintextLength = Int(buffer[buffer.startIndex]) | (Int(buffer[buffer.startIndex + 1]) << 8)
+        guard plaintextLength <= Self.maxFramePlaintext else {
+            throw HAPCryptoError.decryptionFailed
+        }
         let totalFrameSize = 2 + plaintextLength + 16
 
         guard buffer.count >= totalFrameSize else { return nil }  // incomplete frame — wait

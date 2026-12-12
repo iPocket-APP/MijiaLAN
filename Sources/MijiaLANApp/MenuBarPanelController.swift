@@ -252,6 +252,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate, NSMenuItemValida
     @objc private func applicationWillTerminate() {
         iconObservation?.cancel()
         pendingShow?.cancel()
+        model.shutdown()
         presentation.stop()
         contentLifetime.stop()
         removeEventMonitors()

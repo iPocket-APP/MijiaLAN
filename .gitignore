@@ -41,3 +41,13 @@ credentials*.json
 /design-qa.md
 /docs/*-2026-*.md
 /docs/device-interface-matrix*.md
+
+# Diagnostics Worker build output and local state.
+.wrangler/
+.cloudflare/
+server/**/node_modules/
+server/**/.cloudflare/
+server/**/.wrangler/
+server/**/dist/
+server/**/.dev.vars
+server/**/.dev.vars.*

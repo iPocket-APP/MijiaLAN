@@ -91,7 +91,9 @@ struct PanelWindowSizing: NSViewRepresentable {
                     abs(current.width - size.width) > 0.5 || abs(current.height - size.height) > 0.5 else { return }
             // SwiftUI is already animating the finite panel bounds. Do not
             // force a synchronous redraw of a half-updated hosting hierarchy.
+            let shrank = current.height - size.height > 0.5 || current.width - size.width > 0.5
             window.setFrame(frame, display: false, animate: false)
+            if shrank { window.invalidateShadow() }
             recordWindowFrame()
             logger.debug("Panel host resized: \(Int(current.width))x\(Int(current.height)) → \(Int(size.width))x\(Int(size.height)); icon anchor: \(anchor != nil)")
         }

@@ -99,11 +99,31 @@ struct ProbeScheduler: Sendable {
         entries[did] = entry
     }
 
-    mutating func markOffline(_ did: String, now: Date) {
+    mutating func markOffline(_ did: String, now: Date, backoffFailures: Int = 0, jitter: Double = 1) {
         guard var entry = entries[did], entry.online else { return }
         entry.online = false
-        entry.retry.nextRetryAt = now
+        if backoffFailures > 0 {
+            let failures = min(ProbeRetryPolicy.maximumFailures, backoffFailures)
+            entry.retry = ProbeRetryState(
+                consecutiveFailures: failures,
+                nextRetryAt: now.addingTimeInterval(policy.interval(afterFailures: failures, jitter: jitter))
+            )
+        } else {
+            entry.retry.nextRetryAt = now
+        }
         entries[did] = entry
+    }
+
+    /// Resets exponential backoff for offline devices and schedules an immediate probe (e.g. after system wake or LAN reconnect).
+    mutating func resetOfflineBackoff(excluding excluded: Set<String> = []) {
+        for (did, var entry) in entries where !entry.online && !excluded.contains(did) {
+            entry.retry.consecutiveFailures = 0
+            entry.retry.nextRetryAt = nil
+            if entry.job == nil, entry.queued == nil || Priority.discovery.rawValue < entry.queued!.rawValue {
+                entry.queued = .discovery
+            }
+            entries[did] = entry
+        }
     }
 
     /// A successful authenticated read/write also restores an offline device without waiting for its timer.

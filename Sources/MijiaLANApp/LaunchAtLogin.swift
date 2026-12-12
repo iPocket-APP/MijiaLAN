@@ -2,9 +2,8 @@ import AppKit
 import MijiaCore
 import ServiceManagement
 
-@MainActor
 enum LaunchAtLogin {
-    enum Status: Equatable {
+    enum Status: Equatable, Sendable {
         case enabled
         case disabled
         case requiresApproval
@@ -35,6 +34,13 @@ enum LaunchAtLogin {
         return montereyStatus
     }
 
+    /// Queries ServiceManagement off the main thread so opening Settings never blocks on XPC to `smd`/`backgroundtaskmanagementd`.
+    static func statusAsync() async -> Status {
+        await Task.detached(priority: .userInitiated) {
+            Self.status
+        }.value
+    }
+
     @available(macOS, deprecated: 13, message: "Use SMAppService on macOS 13 and later")
     private static var montereyStatus: Status {
         guard let identifier = helperIdentifier else { return .unavailable }
@@ -61,6 +67,14 @@ enum LaunchAtLogin {
         }
     }
 
+    static func setEnabledAsync(_ enabled: Bool) async throws -> Status {
+        try await Task.detached(priority: .userInitiated) {
+            try Self.setEnabled(enabled)
+            return Self.status
+        }.value
+    }
+
+    @MainActor
     static func openSystemSettings() {
         if #available(macOS 13, *) { SMAppService.openSystemSettingsLoginItems() }
     }

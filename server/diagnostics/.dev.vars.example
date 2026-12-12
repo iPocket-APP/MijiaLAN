@@ -1,0 +1,2 @@
+# Generate a strong token (at least 24 chars), e.g.: openssl rand -base64 32
+ADMIN_TOKEN=replace-with-a-random-32-byte-admin-token

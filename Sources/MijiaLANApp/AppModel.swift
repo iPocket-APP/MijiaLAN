@@ -1,9 +1,11 @@
+import AppKit
 import Foundation
 import MijiaSupport
 import MijiaCore
 import MijiaHomeKitBridge
 import MijiaLAN
 import Combine
+import Network
 import os
 
 /// Owns the app's Keychain item, the device config, the LAN API and the HomeKit bridge.
@@ -90,6 +92,16 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var diagnosticsExport: DiagnosticsExport = .idle
 
+    enum DiagnosticsUpload: Equatable {
+        case idle
+        case sending
+        case sent(DiagnosticReport.UploadReceipt)
+        case failed(String)
+    }
+    nonisolated static let diagnosticsUploadCooldownSeconds: TimeInterval = 60
+    @Published private(set) var diagnosticsUpload: DiagnosticsUpload = .idle
+    @Published private(set) var diagnosticsUploadCooldownUntil: Date?
+
     let store: HomeStore
     let bridge: HomeKitBridgeController
     let setupGuideProgress: SetupGuideProgress
@@ -102,10 +114,14 @@ final class AppModel: ObservableObject {
     private let api: LANMiotAPI
     private var importTask: Task<Void, Never>?
     private var rediscoveryTask: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryMonitor: NetworkRecoveryMonitor?
+    private var diagnosticsCooldownTask: Task<Void, Never>?
     private var specRecovery: Task<Void, Never>?
     private var bridgeAttached = false
     private var homeKitSelectionObservation: AnyCancellable?
     private var homeKitSupport: (revision: UInt64, devices: [String: Bool]) = (0, [:])
+    private var homeKitLegacyDevices: (revision: UInt64, devices: [String: SmartDevice]) = (0, [:])
     private var homeKitServiceLists: (revision: UInt64, names: Int, devices: [String: [CapabilityHomeKitService]]) = (0, 0, [:])
     private let usesPreviewDevices: Bool
     private let logger = Logger(subsystem: "com.mijialan.MijiaLAN", category: "App")
@@ -179,7 +195,21 @@ final class AppModel: ObservableObject {
         if preview || (ephemeral && environment["MIJIALAN_SNAPSHOT"] != nil) { bridge.isEnabled = false }
         recoverMissingSpecs()
         attachBridgeIfNeeded()
-        if !preview { startRediscoveryLoop() }
+        if !preview {
+            startRediscoveryLoop()
+            if !ephemeral && environment["MIJIALAN_SNAPSHOT"] == nil {
+                startRecoveryMonitoring()
+            }
+        }
+    }
+
+    func shutdown() {
+        importTask?.cancel(); importTask = nil
+        rediscoveryTask?.cancel(); rediscoveryTask = nil
+        recoveryTask?.cancel(); recoveryTask = nil
+        diagnosticsCooldownTask?.cancel(); diagnosticsCooldownTask = nil
+        specRecovery?.cancel(); specRecovery = nil
+        recoveryMonitor = nil
     }
 
     // MARK: Devices
@@ -229,7 +259,11 @@ final class AppModel: ObservableObject {
         let revision = devices.structureRevision, names = bridge.serviceNamesRevision
         if homeKitServiceLists.revision != revision || homeKitServiceLists.names != names { homeKitServiceLists = (revision, names, [:]) }
         if let known = homeKitServiceLists.devices[device.did] { return known }
-        let legacy = devices.synthesizedHome().devices.first { $0.id == device.did }
+        if homeKitLegacyDevices.revision != revision {
+            let mapped = Dictionary(devices.synthesizedHome().devices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            homeKitLegacyDevices = (revision, mapped)
+        }
+        let legacy = homeKitLegacyDevices.devices[device.did]
         let services = bridge.homeServices(for: snapshot, legacyDevice: legacy)
         homeKitServiceLists.devices[device.did] = services
         return services
@@ -259,6 +293,13 @@ final class AppModel: ObservableObject {
         let supported = CapabilityHomeKitMapper.mapsToHome(snapshot)
         homeKitSupport.devices[device.did] = supported
         return supported
+    }
+
+    /// Pre-warms HomeKit support flags off the navigation critical path so opening Settings never stalls on first render.
+    func warmHomeKitCaches() {
+        for device in config.devices {
+            _ = homeKitSupports(device)
+        }
     }
 
     func remove(_ device: LocalDevice) {
@@ -404,6 +445,50 @@ final class AppModel: ObservableObject {
 
     // MARK: Diagnostics
 
+    var isBusyWithDiagnostics: Bool {
+        diagnosticsExport == .collecting || diagnosticsUpload == .sending
+    }
+
+    func remainingDiagnosticsCooldownSeconds(at now: Date = Date()) -> Int {
+        guard let until = diagnosticsUploadCooldownUntil else { return 0 }
+        return max(0, Int(ceil(until.timeIntervalSince(now))))
+    }
+
+    /// Sends the zero-privacy report to our diagnostics Worker only when the user explicitly clicks the button,
+    /// capped at once per 60 seconds matching the Worker edge rate limit.
+    func sendDiagnostics(endpoint: URL? = nil, session: URLSession? = nil) {
+        guard !isBusyWithDiagnostics, remainingDiagnosticsCooldownSeconds() == 0 else { return }
+        diagnosticsUpload = .sending
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let receipt = try await DiagnosticReport.upload(model: self, endpoint: endpoint, session: session)
+                self.diagnosticsUpload = .sent(receipt)
+                self.armDiagnosticsCooldown(seconds: Self.diagnosticsUploadCooldownSeconds)
+            } catch let error as DiagnosticReport.UploadError {
+                if case .rateLimited(let retryAfter) = error {
+                    self.armDiagnosticsCooldown(seconds: TimeInterval(retryAfter ?? Int(Self.diagnosticsUploadCooldownSeconds)))
+                }
+                self.diagnosticsUpload = .failed(Self.describe(error))
+            } catch {
+                self.diagnosticsUpload = .failed(Self.describe(error))
+            }
+        }
+    }
+
+    private func armDiagnosticsCooldown(seconds: TimeInterval, from now: Date = Date()) {
+        let clamped = max(1, min(seconds, 3600))
+        diagnosticsUploadCooldownUntil = now.addingTimeInterval(clamped)
+        diagnosticsCooldownTask?.cancel()
+        diagnosticsCooldownTask = Task { [weak self] in
+            try? await MonotonicClock.sleep(for: .milliseconds(Int(clamped * 1000) + 50))
+            guard !Task.isCancelled, let self else { return }
+            if let current = self.diagnosticsUploadCooldownUntil, current <= Date() {
+                self.diagnosticsUploadCooldownUntil = nil
+            }
+        }
+    }
+
     /// Owned here rather than by the settings view: Finder or Mail taking focus closes the menu-bar panel.
     func exportDiagnostics() {
         export { DiagnosticReport.reveal($0) }
@@ -416,7 +501,7 @@ final class AppModel: ObservableObject {
     }
 
     private func export(then deliver: @escaping @MainActor (URL) -> Void) {
-        guard diagnosticsExport != .collecting else { return }
+        guard !isBusyWithDiagnostics else { return }
         diagnosticsExport = .collecting
         Task {
             do {
@@ -454,6 +539,26 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 self.recoverMissingSpecs()
             }
+        }
+    }
+
+    private func startRecoveryMonitoring() {
+        recoveryMonitor = NetworkRecoveryMonitor { [weak self] reason in
+            Task { @MainActor [weak self] in
+                self?.scheduleNetworkRecovery(reason: reason)
+            }
+        }
+    }
+
+    private func scheduleNetworkRecovery(reason: String) {
+        recoveryTask?.cancel()
+        recoveryTask = Task { [weak self] in
+            do { try await MonotonicClock.sleep(for: .seconds(2)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.logger.info("Rediscovering LAN and refreshing probes after \(reason, privacy: .public)")
+            await self.rediscover()
+            await self.devices.refreshNow()
+            self.recoverMissingSpecs()
         }
     }
 
@@ -612,5 +717,47 @@ final class ConfigBox: @unchecked Sendable {
     var value: LocalHomeConfig {
         get { lock.withLock { config } }
         set { lock.withLock { config = newValue } }
+    }
+}
+
+/// Watches macOS wake events and LAN path changes off the main actor, releasing both cleanly on teardown.
+private final class NetworkRecoveryMonitor: @unchecked Sendable {
+    private let lock = NSLock()
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "MijiaLAN.networkMonitor", qos: .utility)
+    private var wakeObserver: (any NSObjectProtocol)?
+    private var lastSignature: (status: NWPath.Status, interfaces: [String], gateways: [String])?
+
+    init(onRecovery: @escaping @Sendable (String) -> Void) {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
+        ) { _ in
+            onRecovery("wake")
+        }
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let signature = (
+                status: path.status,
+                interfaces: path.availableInterfaces.map(\.name).sorted(),
+                gateways: path.gateways.map { String(describing: $0) }.sorted()
+            )
+            let shouldRecover = self.lock.withLock { () -> Bool in
+                defer { self.lastSignature = signature }
+                guard let previous = self.lastSignature else { return false }
+                guard signature.status == .satisfied else { return false }
+                return previous.status != .satisfied
+                    || previous.interfaces != signature.interfaces
+                    || previous.gateways != signature.gateways
+            }
+            if shouldRecover { onRecovery("network") }
+        }
+        monitor.start(queue: queue)
+    }
+
+    deinit {
+        monitor.cancel()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 }
