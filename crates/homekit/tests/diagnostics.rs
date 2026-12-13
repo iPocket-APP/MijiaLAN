@@ -411,3 +411,95 @@ fn upload_client_enforces_https_fixed_headers_and_parses_receipt_and_rate_limits
 
     handle.join().unwrap();
 }
+
+#[test]
+fn feedback_sanitization_strips_secrets_contacts_cjk_adjacent_identifiers_and_bounds_length() {
+    use diagnostics::{
+        DiagnosticFeedback, FeedbackCategory, MAX_FEEDBACK_MESSAGE_CHARS, sanitize_feedback_message,
+    };
+
+    let mixed = concat!(
+        "路由器192.168.31.57连不上，配对码123-45-678或X-HM://001234ABCD扫不上\r\n\r\n\r\n",
+        "令牌00112233445566778899aabbccddeeff网卡AA:BB:CC:DD:EE:FF，",
+        "手机138-1234-5678 139 8765 4321直连13612345678，",
+        "邮箱user.name+tag@example.com，账号did是987654321，错误码 -70402 正常保留\x00\x07"
+    );
+    let cleaned = sanitize_feedback_message(mixed);
+    for secret in [
+        "192.168.31.57",
+        "123-45-678",
+        "X-HM://001234ABCD",
+        "00112233445566778899aabbccddeeff",
+        "AA:BB:CC:DD:EE:FF",
+        "138-1234-5678",
+        "139 8765 4321",
+        "13612345678",
+        "user.name+tag@example.com",
+        "987654321",
+        "\r",
+        "\x00",
+        "\x07",
+        "\n\n\n",
+    ] {
+        assert!(
+            !cleaned.contains(secret),
+            "feedback leaked forbidden fragment: {secret} in {cleaned}"
+        );
+    }
+    assert!(cleaned.contains("-70402"), "technical error code preserved");
+    assert!(cleaned.contains("路由器") && cleaned.contains("扫不上"));
+
+    let overlong = "故".repeat(620);
+    let truncated = sanitize_feedback_message(&overlong);
+    assert_eq!(truncated.chars().count(), MAX_FEEDBACK_MESSAGE_CHARS);
+
+    let store = Arc::new(Store::memory());
+    let engine = Arc::new(Engine::new(store, false));
+    let bridge = HomeKit::new(engine.clone());
+    let app = ApplicationInfo {
+        version: "0.5.1".into(),
+        build: "19".into(),
+        os_version: "15.4".into(),
+    };
+
+    let empty_fb = DiagnosticFeedback {
+        category: None,
+        message: "   \n\t  ".into(),
+    };
+    let without_fb = diagnostics::upload_report_with_feedback(
+        &engine,
+        &bridge,
+        &app,
+        diagnostics::UploadPlatform::Macos,
+        Some(&empty_fb),
+    );
+    assert!(without_fb.get("feedback").is_none());
+
+    let category_only = DiagnosticFeedback {
+        category: Some(FeedbackCategory::Pairing),
+        message: "   ".into(),
+    };
+    let with_cat = diagnostics::upload_report_with_feedback(
+        &engine,
+        &bridge,
+        &app,
+        diagnostics::UploadPlatform::Macos,
+        Some(&category_only),
+    );
+    assert_eq!(with_cat["feedback"], json!({"category": "pairing"}));
+
+    let full_fb = DiagnosticFeedback {
+        category: Some(FeedbackCategory::Offline),
+        message: "净化器在 192.168.1.9 唤醒后离线，联系 me@test.org".into(),
+    };
+    let with_full = diagnostics::upload_report_with_feedback(
+        &engine,
+        &bridge,
+        &app,
+        diagnostics::UploadPlatform::Windows,
+        Some(&full_fb),
+    );
+    assert_eq!(with_full["feedback"]["category"], "offline");
+    let msg = with_full["feedback"]["message"].as_str().unwrap();
+    assert!(!msg.contains("192.168.1.9") && !msg.contains("me@test.org"));
+}

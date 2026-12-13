@@ -3,7 +3,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
     switch::Switch,
 };
@@ -15,6 +15,7 @@ use mijialan_core::{
 use mijialan_homekit::mapping::maps_to_home;
 use mijialan_homekit::{
     HomeKit,
+    diagnostics::{DiagnosticFeedback, FeedbackCategory, MAX_FEEDBACK_MESSAGE_CHARS},
     mapping::{HomeService, home_services, select_device, select_service},
 };
 use serde_json::{Value, json};
@@ -71,6 +72,7 @@ enum Page {
     Bridge,
     PairingDiagnostics,
     Settings,
+    Feedback,
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     DevicesManagement,
 }
@@ -84,6 +86,8 @@ pub struct UiSession {
     login: Arc<mijialan_core::import_job::ImportJob>,
     guide_child: Option<Page>,
     probe_offline: bool,
+    feedback_category: Option<FeedbackCategory>,
+    feedback_message: String,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     compact: compact::PanelSession,
 }
@@ -99,6 +103,8 @@ impl Default for UiSession {
             login: Arc::new(mijialan_core::import_job::ImportJob::default()),
             guide_child: None,
             probe_offline: false,
+            feedback_category: None,
+            feedback_message: String::new(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             compact: compact::PanelSession::default(),
         }
@@ -147,6 +153,7 @@ pub struct Dashboard {
     name: Entity<InputState>,
     host: Entity<InputState>,
     token: Entity<InputState>,
+    feedback_input: Entity<InputState>,
     status: String,
     error: bool,
     busy: usize,
@@ -239,7 +246,29 @@ impl Dashboard {
         let page = saved.page.clone();
         let room = saved.room.clone();
         let drafts = saved.drafts.clone();
+        let saved_feedback_message = saved.feedback_message.clone();
         drop(saved);
+        let feedback_placeholder = if mijialan_core::localization::english() {
+            "Describe what happened, e.g. Home shows No Response after waking from sleep…"
+        } else {
+            "请简要描述现象或复现步骤，例如：唤醒后家庭 App 显示无响应…"
+        };
+        let feedback_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(4)
+                .default_value(saved_feedback_message)
+                .placeholder(feedback_placeholder)
+        });
+        subscriptions.push(cx.subscribe(
+            &feedback_input,
+            |this: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.session.borrow_mut().feedback_message = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
         #[allow(
             unused_mut,
             reason = "macOS restores compact form state after construction"
@@ -257,6 +286,7 @@ impl Dashboard {
                     .placeholder("32 位设备 Token")
                     .masked(true)
             }),
+            feedback_input,
             status: "设备控制通过局域网完成".into(),
             error: false,
             busy: 0,
@@ -287,6 +317,37 @@ impl Dashboard {
         self.page = page;
         self.error = false;
         cx.notify();
+    }
+    fn toggle_feedback_category(&mut self, category: FeedbackCategory, cx: &mut Context<Self>) {
+        let mut session = self.session.borrow_mut();
+        if session.feedback_category == Some(category) {
+            session.feedback_category = None;
+        } else {
+            session.feedback_category = Some(category);
+        }
+        drop(session);
+        cx.notify();
+    }
+    fn submit_feedback(&mut self, cx: &mut Context<Self>) {
+        if self.engine.is_demo() {
+            return;
+        }
+        let category = self.session.borrow().feedback_category;
+        let message = self.feedback_input.read(cx).value().to_string();
+        let feedback = DiagnosticFeedback { category, message };
+        if feedback.is_empty() {
+            return;
+        }
+        let session = self.session.clone();
+        crate::diagnostics::send_feedback(
+            feedback,
+            move |_| {
+                let mut s = session.borrow_mut();
+                s.feedback_category = None;
+                s.feedback_message.clear();
+            },
+            cx,
+        );
     }
     fn run(
         &mut self,
@@ -491,6 +552,7 @@ impl Dashboard {
             ("add", "添加设备", Page::Add),
             ("login", "扫码导入", Page::Login),
             ("bridge", "家庭桥接", Page::Bridge),
+            ("feedback", "遇到问题？", Page::Feedback),
             ("settings", "设置", Page::Settings),
         ] {
             let selected = std::mem::discriminant(&self.page) == std::mem::discriminant(&page);
@@ -1822,6 +1884,179 @@ impl Dashboard {
             )
             .into_any_element()
     }
+    fn feedback_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.session.borrow().feedback_category;
+        let text_value = self.feedback_input.read(cx).value().to_string();
+        let char_count = text_value.chars().count().min(MAX_FEEDBACK_MESSAGE_CHARS);
+        let has_content = selected.is_some() || !text_value.trim().is_empty();
+        let diag = cx.global::<crate::diagnostics::Diagnostics>();
+        let upload_state = diag.feedback_upload_state();
+        let copied_code = diag.feedback_copied_code();
+        let can_submit = has_content && diag.can_send() && !self.engine.is_demo();
+        let button_label = diag.feedback_button_label();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .max_w(px(640.))
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t("遇到问题？")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(
+                        "选择问题类型或填写现象描述，当前零隐私技术快照将一并发送。",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(t("问题类型")),
+                    )
+                    .child(
+                        div().flex().flex_wrap().gap_2().children(
+                            FeedbackCategory::ALL.into_iter().map(|cat| {
+                                let is_on = selected == Some(cat);
+                                let label_text = if mijialan_core::localization::english() {
+                                    cat.en_label()
+                                } else {
+                                    cat.zh_label()
+                                };
+                                Button::new(SharedString::from(format!(
+                                    "wide-feedback-cat:{}",
+                                    cat.as_str()
+                                )))
+                                .when(is_on, |b| b.primary())
+                                .label(label_text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_feedback_category(cat, cx);
+                                }))
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(t("问题描述")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{char_count}/{MAX_FEEDBACK_MESSAGE_CHARS}")),
+                            ),
+                    )
+                    .child(Input::new(&self.feedback_input).h(px(108.))),
+            )
+            .when_some(
+                match upload_state {
+                    crate::diagnostics::UploadState::Sent(receipt) => Some(Ok(receipt.code)),
+                    crate::diagnostics::UploadState::Failed(message) => Some(Err(message)),
+                    _ => None,
+                },
+                |view, outcome| match outcome {
+                    Ok(code) => {
+                        let copied = copied_code.as_deref() == Some(code.as_str());
+                        let copy_target = code.clone();
+                        view.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(format!(
+                                                    "{} · {code}",
+                                                    t("已发送至诊断后台")
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("wide-copy-feedback-code")
+                                                .primary()
+                                                .label(t(if copied {
+                                                    "已复制"
+                                                } else {
+                                                    "复制诊断码"
+                                                }))
+                                                .on_click(move |_, _, cx| {
+                                                    crate::diagnostics::copy_feedback_code(
+                                                        copy_target.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t("如需进一步联系支持，可附上此诊断码。")),
+                                ),
+                        )
+                    }
+                    Err(message) => view.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(format!("{} {message}", t("发送失败："))),
+                    ),
+                },
+            )
+            .child(
+                div().flex().items_center().gap_2().child(
+                    Button::new("wide-submit-feedback")
+                        .primary()
+                        .label(button_label)
+                        .disabled(!can_submit)
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_feedback(cx))),
+                ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(
+                        "不收集设备名称、房间名、实时读数、账号凭据或网络地址；填写内容中的敏感信息会自动脱敏。",
+                    )),
+            )
+            .into_any_element()
+    }
     fn panel(
         &mut self,
         content: AnyElement,
@@ -1876,6 +2111,9 @@ impl Dashboard {
                                     .disabled(self.busy > 0)
                                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                             )
+                            .child(Button::new("panel-feedback").label("?").on_click(
+                                cx.listener(|this, _, _, cx| this.go(Page::Feedback, cx)),
+                            ))
                             .child(Button::new("panel-settings").label(t("设置")).on_click(
                                 cx.listener(|this, _, _, cx| this.go(Page::Settings, cx)),
                             )),
@@ -1941,6 +2179,30 @@ impl Render for Dashboard {
         if let Some(page) = pending {
             self.go(page, cx);
         }
+        if cx.has_global::<crate::diagnostics::Diagnostics>()
+            && cx
+                .global::<crate::diagnostics::Diagnostics>()
+                .take_feedback_draft_clear()
+        {
+            {
+                let mut s = self.session.borrow_mut();
+                s.feedback_category = None;
+                s.feedback_message.clear();
+            }
+            self.feedback_input
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
+        let current_fb = self.feedback_input.read(cx).value().to_string();
+        if current_fb.chars().count() > MAX_FEEDBACK_MESSAGE_CHARS {
+            let truncated: String = current_fb
+                .chars()
+                .take(MAX_FEEDBACK_MESSAGE_CHARS)
+                .collect();
+            self.feedback_input.update(cx, |state, cx| {
+                state.set_value(truncated.clone(), window, cx);
+            });
+            self.session.borrow_mut().feedback_message = truncated;
+        }
         let login = self.session.borrow().login.clone();
         if let Some(result) = login.take_finished() {
             self.qr = None;
@@ -1999,6 +2261,7 @@ impl Render for Dashboard {
                 Page::Bridge => self.bridge_page(cx),
                 Page::PairingDiagnostics => self.pairing_diagnostics(false, cx),
                 Page::Settings => self.settings(cx),
+                Page::Feedback => self.feedback_page(cx),
                 Page::DevicesManagement => self.devices(cx),
             };
             let scroll = self
@@ -2068,6 +2331,13 @@ impl Render for Dashboard {
                                                 .on_click(
                                                     cx.listener(|this, _, _, cx| this.refresh(cx)),
                                                 ),
+                                        )
+                                        .child(
+                                            Button::new("top-feedback")
+                                                .label(t("遇到问题？"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.go(Page::Feedback, cx)
+                                                })),
                                         )
                                         .child(
                                             Button::new("top-add")

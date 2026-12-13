@@ -7,6 +7,9 @@ pub fn load(path: &str) -> Option<&'static [u8]> {
         "windows/icons/carrot.svg" => Some(include_bytes!(
             "../../../resources/windows/icons/carrot.svg"
         )),
+        "windows/icons/circle-help.svg" => Some(include_bytes!(
+            "../../../resources/windows/icons/circle-help.svg"
+        )),
         "windows/icons/coffee.svg" => Some(include_bytes!(
             "../../../resources/windows/icons/coffee.svg"
         )),
@@ -74,7 +77,8 @@ pub fn symbol_path(name: &str) -> String {
         "oven" => "windows/icons/microwave.svg",
         "square.grid.2x2" => "windows/icons/layout-grid.svg",
         "house" | "homekit" => "windows/icons/house.svg",
-        "lock" => "windows/icons/lock-keyhole.svg",
+        "lock" | "lock.shield" => "windows/icons/lock-keyhole.svg",
+        "questionmark.circle" => "windows/icons/circle-help.svg",
         "server.rack" => "windows/icons/server.svg",
         "wifi.slash" => "windows/icons/wifi-off.svg",
         "arrow.clockwise" => "windows/icons/refresh-cw.svg",

@@ -290,9 +290,153 @@ pub fn suggested_name(now: SystemTime) -> String {
 
 pub const UPLOAD_SCHEMA_VERSION: u64 = 2;
 pub const MAX_UPLOAD_BYTES: usize = 64 * 1024;
+pub const MAX_FEEDBACK_MESSAGE_CHARS: usize = 500;
 pub const UPLOAD_COOLDOWN: Duration = Duration::from_secs(60);
 pub const ENDPOINT_ENV_KEY: &str = "MIJIALAN_DIAGNOSTICS_ENDPOINT";
 pub const DEFAULT_UPLOAD_ENDPOINT: &str = "https://diagnostics.ipocket.xyz/api/v1/diagnostics";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeedbackCategory {
+    Pairing,
+    Offline,
+    Control,
+    Status,
+    Other,
+}
+
+impl FeedbackCategory {
+    pub const ALL: [Self; 5] = [
+        Self::Pairing,
+        Self::Offline,
+        Self::Control,
+        Self::Status,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pairing => "pairing",
+            Self::Offline => "offline",
+            Self::Control => "control",
+            Self::Status => "status",
+            Self::Other => "other",
+        }
+    }
+
+    pub const fn zh_label(self) -> &'static str {
+        match self {
+            Self::Pairing => "家庭配对",
+            Self::Offline => "设备离线",
+            Self::Control => "控制无响应",
+            Self::Status => "状态显示异常",
+            Self::Other => "其他",
+        }
+    }
+
+    pub const fn en_label(self) -> &'static str {
+        match self {
+            Self::Pairing => "Home Pairing",
+            Self::Offline => "Device Offline",
+            Self::Control => "Control Failed",
+            Self::Status => "Status Display",
+            Self::Other => "Other",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticFeedback {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<FeedbackCategory>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+impl DiagnosticFeedback {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            category: self.category,
+            message: sanitize_feedback_message(&self.message),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.category.is_none() && self.message.trim().is_empty()
+    }
+}
+
+pub fn sanitize_feedback_message(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len().min(2048));
+    let mut chars = raw.chars().take(2048).peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                normalized.push('\n');
+            }
+            '\n' => normalized.push('\n'),
+            '\t' => normalized.push(' '),
+            c if c.is_control() => {}
+            c => normalized.push(c),
+        }
+    }
+
+    static DIRECT_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let direct_patterns = DIRECT_PATTERNS.get_or_init(|| {
+        [
+            r"(?i)x-hm://[0-9a-z]+",
+            r"(?i)(?-u:\b)[0-9a-f]{32,}(?-u:\b)",
+            r"(?i)(?-u:\b)(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?-u:\b)",
+            r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
+        ]
+        .into_iter()
+        .map(|p| Regex::new(p).expect("feedback direct redaction regex"))
+        .collect()
+    });
+
+    static BOUNDED_NUMERIC_PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let bounded_patterns = BOUNDED_NUMERIC_PATTERNS.get_or_init(|| {
+        [
+            r"(?P<pre>^|[^0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?P<post>$|[^0-9])",
+            r"(?P<pre>^|[^0-9])[0-9]{3}-[0-9]{2}-[0-9]{3}(?P<post>$|[^0-9])",
+            r"(?P<pre>^|[^0-9])1[3-9][0-9][\s-][0-9]{4}[\s-][0-9]{4}(?P<post>$|[^0-9])",
+        ]
+        .into_iter()
+        .map(|p| Regex::new(p).expect("feedback bounded redaction regex"))
+        .collect()
+    });
+
+    static LONG_DIGITS: OnceLock<Regex> = OnceLock::new();
+    let long_digits = LONG_DIGITS.get_or_init(|| Regex::new(r"[0-9]{8,}").unwrap());
+
+    static EXCESS_NEWLINES: OnceLock<Regex> = OnceLock::new();
+    let excess_newlines = EXCESS_NEWLINES.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
+
+    let mut cleaned = normalized;
+    for pattern in direct_patterns {
+        cleaned = pattern.replace_all(&cleaned, "[redacted]").into_owned();
+    }
+    for pattern in bounded_patterns {
+        for _ in 0..8 {
+            let next = pattern
+                .replace_all(&cleaned, "${pre}[redacted]${post}")
+                .into_owned();
+            if next == cleaned {
+                break;
+            }
+            cleaned = next;
+        }
+    }
+    cleaned = redact(&cleaned);
+    cleaned = long_digits.replace_all(&cleaned, "[redacted]").into_owned();
+    cleaned = excess_newlines.replace_all(&cleaned, "\n\n").into_owned();
+    truncate_chars(cleaned.trim(), MAX_FEEDBACK_MESSAGE_CHARS)
+        .trim()
+        .to_owned()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadPlatform {
@@ -488,6 +632,16 @@ pub fn upload_report(
     home: &crate::HomeKit,
     application: &ApplicationInfo,
     platform: UploadPlatform,
+) -> Value {
+    upload_report_with_feedback(engine, home, application, platform, None)
+}
+
+pub fn upload_report_with_feedback(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    application: &ApplicationInfo,
+    platform: UploadPlatform,
+    feedback: Option<&DiagnosticFeedback>,
 ) -> Value {
     let states = engine.states();
     let probes = engine.probe_diagnostics();
@@ -718,6 +872,19 @@ pub fn upload_report(
     root.insert("keepsMacAwake".into(), json!(bridge.keeps_awake));
     root.insert("devices".into(), Value::Array(devices));
     root.insert("devicesWithoutSpecs".into(), Value::Array(without_specs));
+    if let Some(feedback) = feedback {
+        let clean = feedback.sanitized();
+        let mut fb = Map::new();
+        if let Some(category) = clean.category {
+            fb.insert("category".into(), json!(category.as_str()));
+        }
+        if !clean.message.is_empty() {
+            fb.insert("message".into(), json!(clean.message));
+        }
+        if !fb.is_empty() {
+            root.insert("feedback".into(), Value::Object(fb));
+        }
+    }
     Value::Object(root)
 }
 
@@ -828,9 +995,30 @@ pub fn upload(
     platform: UploadPlatform,
     endpoint: Option<&Url>,
 ) -> Result<UploadReceipt, UploadError> {
+    upload_with_feedback(engine, home, application, platform, None, endpoint)
+}
+
+pub fn upload_with_feedback(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    application: &ApplicationInfo,
+    platform: UploadPlatform,
+    feedback: Option<&DiagnosticFeedback>,
+    endpoint: Option<&Url>,
+) -> Result<UploadReceipt, UploadError> {
     if engine.is_demo() {
         return Err(UploadError::DemoMode);
     }
+    let clean_feedback = match feedback {
+        Some(fb) => {
+            let clean = fb.sanitized();
+            if clean.is_empty() {
+                return Err(UploadError::InvalidPayload);
+            }
+            Some(clean)
+        }
+        None => None,
+    };
     let target = match endpoint {
         Some(url) => {
             validate_upload_endpoint(url)?;
@@ -839,7 +1027,8 @@ pub fn upload(
         None => resolved_upload_endpoint()?,
     };
     engine.refresh_all();
-    let report = upload_report(engine, home, application, platform);
+    let report =
+        upload_report_with_feedback(engine, home, application, platform, clean_feedback.as_ref());
     let payload = serde_json::to_vec(&report).map_err(|_| UploadError::InvalidPayload)?;
     send_upload_payload(&payload, &target)
 }

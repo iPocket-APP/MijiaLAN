@@ -63,6 +63,25 @@ pub fn text(value: impl AsRef<str>) -> String {
         "复制诊断码" => "Copy Code",
         "已复制" => "Copied",
         "反馈问题时请附上该诊断码。" => "Include this code when reporting your issue.",
+        "遇到问题？" => "Report an Issue",
+        "选择问题类型或填写现象描述，当前零隐私技术快照将一并发送。" => {
+            "Select an issue type or describe what happened. A zero-privacy technical snapshot will be attached automatically."
+        }
+        "问题类型" => "Issue Type",
+        "家庭配对" => "Home Pairing",
+        "控制无响应" => "Control Failed",
+        "状态显示异常" => "Status Display",
+        "其他" => "Other",
+        "问题描述" => "Description",
+        "发送反馈与诊断" => "Send Feedback & Diagnostics",
+        "已发送至诊断后台" => "Sent to Diagnostics",
+        "如需进一步联系支持，可附上此诊断码。" => {
+            "Keep this code handy if you contact support."
+        }
+        "不收集设备名称、房间名、实时读数、账号凭据或网络地址；填写内容中的敏感信息会自动脱敏。" => {
+            "Never collects device or room names, live values, credentials, or addresses. Sensitive text is redacted automatically."
+        }
+        "演示模式不发送在线反馈。" => "Online feedback is disabled in demo mode.",
         "发送失败：" => "Could not send:",
         "导出" => "Export",
         "正在导出…" => "Exporting…",

@@ -4,8 +4,9 @@ use mijialan_core::{Engine, localization::text as t};
 use mijialan_homekit::{
     HomeKit,
     diagnostics::{
-        ApplicationInfo, Checks, UPLOAD_COOLDOWN, UploadError, UploadPlatform, UploadReceipt,
-        report_with_checks, suggested_name, upload, write_report,
+        ApplicationInfo, Checks, DiagnosticFeedback, UPLOAD_COOLDOWN, UploadError, UploadPlatform,
+        UploadReceipt, report_with_checks, suggested_name, upload, upload_with_feedback,
+        write_report,
     },
 };
 use std::{
@@ -38,8 +39,11 @@ pub enum UploadState {
 struct Inner {
     export: ExportState,
     upload: UploadState,
+    feedback_upload: UploadState,
     cooldown_until: Option<Instant>,
     copied_code: Option<String>,
+    feedback_copied_code: Option<String>,
+    clear_feedback_draft: bool,
 }
 
 #[derive(Clone)]
@@ -66,6 +70,21 @@ impl Diagnostics {
     pub fn copied_code(&self) -> Option<String> {
         self.inner.lock().unwrap().copied_code.clone()
     }
+    pub fn feedback_upload_state(&self) -> UploadState {
+        self.inner.lock().unwrap().feedback_upload.clone()
+    }
+    pub fn feedback_copied_code(&self) -> Option<String> {
+        self.inner.lock().unwrap().feedback_copied_code.clone()
+    }
+    pub fn feedback_sending(&self) -> bool {
+        matches!(self.feedback_upload_state(), UploadState::Sending)
+    }
+    pub fn take_feedback_draft_clear(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let should_clear = inner.clear_feedback_draft;
+        inner.clear_feedback_draft = false;
+        should_clear
+    }
     pub fn collecting(&self) -> bool {
         matches!(self.state(), ExportState::Collecting)
     }
@@ -76,6 +95,7 @@ impl Diagnostics {
         let inner = self.inner.lock().unwrap();
         matches!(inner.export, ExportState::Collecting)
             || matches!(inner.upload, UploadState::Sending)
+            || matches!(inner.feedback_upload, UploadState::Sending)
     }
     pub fn cooldown_remaining(&self) -> u64 {
         self.cooldown_remaining_at(Instant::now())
@@ -112,6 +132,18 @@ impl Diagnostics {
             base
         }
     }
+    pub fn feedback_button_label(&self) -> String {
+        if self.feedback_sending() {
+            return t("正在读取并发送…");
+        }
+        let base = t("发送反馈与诊断");
+        let remaining = self.cooldown_remaining();
+        if remaining > 0 {
+            format!("{base} ({remaining}s)")
+        } else {
+            base
+        }
+    }
     pub fn subtitle(&self) -> String {
         match self.state() {
             ExportState::Idle => t(
@@ -130,6 +162,7 @@ impl Diagnostics {
         let mut inner = self.inner.lock().unwrap();
         if matches!(inner.export, ExportState::Collecting)
             || matches!(inner.upload, UploadState::Sending)
+            || matches!(inner.feedback_upload, UploadState::Sending)
         {
             return false;
         }
@@ -140,6 +173,7 @@ impl Diagnostics {
         let mut inner = self.inner.lock().unwrap();
         if matches!(inner.export, ExportState::Collecting)
             || matches!(inner.upload, UploadState::Sending)
+            || matches!(inner.feedback_upload, UploadState::Sending)
         {
             return false;
         }
@@ -148,6 +182,21 @@ impl Diagnostics {
         }
         inner.upload = UploadState::Sending;
         inner.copied_code = None;
+        true
+    }
+    fn begin_feedback_upload_at(&self, now: Instant) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.export, ExportState::Collecting)
+            || matches!(inner.upload, UploadState::Sending)
+            || matches!(inner.feedback_upload, UploadState::Sending)
+        {
+            return false;
+        }
+        if inner.cooldown_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        inner.feedback_upload = UploadState::Sending;
+        inner.feedback_copied_code = None;
         true
     }
     fn finish_upload_at(&self, result: Result<UploadReceipt, UploadError>, now: Instant) -> bool {
@@ -171,6 +220,35 @@ impl Diagnostics {
             }
         }
         armed_cooldown
+    }
+    fn finish_feedback_upload_at(
+        &self,
+        result: Result<UploadReceipt, UploadError>,
+        now: Instant,
+    ) -> (bool, bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let mut armed_cooldown = false;
+        let mut succeeded = false;
+        match result {
+            Ok(receipt) => {
+                inner.cooldown_until = Some(now + UPLOAD_COOLDOWN);
+                inner.feedback_upload = UploadState::Sent(receipt);
+                inner.clear_feedback_draft = true;
+                armed_cooldown = true;
+                succeeded = true;
+            }
+            Err(error) => {
+                if let UploadError::RateLimited(retry_after) = &error {
+                    let secs = retry_after
+                        .unwrap_or(UPLOAD_COOLDOWN.as_secs())
+                        .clamp(1, 3600);
+                    inner.cooldown_until = Some(now + Duration::from_secs(secs));
+                    armed_cooldown = true;
+                }
+                inner.feedback_upload = UploadState::Failed(error.to_string());
+            }
+        }
+        (armed_cooldown, succeeded)
     }
 }
 
@@ -360,6 +438,69 @@ pub fn copy_code(code: String, cx: &mut App) {
     }
 }
 
+pub fn copy_feedback_code(code: String, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+    if cx.has_global::<Diagnostics>() {
+        cx.global::<Diagnostics>()
+            .inner
+            .lock()
+            .unwrap()
+            .feedback_copied_code = Some(code);
+        cx.refresh_windows();
+    }
+}
+
+pub fn send_feedback(
+    feedback: DiagnosticFeedback,
+    on_sent: impl FnOnce(&mut App) + 'static,
+    cx: &mut App,
+) {
+    let clean = feedback.sanitized();
+    if clean.is_empty() {
+        return;
+    }
+    let diagnostics = cx.global::<Diagnostics>().clone();
+    if !diagnostics.begin_feedback_upload_at(Instant::now()) {
+        return;
+    }
+    cx.refresh_windows();
+    let engine = diagnostics.engine.clone();
+    let bridge = diagnostics.bridge.clone();
+    let metadata = application_info();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                upload_with_feedback(
+                    &engine,
+                    &bridge,
+                    &metadata,
+                    UploadPlatform::current_desktop(),
+                    Some(&clean),
+                    None,
+                )
+            })
+            .await;
+        let (armed, succeeded) = diagnostics.finish_feedback_upload_at(result, Instant::now());
+        let _ = cx.update(|cx| {
+            if succeeded {
+                on_sent(cx);
+            }
+            cx.refresh_windows();
+        });
+        if armed {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let remaining = diagnostics.cooldown_remaining();
+                if cx.update(|cx| cx.refresh_windows()).is_err() || remaining == 0 {
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
 pub fn send(cx: &mut App) {
     let diagnostics = cx.global::<Diagnostics>().clone();
     if !diagnostics.begin_upload_at(Instant::now()) {
@@ -452,6 +593,41 @@ mod tests {
             service.cooldown_remaining_at(rate_start + Duration::from_secs(10)),
             35
         );
+    }
+    #[test]
+    fn shared_cooldown_applies_across_report_and_feedback_uploads() {
+        let engine = Arc::new(Engine::demo());
+        let service = Diagnostics::new(engine.clone(), Arc::new(HomeKit::new(engine)));
+        let t0 = Instant::now();
+        assert!(service.begin_upload_at(t0));
+        assert!(!service.begin_feedback_upload_at(t0));
+        assert!(service.finish_upload_at(
+            Ok(UploadReceipt {
+                code: "MJ-PURE-1111".into(),
+                expires_at: None,
+                retention_days: Some(30),
+            }),
+            t0,
+        ));
+        // Feedback receipt remains independent while sharing the 60s cooldown.
+        assert_eq!(service.feedback_upload_state(), UploadState::Idle);
+        assert!(!service.begin_feedback_upload_at(t0 + Duration::from_secs(30)));
+
+        let t1 = t0 + Duration::from_secs(60);
+        assert!(service.begin_feedback_upload_at(t1));
+        assert!(!service.begin_upload_at(t1));
+        let (armed, succeeded) = service.finish_feedback_upload_at(
+            Ok(UploadReceipt {
+                code: "MJ-FEED-2222".into(),
+                expires_at: None,
+                retention_days: Some(30),
+            }),
+            t1,
+        );
+        assert!(armed && succeeded);
+        assert!(service.take_feedback_draft_clear());
+        assert!(!service.take_feedback_draft_clear());
+        assert!(!service.begin_upload_at(t1 + Duration::from_secs(15)));
     }
     #[test]
     fn mail_fallback_preserves_recipient_unicode_ampersands_and_newlines() {

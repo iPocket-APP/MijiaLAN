@@ -8,7 +8,6 @@ use crate::windows_panel as native_panel;
 use gpui_component::{
     Sizable,
     button::ButtonCustomVariant,
-    input::InputEvent,
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
 use std::cell::Cell;
@@ -28,7 +27,7 @@ impl PanelSession {
         self.heights
             .get(&format!("{page:?}"))
             .copied()
-            .unwrap_or(495.)
+            .unwrap_or(if *page == Page::Feedback { 436. } else { 495. })
     }
 }
 #[derive(Default)]
@@ -818,6 +817,7 @@ impl Dashboard {
             Page::Devices => self.compact_home(cx),
             Page::Detail(did) => self.compact_detail(&did, window, cx),
             Page::Settings => self.compact_settings(cx),
+            Page::Feedback => self.compact_feedback(cx),
             Page::Guide => self.setup_guide(true, cx),
             Page::Bridge => self.compact_home_management(cx),
             Page::PairingDiagnostics => self.pairing_diagnostics(true, cx),
@@ -889,7 +889,7 @@ impl Dashboard {
             .on_action(cx.listener(|_, _: &Dismiss, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &crate::Back, _, cx| {
                 let route = match this.page {
-                    Page::Detail(_) | Page::Settings => Page::Devices,
+                    Page::Detail(_) | Page::Settings | Page::Feedback => Page::Devices,
                     Page::PairingDiagnostics => Page::Bridge,
                     _ => this.guide_back(Page::Settings),
                 };
@@ -2465,6 +2465,12 @@ impl Dashboard {
                                 .on_click(cx.listener(|this, _, _, cx| this.compact_scan(cx))),
                         )
                         .child(
+                            self.compact_icon_button("compact-feedback", "questionmark.circle", p)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.go(Page::Feedback, cx)),
+                                ),
+                        )
+                        .child(
                             self.compact_icon_button("compact-settings", "gearshape", p)
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.go(Page::Settings, cx)),
@@ -2483,6 +2489,11 @@ impl Dashboard {
                 Page::Devices,
             ),
             Page::Settings => (l("设置", "Settings"), l("设备", "Devices"), Page::Devices),
+            Page::Feedback => (
+                l("遇到问题？", "Report an Issue"),
+                l("设备", "Devices"),
+                Page::Devices,
+            ),
             Page::Guide => (
                 l("引导教程", "Setup Guide"),
                 l("设置", "Settings"),
@@ -3785,6 +3796,254 @@ impl Dashboard {
                     ),
             )
             .into_any_element()
+    }
+    fn compact_feedback(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(cx);
+        let selected = self.session.borrow().feedback_category;
+        let text_value = self.feedback_input.read(cx).value().to_string();
+        let char_count = text_value.chars().count().min(MAX_FEEDBACK_MESSAGE_CHARS);
+        let has_content = selected.is_some() || !text_value.trim().is_empty();
+
+        let diagnostics = cx.global::<crate::diagnostics::Diagnostics>();
+        let upload_state = diagnostics.feedback_upload_state();
+        let copied_code = diagnostics.feedback_copied_code();
+        let can_submit = has_content && diagnostics.can_send() && !self.engine.is_demo();
+        let button_label = diagnostics.feedback_button_label();
+
+        let mut chips = div().flex().flex_wrap().gap(px(6.));
+        for category in FeedbackCategory::ALL {
+            let is_selected = selected == Some(category);
+            let chip_title = l(category.zh_label(), category.en_label());
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "feedback-category:{}",
+                        category.as_str()
+                    )))
+                    .px(px(10.))
+                    .h(px(26.))
+                    .rounded(px(13.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .border(px(0.5))
+                    .border_color(if is_selected {
+                        p.blue
+                    } else {
+                        p.line.opacity(0.85)
+                    })
+                    .bg(if is_selected { p.blue } else { p.subtle })
+                    .text_color(if is_selected {
+                        rgb(0xffffff).into()
+                    } else {
+                        p.primary
+                    })
+                    .hover(move |s| {
+                        s.bg(if is_selected {
+                            p.blue.opacity(0.86)
+                        } else {
+                            p.tile
+                        })
+                    })
+                    .child(chip_title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_feedback_category(category, cx);
+                    })),
+            );
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(13.))
+            .px(px(16.))
+            .pt(px(4.))
+            .pb(px(16.))
+            .child(label(
+                l(
+                    "选择问题类型或填写现象描述，当前零隐私技术快照将一并发送。",
+                    "Select an issue type or describe what happened. A zero-privacy technical snapshot will be attached automatically.",
+                ),
+                12.,
+                p.secondary,
+            ))
+            .child(section(l("问题类型", "Issue Type"), p).child(chips))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(3.))
+                            .child(
+                                label(l("问题描述", "Description"), 13., p.primary)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(label(
+                                format!("{char_count}/{MAX_FEEDBACK_MESSAGE_CHARS}"),
+                                11.,
+                                p.secondary,
+                            )),
+                    )
+                    .child(Input::new(&self.feedback_input).h(px(94.)).small()),
+            );
+
+        match upload_state {
+            crate::diagnostics::UploadState::Sent(receipt) => {
+                let code = receipt.code;
+                let is_copied = copied_code.as_deref() == Some(code.as_str());
+                let copy_target = code.clone();
+                body = body.child(
+                    group(p)
+                        .p(px(11.))
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .size(px(7.))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(rgb(0x30d158)),
+                                        )
+                                        .child(label(
+                                            l("已发送至诊断后台", "Sent to Diagnostics"),
+                                            11.5,
+                                            p.secondary,
+                                        ))
+                                        .child(
+                                            label(code, 11.5, p.primary)
+                                                .font_family(if cfg!(target_os = "windows") {
+                                                    "Consolas"
+                                                } else {
+                                                    "Menlo"
+                                                })
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        ),
+                                )
+                                .child(
+                                    self.compact_button(
+                                        "copy-feedback-code",
+                                        if is_copied {
+                                            l("已复制", "Copied")
+                                        } else {
+                                            l("复制诊断码", "Copy Code")
+                                        },
+                                        p,
+                                        true,
+                                    )
+                                    .h(px(22.))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            crate::diagnostics::copy_feedback_code(
+                                                copy_target.clone(),
+                                                cx,
+                                            )
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(label(
+                            l(
+                                "如需进一步联系支持，可附上此诊断码。",
+                                "Keep this code handy if you contact support.",
+                            ),
+                            10.5,
+                            p.secondary,
+                        )),
+                );
+            }
+            crate::diagnostics::UploadState::Failed(message) => {
+                body = body.child(
+                    group(p).p(px(10.)).child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .mt(px(4.))
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(0xff9f0a)),
+                            )
+                            .child(label(
+                                format!("{}{message}", l("发送失败：", "Could not send: ")),
+                                11.,
+                                p.secondary,
+                            )),
+                    ),
+                );
+            }
+            crate::diagnostics::UploadState::Idle | crate::diagnostics::UploadState::Sending => {}
+        }
+
+        body = body
+            .child(
+                div()
+                    .id("submit-feedback-diagnostics")
+                    .w_full()
+                    .h(px(32.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(p.blue)
+                    .text_color(rgb(0xffffff))
+                    .opacity(if can_submit { 1. } else { 0.45 })
+                    .when(can_submit, |btn| {
+                        btn.cursor_pointer()
+                            .hover(move |s| s.bg(p.blue.opacity(0.85)))
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_feedback(cx)))
+                    })
+                    .child(button_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(7.))
+                    .pt(px(1.))
+                    .child(
+                        div()
+                            .pt(px(1.5))
+                            .child(self.compact_icon("lock.shield", 12., p.secondary)),
+                    )
+                    .child(label(
+                        if self.engine.is_demo() {
+                            l("演示模式不发送在线反馈。", "Online feedback is disabled in demo mode.")
+                        } else {
+                            l(
+                                "不收集设备名称、房间名、实时读数、账号凭据或网络地址；填写内容中的敏感信息会自动脱敏。",
+                                "Never collects device or room names, live values, credentials, or addresses. Sensitive text is redacted automatically.",
+                            )
+                        },
+                        11.,
+                        p.secondary,
+                    )),
+            );
+
+        body.into_any_element()
     }
     fn compact_segments(
         &self,
