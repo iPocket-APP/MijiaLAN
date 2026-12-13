@@ -19,7 +19,7 @@ enum PanelMotion {
     static func animate(reducedMotion: Bool, _ changes: () -> Void, completion: @escaping @MainActor () -> Void) {
         let animation = reducedMotion ? nil : Self.animation
         if #available(macOS 14.0, *) {
-            withAnimation(animation, completionCriteria: .logicallyComplete, changes) { completion() }
+            withAnimation(animation, completionCriteria: .removed, changes) { completion() }
         } else {
             withAnimation(animation, changes)
             // Completions only record diagnostics or shrink the window envelope once settled.

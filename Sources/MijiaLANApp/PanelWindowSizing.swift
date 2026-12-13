@@ -1,5 +1,6 @@
 import AppKit
 import OSLog
+import QuartzCore
 import SwiftUI
 
 /// Keeps the panel's AppKit host in sync when discovery or navigation changes
@@ -23,12 +24,46 @@ struct PanelWindowSizing: NSViewRepresentable {
     }
 
     final class SizingView: NSView {
+        static let viewIdentifier = NSUserInterfaceItemIdentifier("MijiaLAN.PanelWindowSizing")
         var anchorsToMenuBarIcon = false
         var anchorsTopToMenuBarIcon = false
         private var resizeScheduled = false
         private weak var menuBarButton: NSStatusBarButton?
         private var lastRecordedFrame: NSRect?
         private let logger = Logger(subsystem: "com.mijialan.MijiaLAN", category: "PanelLayout")
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            identifier = Self.viewIdentifier
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            identifier = Self.viewIdentifier
+        }
+
+        /// Synchronously expands the enclosing window before a tall-destination transition starts,
+        /// eliminating the 1-frame async race between SwiftUI growing `hostHeight` and `DispatchQueue.main.async`.
+        @MainActor
+        static func expandWindowImmediatelyIfNeeded(in preferredWindow: NSWindow?, targetWidth: CGFloat, targetHeight: CGFloat) {
+            let candidates = ([preferredWindow] + NSApp.windows.map { Optional($0) }).compactMap { $0 }
+            for candidate in candidates {
+                guard let root = candidate.contentView,
+                      let sizingView = findSizingView(in: root) else { continue }
+                let currentHeight = root.bounds.height
+                guard targetHeight - currentHeight > 0.5 else { return }
+                sizingView.applyTargetSize(NSSize(width: ceil(targetWidth), height: ceil(targetHeight)))
+                return
+            }
+        }
+
+        private static func findSizingView(in view: NSView) -> SizingView? {
+            if let match = view as? SizingView { return match }
+            for child in view.subviews {
+                if let match = findSizingView(in: child) { return match }
+            }
+            return nil
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -67,10 +102,15 @@ struct PanelWindowSizing: NSViewRepresentable {
         }
 
         private func resizeToPanel() {
-            guard let window, let contentView = window.contentView,
-                  bounds.width.isFinite, bounds.height.isFinite,
+            guard bounds.width.isFinite, bounds.height.isFinite,
                   bounds.width > 0, bounds.height > 0 else { return }
-            let size = NSSize(width: ceil(bounds.width), height: ceil(bounds.height))
+            applyTargetSize(NSSize(width: ceil(bounds.width), height: ceil(bounds.height)))
+        }
+
+        private func applyTargetSize(_ size: NSSize) {
+            guard let window, let contentView = window.contentView,
+                  size.width.isFinite, size.height.isFinite,
+                  size.width > 0, size.height > 0 else { return }
             let current = contentView.bounds.size
             let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
             let anchor = anchorsToMenuBarIcon ? menuBarIconFrame(on: window.screen) : nil
@@ -89,11 +129,12 @@ struct PanelWindowSizing: NSViewRepresentable {
             guard abs(window.frame.minX - frame.minX) > 0.5 ||
                     abs(window.frame.minY - frame.minY) > 0.5 ||
                     abs(current.width - size.width) > 0.5 || abs(current.height - size.height) > 0.5 else { return }
-            // SwiftUI is already animating the finite panel bounds. Do not
-            // force a synchronous redraw of a half-updated hosting hierarchy.
             let shrank = current.height - size.height > 0.5 || current.width - size.width > 0.5
-            window.setFrame(frame, display: false, animate: false)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            window.setFrame(frame, display: true, animate: false)
             if shrank { window.invalidateShadow() }
+            CATransaction.commit()
             recordWindowFrame()
             logger.debug("Panel host resized: \(Int(current.width))x\(Int(current.height)) → \(Int(size.width))x\(Int(size.height)); icon anchor: \(anchor != nil)")
         }

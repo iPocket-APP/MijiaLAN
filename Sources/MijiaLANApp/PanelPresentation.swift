@@ -110,10 +110,21 @@ struct PresentedPanel<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        content()
+        anchoredContent
             .environment(\.panelPresented, presentation.isPresented)
             .environment(\.appearsActive, true)
             .scaleEffect(presentation.usesReducedMotion ? 1 : 0.985 + 0.015 * presentation.progress, anchor: .top)
             .offset(y: presentation.usesReducedMotion ? 0 : -6 * (1 - presentation.progress))
+    }
+
+    @ViewBuilder
+    private var anchoredContent: some View {
+        if #available(macOS 13, *) {
+            // Keep the panel pinned to the top edge of NSHostingView during the frame between
+            // SwiftUI shrinking `hostHeight` and AppKit resizing the enclosing NSPanel.
+            content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        } else {
+            content()
+        }
     }
 }

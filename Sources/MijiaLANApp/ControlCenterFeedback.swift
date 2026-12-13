@@ -1,6 +1,7 @@
 import AppKit
 import MijiaCore
 import MijiaLAN
+import MijiaSupport
 import SwiftUI
 
 /// In-panel issue reporting view opened from the top-bar `?` button.
@@ -10,7 +11,7 @@ struct ControlCenterFeedback: View {
     @ObservedObject var draft: PanelFeedbackDraft
     @Environment(\.colorScheme) private var scheme
     @Environment(\.panelPresented) private var panelPresented
-    @FocusState private var editorFocused: Bool
+    @State private var editorFocused = false
     @State private var copiedCode: String?
 
     private static let topRowCategories: [DiagnosticReport.FeedbackCategory] = [.pairing, .offline, .control]
@@ -20,6 +21,7 @@ struct ControlCenterFeedback: View {
 
     var body: some View {
         let palette = ControlCenterPalette(scheme: scheme)
+        let charCount = min(draft.message.count, maxCharacters)
         VStack(alignment: .leading, spacing: 12) {
             Text(L10n.tr(
                 "选择问题类型或简要描述现象，点击发送后会将匿名设备诊断一并传回诊断台。",
@@ -67,27 +69,27 @@ struct ControlCenterFeedback: View {
                         .font(.system(size: 12, weight: .semibold))
                         .padding(.leading, 2)
                     Spacer()
-                    Text("\(draft.message.count)/\(maxCharacters)")
+                    Text("\(charCount)/\(maxCharacters)")
                         .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(draft.message.count >= maxCharacters - 30 ? .orange : .secondary)
+                        .foregroundStyle(charCount >= maxCharacters - 30 ? .orange : .secondary)
                 }
 
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: $draft.message)
-                        .font(.system(size: 12.5))
-                        .focused($editorFocused)
-                        .hideTextEditorBackground()
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 6)
-                        .frame(height: 104)
-                        .accessibilityLabel(L10n.tr("问题描述", "Problem Description"))
+                    FeedbackTextEditor(
+                        text: $draft.message,
+                        isFocused: $editorFocused,
+                        maxCharacters: maxCharacters,
+                        isPresented: panelPresented,
+                        accessibilityTitle: L10n.tr("问题描述", "Problem Description")
+                    )
+                    .frame(height: 104)
 
                     if draft.message.isEmpty {
                         Text(L10n.tr(
                             "例如：哪台设备在「家庭」里显示感叹号，或扫码配对时提示什么。\n请勿填写密码、手机号等个人信息。",
                             "e.g. Which accessory shows an alert in Home, or what message appeared during pairing.\nPlease do not include passwords, phone numbers, or personal info."
                         ))
-                        .font(.system(size: 12))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 7)
@@ -162,6 +164,7 @@ struct ControlCenterFeedback: View {
         Button {
             copiedCode = nil
             editorFocused = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
             model.sendIssueFeedback(draft.buildFeedback())
         } label: {
             Group {
@@ -245,6 +248,182 @@ struct ControlCenterFeedback: View {
     }
 }
 
+/// Layer-backed, zero-background AppKit text editor that never flashes a white `NSTextView` background
+/// or steals first-responder focus mid-transition when pushed into the menu-bar panel.
+private struct FeedbackTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    let maxCharacters: Int
+    let isPresented: Bool
+    let accessibilityTitle: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, isFocused: $isFocused, maxCharacters: maxCharacters)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.wantsLayer = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.contentView.wantsLayer = true
+        scrollView.contentView.drawsBackground = false
+
+        let textView = FeedbackNSTextView()
+        textView.wantsLayer = true
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.font = .systemFont(ofSize: 12.5)
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .controlAccentColor
+        textView.textContainerInset = NSSize(width: 7, height: 7)
+        textView.textContainer?.lineFragmentPadding = 4
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.setAccessibilityLabel(accessibilityTitle)
+        textView.string = text
+        textView.delegate = context.coordinator
+        textView.onFocusChanged = { [weak coordinator = context.coordinator] focused in
+            coordinator?.reportFocus(focused)
+        }
+
+        scrollView.documentView = textView
+        context.coordinator.textView = textView
+        if isPresented {
+            context.coordinator.armKeyboardFocusAfterTransition()
+        }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.textBinding = $text
+        context.coordinator.focusBinding = $isFocused
+        context.coordinator.maxCharacters = maxCharacters
+        guard let textView = context.coordinator.textView else { return }
+        if !textView.hasMarkedText(), textView.string != text {
+            textView.string = text
+        }
+        if !isFocused, textView.window?.firstResponder === textView {
+            textView.window?.makeFirstResponder(nil)
+        }
+    }
+
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var textBinding: Binding<String>
+        var focusBinding: Binding<Bool>
+        var maxCharacters: Int
+        weak var textView: FeedbackNSTextView?
+        private var settleTask: Task<Void, Never>?
+
+        init(text: Binding<String>, isFocused: Binding<Bool>, maxCharacters: Int) {
+            self.textBinding = text
+            self.focusBinding = isFocused
+            self.maxCharacters = maxCharacters
+        }
+
+        func armKeyboardFocusAfterTransition() {
+            settleTask?.cancel()
+            settleTask = Task { @MainActor [weak self] in
+                try? await MonotonicClock.sleep(for: .milliseconds(Int(PanelMotion.duration * 1000) + 40))
+                guard !Task.isCancelled, let self, let textView = self.textView else { return }
+                textView.allowsProgrammaticFocus = true
+            }
+        }
+
+        func teardown() {
+            settleTask?.cancel()
+            settleTask = nil
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView else { return }
+            guard !textView.hasMarkedText() else { return }
+            var current = textView.string
+            if current.count > maxCharacters {
+                current = String(current.prefix(maxCharacters))
+                textView.string = current
+            }
+            if textBinding.wrappedValue != current {
+                textBinding.wrappedValue = current
+            }
+        }
+
+        func reportFocus(_ focused: Bool) {
+            if focusBinding.wrappedValue != focused {
+                focusBinding.wrappedValue = focused
+            }
+        }
+    }
+}
+
+private final class FeedbackNSTextView: NSTextView {
+    /// Blocks AppKit's automatic key-view loop from stealing first responder on frame 1 of the slide-in transition,
+    /// while still allowing immediate focus whenever the user explicitly clicks inside the editor.
+    var allowsProgrammaticFocus = false
+    var onFocusChanged: ((Bool) -> Void)?
+
+    override var acceptsFirstResponder: Bool {
+        allowsProgrammaticFocus
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        allowsProgrammaticFocus = true
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { onFocusChanged?(true) }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { onFocusChanged?(false) }
+        return resigned
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "a": selectAll(nil); return true
+            case "c": copy(nil); return true
+            case "v": pasteAsPlainText(nil); return true
+            case "x": cut(nil); return true
+            case "z": undoManager?.undo(); return true
+            default: break
+            }
+        } else if flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "z" {
+            undoManager?.redo()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 private struct FeedbackCategoryChip: View {
     let category: DiagnosticReport.FeedbackCategory
     let isSelected: Bool
@@ -277,16 +456,5 @@ private struct FeedbackCategoryChip: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func hideTextEditorBackground() -> some View {
-        if #available(macOS 13.0, *) {
-            scrollContentBackground(.hidden)
-        } else {
-            self
-        }
     }
 }

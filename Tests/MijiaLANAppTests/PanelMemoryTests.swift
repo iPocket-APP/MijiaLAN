@@ -224,12 +224,84 @@ struct PanelMemoryTests {
         #expect(weakHost == nil)
     }
 
+    @Test("Shrinking from a tall page into Report an Issue keeps the panel pinned to the top edge on every frame")
+    func shrinkingToFeedbackNeverJumpsVertically() async throws {
+        _ = NSApplication.shared
+        let suiteName = "com.mijialan.tests.shrink.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let model = AppModel(
+            environment: ["MIJIALAN_UI_PREVIEW": "1", "MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: nil,
+            ephemeralDefaultsSuite: suiteName
+        )
+        defer { model.shutdown() }
+
+        let session = PanelSession(route: .home)
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 200, width: PanelView.width, height: PanelView.maxHeight),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let presentation = PanelPresentation(window: window, reduceMotion: { true })
+        let sizingProbe = TopEdgeProbe()
+        let host = NSHostingView(rootView: PresentedPanel(presentation: presentation) {
+            PanelView(model: model, scrolls: true, reduceMotionOverride: false, session: session)
+                .background(GeometryReader { proxy in
+                    Color.clear.onAppear { sizingProbe.height = proxy.size.height }
+                        .onValueChange(of: proxy.size.height) { sizingProbe.height = $0 }
+                })
+                .background(PanelWindowSizing(anchorsToMenuBarIcon: false, anchorsTopToMenuBarIcon: false))
+        })
+        if #available(macOS 13, *) { host.sizingOptions = [] }
+        window.contentView = host
+        defer {
+            presentation.stop()
+            window.contentView = nil
+        }
+
+        presentation.show()
+        host.layoutSubtreeIfNeeded()
+        try await MonotonicClock.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        let initialWindowTop = window.frame.maxY
+
+        // Trigger transition from tall Home (~607pt) to shorter Report an Issue (~406pt)
+        PanelMotion.animate(reducedMotion: false) {
+            session.route = .feedback
+        } completion: {}
+
+        for _ in 0..<30 {
+            try await MonotonicClock.sleep(for: .milliseconds(16))
+            host.layoutSubtreeIfNeeded()
+            #expect(abs(window.frame.maxY - initialWindowTop) <= 1.0)
+        }
+        #expect(window.frame.height < 500)
+
+        // Return from shorter Report an Issue (~406pt) back to tall Home (~607pt)
+        PanelMotion.animate(reducedMotion: false) {
+            session.route = .home
+        } completion: {}
+
+        for _ in 0..<30 {
+            try await MonotonicClock.sleep(for: .milliseconds(16))
+            host.layoutSubtreeIfNeeded()
+            #expect(abs(window.frame.maxY - initialWindowTop) <= 1.0)
+        }
+        #expect(window.frame.height > 550)
+    }
+
     private func settle(_ condition: () -> Bool) async {
         for _ in 0..<200 {
             if condition() { return }
             try? await MonotonicClock.sleep(for: .milliseconds(1))
         }
     }
+}
+
+private final class TopEdgeProbe: @unchecked Sendable {
+    var height: CGFloat = 0
 }
 
 private final class ScrollDocument: NSView {

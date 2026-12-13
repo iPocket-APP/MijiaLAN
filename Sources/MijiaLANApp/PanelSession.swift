@@ -95,21 +95,15 @@ final class PanelManualDraft: ObservableObject {
 @MainActor
 final class PanelFeedbackDraft: ObservableObject {
     @Published var category: DiagnosticReport.FeedbackCategory?
-    @Published var message = "" {
-        didSet {
-            let limit = DiagnosticReport.Feedback.maxMessageCharacters
-            if message.count > limit {
-                message = String(message.prefix(limit))
-            }
-        }
-    }
+    @Published var message = ""
 
     var hasContent: Bool {
         category != nil || !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func buildFeedback() -> DiagnosticReport.Feedback {
-        DiagnosticReport.Feedback(category: category, message: message)
+        let clamped = String(message.prefix(DiagnosticReport.Feedback.maxMessageCharacters))
+        return DiagnosticReport.Feedback(category: category, message: clamped)
     }
 
     func clear() {

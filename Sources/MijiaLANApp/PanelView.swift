@@ -64,9 +64,7 @@ struct PanelView: View {
                                 .allowsHitTesting(false)
                         }
                         .offset(x: isAtHome || reduceMotion ? 0 : -14)
-                        .opacity(homeCovered ? 0 : 1)
                         .allowsHitTesting(isAtHome)
-                        .disabled(!isAtHome)
                         .accessibilityHidden(!isAtHome)
                         .environment(\.panelPresented, panelPresented && !homeCovered)
                         .zIndex(0)
@@ -77,6 +75,7 @@ struct PanelView: View {
                               navigate: navigate, measured: recordLayout)
                         .frame(width: Self.width, height: panelHeight, alignment: .top)
                         .background(palette.panel)
+                        .compositingGroup()
                         // Separate identities keep native controls from morphing into
                         // controls on the next route while the page layers overlap.
                         .id(route)
@@ -100,7 +99,6 @@ struct PanelView: View {
         card
             .frame(width: Self.width, height: scrolls ? (hostHeight ?? panelHeight) : nil, alignment: .top)
             .fixedSize(horizontal: false, vertical: true)
-            .panelWindowBackground(.clear)
             .background(PanelWindowAppearance(preference: appearance).allowsHitTesting(false))
             .tint(.blue)
             .environmentObject(session)
@@ -170,6 +168,9 @@ struct PanelView: View {
 
         if height > (hostHeight ?? panelHeight ?? 0) {
             withTransaction(immediate) { hostHeight = height }
+            PanelWindowSizing.SizingView.expandWindowImmediatelyIfNeeded(
+                in: NSApp.keyWindow, targetWidth: Self.width, targetHeight: height
+            )
         }
         PanelMotion.animate(reducedMotion: false) {
             panelHeight = height
@@ -208,6 +209,57 @@ struct PanelView: View {
         applyTargetHeight(height, animated: animate)
     }
 
+    private func premeasureHeightIfNeeded(for destination: ControlCenterRoute) -> CGFloat? {
+        if let cached = session.layouts[destination]?.totalHeight {
+            return cached
+        }
+        var measuredHeader: CGFloat?
+        var measuredContent: CGFloat?
+        var measuredFooter: CGFloat?
+        let probe = PanelPage(
+            model: model,
+            updater: updater,
+            session: session,
+            route: destination,
+            scrolls: false,
+            appearance: .constant(appearance),
+            cachedLayout: nil,
+            fallbackTotalHeight: nil,
+            navigate: { _ in },
+            measured: { _, layout in
+                measuredHeader = layout.headerHeight
+                measuredContent = layout.contentHeight
+                measuredFooter = layout.footerHeight
+            }
+        )
+        .environment(\.colorScheme, scheme)
+        .environment(\.panelPresented, false)
+        .environmentObject(session)
+        .environmentObject(model.devices)
+        let host = NSHostingView(rootView: probe)
+        let fittingHeight = ceil(host.fittingSize.height)
+        host.frame = NSRect(x: 0, y: 0, width: Self.width, height: max(fittingHeight, 1))
+        host.layoutSubtreeIfNeeded()
+        if let headerHeight = measuredHeader, let contentHeight = measuredContent {
+            let layout = PanelPageLayout(
+                contentHeight: contentHeight,
+                headerHeight: headerHeight,
+                footerHeight: destination == .home ? (measuredFooter ?? 0) : 0
+            )
+            session.layouts[destination] = layout
+            return layout.totalHeight
+        }
+        guard fittingHeight > 0 else { return nil }
+        let fallbackHeader: CGFloat = 48
+        let layout = PanelPageLayout(
+            contentHeight: max(90, fittingHeight - fallbackHeader),
+            headerHeight: fallbackHeader,
+            footerHeight: 0
+        )
+        session.layouts[destination] = layout
+        return layout.totalHeight
+    }
+
     private func navigate(_ destination: ControlCenterRoute) {
         guard destination != route else { return }
         if let keyWindow = NSApp.keyWindow, keyWindow.firstResponder !== keyWindow {
@@ -221,10 +273,11 @@ struct PanelView: View {
         lastHandledRoute = destination
         generation += 1
         let currentGeneration = generation
-        let knownHeight = session.layouts[destination]?.totalHeight
+        let knownHeight = scrolls ? premeasureHeightIfNeeded(for: destination) : session.layouts[destination]?.totalHeight
         var immediate = Transaction(animation: nil)
         immediate.disablesAnimations = true
         if scrolls {
+            var expandedToHeight: CGFloat?
             withTransaction(immediate) {
                 if destination == .home {
                     hasVisitedHome = true
@@ -234,7 +287,13 @@ struct PanelView: View {
                 }
                 if let knownHeight, knownHeight > (hostHeight ?? panelHeight ?? 0) {
                     hostHeight = knownHeight
+                    expandedToHeight = knownHeight
                 }
+            }
+            if let expandedToHeight {
+                PanelWindowSizing.SizingView.expandWindowImmediatelyIfNeeded(
+                    in: NSApp.keyWindow, targetWidth: Self.width, targetHeight: expandedToHeight
+                )
             }
         }
         heightAnimationToken += 1
@@ -318,7 +377,11 @@ private struct PanelPage: View {
                         .background(PanelScrollState(session: session, route: route, isPresented: panelPresented))
                 }
                 .frame(height: viewportHeight)
-            } else { page }
+            } else {
+                page.frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .readPanelHeight { contentHeight = $0 }
+            }
             if route == .home {
                 footer.readPanelHeight { footerHeight = $0 }
             }
@@ -528,11 +591,8 @@ private struct PanelSlideFadeModifier: ViewModifier {
         let scrimOpacity: Double = isTopLayer ? 0 : Double(1 - progress) * (dark ? 0.18 : 0.07)
         content
             .overlay {
-                if scrimOpacity > 0.001 {
-                    Color.black.opacity(scrimOpacity).allowsHitTesting(false)
-                }
+                Color.black.opacity(scrimOpacity).allowsHitTesting(false)
             }
-            .compositingGroup()
             .opacity(opacity)
             .offset(x: (1 - progress) * travel)
     }
