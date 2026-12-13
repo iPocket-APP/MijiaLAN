@@ -634,6 +634,80 @@ struct CategoryMappingTests {
         #expect(plan.services.contains { $0.type == .outlet })
     }
 
+    @Test("A ceiling fan-light maps to a primary Lightbulb and a secondary Fan v2 with independent power, 4-gear speed and reverse direction")
+    func ceilingFanLightAndFlexSwitchExclusion() throws {
+        let spec = #"""
+        {"type": "urn:miot-spec-v2:device:light:0000A001:pmfbj-lz8321:2:0000C802", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:light:00007802:pmfbj-lz8321:1:0000C802", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:pmfbj-lz8321:1:0000C802", "format": "bool", "access": ["read", "write", "notify"], "comment": "开关灯"},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:brightness:0000000D:pmfbj-lz8321:1:0000C802", "format": "uint8", "access": ["read", "write", "notify"], "value-range": [1, 100, 1], "comment": "亮度"},
+            {"iid": 3, "type": "urn:miot-spec-v2:property:color-temperature:0000000F:pmfbj-lz8321:1:0000C802", "format": "uint32", "access": ["read", "write", "notify"], "value-range": [2700, 6500, 1], "comment": "色温"},
+            {"iid": 4, "type": "urn:miot-spec-v2:property:mode:00000008:pmfbj-lz8321:1", "format": "uint8", "access": ["read", "write", "notify"], "comment": "模式",
+             "value-list": [{"value": 0, "description": "Default", "comment": "默认"}, {"value": 1, "description": "Daily", "comment": "日常"},
+                            {"value": 2, "description": "Leisure", "comment": "休闲"}, {"value": 3, "description": "Comfortable", "comment": "适阅"},
+                            {"value": 4, "description": "Night", "comment": "夜灯"}, {"value": 5, "description": "SY", "comment": "适悦光"}]},
+            {"iid": 6, "type": "urn:miot-spec-v2:property:flex-switch:000000EC:pmfbj-lz8321:1", "format": "bool", "access": ["read", "write", "notify"], "comment": "凌动开关"}
+          ]},
+          {"iid": 3, "type": "urn:miot-spec-v2:service:fan:00007808:pmfbj-lz8321:1", "description": "Fan", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:pmfbj-lz8321:1", "format": "bool", "access": ["read", "write", "notify"], "comment": "开关"},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:fan-level:00000016:pmfbj-lz8321:1", "format": "uint8", "access": ["read", "write", "notify"], "comment": "风机档位",
+             "value-list": [{"value": 1, "description": "Level1", "comment": "一档"}, {"value": 2, "description": "Level2", "comment": "二档"},
+                            {"value": 3, "description": "Level3", "comment": "三档"}, {"value": 4, "description": "Level4", "comment": "四档"}]},
+            {"iid": 12, "type": "urn:miot-spec-v2:property:wind-reverse:00000117:pmfbj-lz8321:1", "format": "bool", "access": ["read", "write", "notify"], "comment": "反向出风"}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(spec.utf8))
+        var s = L10n.$overrideLanguage.withValue(.zhHans) {
+            DeviceSnapshot(device: LocalDevice(did: "9", name: "风扇灯", model: "pmfbj.light.lz8321", host: "test", token: ""),
+                           schema: schema, capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "pmfbj.light.lz8321"))
+        }
+        let plan = try plan(s)
+        let light = try #require(plan.services.first { $0.type == .lightbulb })
+        #expect(light.isPrimary)
+        let fan = try #require(plan.services.first { $0.type == .fanV2 })
+        #expect(!fan.isPrimary)
+        #expect(fan.characteristics.map(\.type.rawValue) == ["B0", "29", "28", "23", "E3"])
+        #expect(characteristic(fan, "29").minStep == 25)
+        // Flex switch is a wiring installation setting, never a daily Home tile.
+        #expect(!plan.bindings.values.contains { if case .property("p:2:6", _) = $0 { true } else { false } })
+
+        // Fan speed follows the fan's own power (p:3:1), not the main light's power (p:2:1).
+        s.health = LANDeviceHealth(state: .online)
+        s.readings["p:2:1"] = DeviceReading(value: .bool(false), code: 0)
+        s.readings["p:3:1"] = DeviceReading(value: .bool(true), code: 0)
+        s.readings["p:3:2"] = DeviceReading(value: .number(3), code: 0)
+        s.readings["p:3:12"] = DeviceReading(value: .bool(true), code: 0)
+        #expect(value(plan, fan, "29", s) == .float(75))
+        #expect(value(plan, fan, "28", s) == .int32(1))
+        #expect(try commands(plan, fan, "29", .float(50), s) == [.set("p:3:2", .number(2)), .set("p:3:1", .bool(true))])
+        #expect(try commands(plan, fan, "29", .float(0), s) == [.set("p:3:1", .bool(false))])
+        #expect(try commands(plan, fan, "28", .int32(0), s) == [.set("p:3:12", .bool(false))])
+    }
+
+    @Test("Smart speakers do not publish headless microphone or sleep-mode switches to Apple Home")
+    func smartSpeakerExcludedFromHome() throws {
+        let spec = #"""
+        {"type": "urn:miot-spec-v2:device:speaker:0000A015:xiaomi-lx06:2", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:speaker:0000781C:xiaomi-lx06:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:volume:00000013:xiaomi-lx06:1", "format": "uint8", "access": ["read", "write"], "value-range": [6, 100, 1]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:mute:00000040:xiaomi-lx06:1", "format": "bool", "access": ["read", "write"]}
+          ]},
+          {"iid": 4, "type": "urn:miot-spec-v2:service:microphone:00007826:xiaomi-lx06:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:mute:00000040:xiaomi-lx06:1", "format": "bool", "access": ["read", "write"]}
+          ]},
+          {"iid": 5, "type": "urn:miot-spec-v2:service:intelligent-speaker:0000789B:xiaomi-lx06:1", "properties": [
+            {"iid": 3, "type": "urn:miot-spec-v2:property:sleep-mode:00000028:xiaomi-lx06:1", "format": "bool", "access": ["read", "write", "notify"]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(spec.utf8))
+        let s = DeviceSnapshot(device: LocalDevice(did: "9", name: "小爱音箱", model: "xiaomi.wifispeaker.lx06", host: "test", token: ""),
+                               schema: schema, capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "xiaomi.wifispeaker.lx06"))
+        #expect(!CapabilityHomeKitMapper.mapsToHome(s))
+        #expect(try plan(s).services.isEmpty)
+    }
+
     private func snapshot(_ file: String, model: String) throws -> DeviceSnapshot {
         let url = try #require(Bundle.module.url(forResource: file, withExtension: "json", subdirectory: "Specs"))
         let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(contentsOf: url))

@@ -1,6 +1,6 @@
 # hass-xiaomi-miot (derived data)
 
-[al-one/hass-xiaomi-miot](https://github.com/al-one/hass-xiaomi-miot) at `75bc74f67275bde6a8742b6638039819e10eaea5`, Apache 2.0 (`LICENSE`). No source code is vendored; upstream has no NOTICE file.
+[al-one/hass-xiaomi-miot](https://github.com/al-one/hass-xiaomi-miot) at `8ac4df7005aefb6a92ae5f66f53fa56e2e548c16`, Apache 2.0 (`LICENSE`). No source code is vendored; upstream has no NOTICE file.
 
 ## What is used
 

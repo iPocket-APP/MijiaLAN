@@ -61,6 +61,10 @@ struct ImportedLegacyTableTests {
         #expect(LegacyMiioProfile.forModel("chuangmi.plug.m3")?.source == .verified)
         #expect(LegacyMiioProfile.forModel("yeelink.light.lamp4")?.property(siid: 2, piid: 2)?.setter == "set_bright")
         #expect(LegacyMiioProfile.forModel("midea.aircondition.xa2")?.source == .hassXiaomiMiot(base: "midea.aircondition.xa1"))
+        let candle = try #require(LegacyMiioProfile.forModel("philips.light.candle2"))
+        #expect(candle.property(siid: 2, piid: 1)?.setter == "set_power")
+        #expect(candle.property(siid: 2, piid: 2)?.setter == "set_bright")
+        #expect(candle.property(siid: 2, piid: 102)?.setter == "apply_fixed_scene")
         #expect(LegacyMiioProfile.forModel("cuco.plug.v3") == nil)
     }
 

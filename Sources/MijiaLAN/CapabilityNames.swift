@@ -33,39 +33,77 @@ public enum CapabilityNames {
             "power-limit": L10n.tr("功率限制", "Power Limit"), "power": L10n.tr("功率", "Power"), "time": L10n.tr("时长", "Duration"), "on-off-count": L10n.tr("开关次数", "Power Cycles"),
             "menu-id": L10n.tr("运行菜单编号", "Active Menu ID"), "current-keep-warm": L10n.tr("当前保温状态", "Keep-warm Status"), "total-time": L10n.tr("总时间", "Total Time"), "cook-left-time": L10n.tr("烹饪剩余时间", "Cooking Time Remaining"),
             "pre-left-time": L10n.tr("预约剩余时间", "Scheduled Delay Remaining"), "no-pan": L10n.tr("锅体状态", "Pot Status"), "pot-status": L10n.tr("提壶状态", "Kettle Position"),
+            "volume": L10n.tr("音量", "Volume"), "mute": service == "microphone" ? L10n.tr("麦克风静音", "Microphone Mute") : L10n.tr("静音", "Mute"),
+            "sleep-mode": L10n.tr("睡眠模式", "Sleep Mode"), "playing-state": L10n.tr("播放状态", "Playback State"), "audio-id": L10n.tr("音频编号", "Audio ID"),
+            "wind-reverse": L10n.tr("反向出风", "Reverse Airflow"),
         ]
         return names[name] ?? fallback
+    }
+    private static func isChinese(_ c: Character) -> Bool {
+        c.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) }
     }
     /// The name in a spec comment: its first line, without the explanation or value list vendors append, as in
     /// "电机反向 【 0: 正向（默认） 1: 反向】". Nil when nothing usable is left, such as the placeholder "null".
     public static func comment(_ text: String?) -> String? {
         guard var name = firstLine(text) else { return nil }
+        var hadColonExplanation = false
         // A semicolon ends the name only before an explanation; "开启时长;关闭时长;日期" lists a compound value's parts.
         if let cut = name.indices.first(where: { i in
             "（(【[：:，,。".contains(name[i]) || "；;".contains(name[i])
                 && (name[i...].dropFirst().allSatisfy(\.isWhitespace) || name[i...].contains { $0.isNumber || "：:".contains($0) })
         }), name[..<cut].contains(where: \.isLetter) {
+            hadColonExplanation = "：:".contains(name[cut])
             name = String(name[..<cut])
         }
-        let chinese = { (c: Character) in c.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) } }
-        // "地图类型 0:实时图 1:指哪图" explains itself after a space; "AI 识别开关" is still one name.
-        if let space = name.indices.first(where: { name[$0] == " " && name[..<$0].filter(chinese).count >= 2 }) {
-            name = String(name[..<space])
+        // "地图类型 0:实时图 1:指哪图" explains itself after a space; "AI 识别开关" is still one name, and an accidental
+        // space inside a Chinese phrase ("我的 模式2亮度") joins its two halves instead of truncating at "我的".
+        if let space = name.indices.first(where: { name[$0] == " " && name[..<$0].filter(isChinese).count >= 2 }) {
+            let prefix = String(name[..<space])
+            let rest = name[name.index(after: space)...].trimmingCharacters(in: .whitespaces)
+            if rest.isEmpty || rest.first?.isNumber == true || rest.first?.isLetter == false || hadColonExplanation || rest.hasPrefix(prefix) {
+                name = prefix
+            } else if prefix.last.map(isChinese) == true, rest.first.map(isChinese) == true {
+                name = prefix + rest
+            }
         }
         // "重置设备标志0云端待重置1设备待重置…" runs its value list into the name; "按摩力度1挡" is a name.
         let values = name.indices.filter { i in
-            ("0"..."9").contains(name[i]) && name.index(after: i) < name.endIndex && chinese(name[name.index(after: i)])
+            ("0"..."9").contains(name[i]) && name.index(after: i) < name.endIndex && isChinese(name[name.index(after: i)])
         }
-        if values.count >= 2, name.distance(from: name.startIndex, to: values[0]) >= 4, name[..<values[0]].allSatisfy(chinese) {
+        if values.count >= 2, name.distance(from: name.startIndex, to: values[0]) >= 4, name[..<values[0]].allSatisfy(isChinese) {
             name = String(name[..<values[0]])
         }
         return firstLine(name)
     }
     /// A comment's first line, keeping any explanation; nil when empty or the placeholder "null".
+    /// Normalizes embedded tabs so vendor typos like "我的\t模式2的色温" never leak raw control characters.
     public static func firstLine(_ text: String?) -> String? {
-        guard let line = text?.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces),
-              !line.isEmpty, line.lowercased() != "null" else { return nil }
-        return line
+        guard let raw = text?.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty, raw.lowercased() != "null" else { return nil }
+        var normalized = ""
+        normalized.reserveCapacity(raw.count)
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            let ch = raw[index]
+            if ch.isWhitespace {
+                var sawTab = ch == "\t"
+                var next = raw.index(after: index)
+                while next < raw.endIndex, raw[next].isWhitespace {
+                    if raw[next] == "\t" { sawTab = true }
+                    next = raw.index(after: next)
+                }
+                if sawTab, normalized.last.map(isChinese) == true, next < raw.endIndex, isChinese(raw[next]) {
+                    // Drop stray tab indentation typed in the middle of a Chinese label.
+                } else {
+                    normalized.append(" ")
+                }
+                index = next
+            } else {
+                normalized.append(ch)
+                index = raw.index(after: index)
+            }
+        }
+        return normalized.isEmpty ? nil : normalized
     }
     /// Names that say only that something switches or has a state; they tell no two controls apart.
     public static let genericNames: Set<String> = ["开关", "电源", "开关状态", "状态", "switch", "switch status", "status", "on", "power"]
@@ -101,7 +139,8 @@ public enum CapabilityNames {
         return ["light": "照明", "night-light": "夜灯", "ambient-light": "氛围灯", "fan": "风扇", "heater": "加热", "air-fresh": "新风",
                 "air-conditioner": "空调", "ice-maker": "制冰", "sterilization": "杀菌", "focus-mode": "专注模式", "environment": "环境",
                 "electric-blanket": "电热毯", "curtain": "窗帘", "screen": "屏幕", "indicator-light": "指示灯", "clean": "清洁", "descale": "除垢",
-                "maintenance": "维护", "air-purifier-favorite": "最爱", "air-fresh-favorite": "最爱", "water-use-details": "用水", "ptc-bath-heater": "浴霸"][name]
+                "maintenance": "维护", "air-purifier-favorite": "最爱", "air-fresh-favorite": "最爱", "water-use-details": "用水", "ptc-bath-heater": "浴霸",
+                "speaker": "扬声器", "microphone": "麦克风", "intelligent-speaker": "智能音箱", "play-control": "播放控制"][name]
     }
     public static func action(_ name: String, fallback: String) -> String {
         ["start-cook": L10n.tr("开始烹饪", "Start Cooking"), "cancel-cooking": L10n.tr("停止烹饪", "Stop Cooking"), "pause": L10n.tr("暂停", "Pause"), "resume-cook": L10n.tr("继续", "Resume"),

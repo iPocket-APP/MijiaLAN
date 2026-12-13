@@ -17,6 +17,7 @@ final class FakeMiioNetwork: MiioTransport, @unchecked Sendable {
         var actionTimeout = false
         var quantizeSpeed = false
         var omitWriteCode = false
+        var echoWriteWithoutCode = false
         /// Answers hellos but no encrypted request, like a device that was re-paired with a new token.
         var ignoresEncrypted = false
         /// Nothing at this IP: sends fail like a failed ARP lookup.
@@ -153,6 +154,9 @@ final class FakeMiioNetwork: MiioTransport, @unchecked Sendable {
                 device.props[key] = item["value"] ?? .null
                 if device.quantizeSpeed, key == "8.1", let n = item["value"]?.doubleValue { device.props[key] = .number((n / 10).rounded() * 10) }
                 if device.omitWriteCode { return .object([:]) }
+                if device.echoWriteWithoutCode {
+                    return .object(["did": item["did"] ?? .null, "siid": item["siid"] ?? .null, "piid": item["piid"] ?? .null])
+                }
                 return .object(["did": item["did"] ?? .null, "siid": item["siid"] ?? .null, "piid": item["piid"] ?? .null, "code": .number(0)])
             })
         case "action":

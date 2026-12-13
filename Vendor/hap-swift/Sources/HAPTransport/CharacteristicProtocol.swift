@@ -285,18 +285,29 @@ public struct CharacteristicProtocol: Sendable {
         }
 
         var targets: [(aid: UInt64, iid: UInt64)] = []
+        var contexts: [(serviceIID: UInt64, type: HAPCharacteristicType)?] = []
         var ranks: [Int] = []
+        var servicePowerRanks: [String: Int] = [:]
         for charDict in characteristics {
             guard let aid = (charDict["aid"] as? NSNumber)?.uint64Value,
                   let iid = (charDict["iid"] as? NSNumber)?.uint64Value else {
                 return HTTPProtocol.errorResponse(status: 400, message: "Missing aid/iid")
             }
+            let context = await bridge.characteristicContext(aid: aid, iid: iid)
+            let rank = Self.powerRank(charDict["value"], type: context?.type, decode: decodeValue)
             targets.append((aid, iid))
-            ranks.append(await powerRank(charDict["value"], aid: aid, iid: iid))
+            contexts.append(context)
+            ranks.append(rank)
+            if let context, rank != 1 {
+                servicePowerRanks["\(aid).\(context.serviceIID)"] = rank
+            }
         }
         // Home sends a slider moved on a switched-off light as [Brightness, On=true]. A device that ignores
         // brightness while off would fail the first write and show No Response, so turning on goes first and
         // turning off goes last: every other value in the request reaches a powered device.
+        // Conversely, Home's "Turn Off" scenes and automations often bundle RotationSpeed or target mode with
+        // Active=0 / On=false; mark companion operating writes in a service that is turning off so the bridge
+        // validates and reconciles them without switching modes or powering the device back on.
         let order = characteristics.indices.sorted { (ranks[$0], $0) < (ranks[$1], $1) }
 
         var results = [[String: Any]](repeating: [:], count: characteristics.count)
@@ -307,8 +318,15 @@ public struct CharacteristicProtocol: Sendable {
             do {
                 if let raw = charDict["value"] {
                     guard let value = decodeValue(raw) else { throw HAPError.invalidValue }
+                    let suppressed: Bool = if let context = contexts[index],
+                                              servicePowerRanks["\(aid).\(context.serviceIID)"] == 2 {
+                        Self.isSuppressedDuringPowerOff(context.type)
+                    } else {
+                        false
+                    }
                     try await bridge.writeCharacteristic(aid: aid, iid: iid, value: value,
-                                                         originatingConnectionID: connectionID)
+                                                         originatingConnectionID: connectionID,
+                                                         suppressedByServicePowerOff: suppressed)
                 }
                 if let ev = charDict["ev"] as? Bool {
                     let subscriptionStatus = await bridge.subscriptionStatus(aid: aid, iid: iid)
@@ -342,9 +360,9 @@ public struct CharacteristicProtocol: Sendable {
     }
 
     /// 0 for a write turning an On or Active characteristic on, 2 for one turning it off, 1 for anything else.
-    private func powerRank(_ raw: Any?, aid: UInt64, iid: UInt64) async -> Int {
-        guard let raw, let value = decodeValue(raw),
-              let type = await bridge.characteristicType(aid: aid, iid: iid), type == .on || type == .active else { return 1 }
+    private static func powerRank(_ raw: Any?, type: HAPCharacteristicType?,
+                                  decode: (Any) -> HAPCharacteristicValue?) -> Int {
+        guard let raw, let type, type == .on || type == .active, let value = decode(raw) else { return 1 }
         switch value {
         case .bool(let on): return on ? 0 : 2
         case .uint8(let n): return n != 0 ? 0 : 2
@@ -354,6 +372,13 @@ public struct CharacteristicProtocol: Sendable {
         case .float(let n): return n != 0 ? 0 : 2
         default: return 1
         }
+    }
+
+    /// Companion operating writes (speed, target mode, brightness, thresholds, swing) are suppressed when the same
+    /// request turns their service off; power itself, display units (`36`), child lock (`A7`) and naming (`E3`) stay.
+    private static func isSuppressedDuringPowerOff(_ type: HAPCharacteristicType) -> Bool {
+        if type == .on || type == .active { return false }
+        return !["36", "A7", "E3"].contains(type.rawValue)
     }
 
     // MARK: - JSON Encoding

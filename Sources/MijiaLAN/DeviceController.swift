@@ -296,8 +296,9 @@ public final class DeviceController: ObservableObject {
                 switch cap.validateReading(value) {
                 case .success(let checked): reading.value = checked
                 case .failure(let reason):
-                    reading.validation = .init(at: reading.updatedAt ?? Date(), reason: reason, capability: cap, value: value)
-                    reading.error = L10n.tr("设备返回的数据类型或取值不符合规格", "The returned value or data type does not match the device specification.")
+                    let validation = DeviceReading.Validation(at: reading.updatedAt ?? Date(), reason: reason, capability: cap, value: value)
+                    reading.validation = validation
+                    reading.error = validation.errorDescription
                     reading.value = nil
                 }
             }

@@ -9,12 +9,58 @@ export class HttpError extends Error {
 
 export type ReadingValueKind = "bool" | "number" | "string" | "array" | "object" | "null" | "none";
 
+export type ValidationFailureReason =
+	| "typeMismatch"
+	| "invalidBoolean"
+	| "nonFiniteNumber"
+	| "belowMinimum"
+	| "aboveMaximum"
+	| "unsupportedFormat";
+
+export type DiagnosticReadMethod = "get_properties" | "legacyMiio";
+
+export interface DiagnosticDeviceLan {
+	readMethod?: DiagnosticReadMethod;
+	firmware?: string;
+	probeFailure?: string;
+	discoveryMatched?: boolean;
+	reads?: number;
+	failures?: number;
+	timeouts?: number;
+	batchLimit?: number;
+	suppressedProperties?: number;
+	backoffSeconds?: number;
+}
+
+export interface DiagnosticHomeService {
+	type: string;
+	primary: boolean;
+	sources: string[];
+}
+
+export interface DiagnosticDeviceHome {
+	services: DiagnosticHomeService[];
+	excludedCount?: number;
+	omittedCount?: number;
+}
+
+export type DiagnosticCommandSource = "mac" | "appleHome";
+export type DiagnosticCommandOutcome = "prepared" | "accepted" | "confirmed" | "failed";
+
+export interface DiagnosticCommandSummary {
+	source: DiagnosticCommandSource;
+	capability: string;
+	outcome: DiagnosticCommandOutcome;
+	errorCode?: string;
+}
+
 export interface DiagnosticReading {
 	id: string;
 	name: string;
 	valueKind: ReadingValueKind;
 	code?: number;
 	error?: string;
+	validationReason?: ValidationFailureReason;
 }
 
 export interface DiagnosticReadFailure {
@@ -34,6 +80,9 @@ export interface DiagnosticDevice {
 	lastError?: string;
 	retryFailures?: number;
 	isProbing?: boolean;
+	lan?: DiagnosticDeviceLan;
+	home?: DiagnosticDeviceHome;
+	recentCommands?: DiagnosticCommandSummary[];
 	readings: DiagnosticReading[];
 	homeKitReadFailures: DiagnosticReadFailure[];
 }
@@ -42,6 +91,8 @@ export interface DiagnosticMissingSpecDevice {
 	id: string;
 	model: string;
 	specType?: string;
+	discoveryMatched?: boolean;
+	probeFailure?: string;
 }
 
 export type ClientPlatform = "macos" | "windows" | "linux" | "nas";
@@ -57,6 +108,7 @@ export interface DiagnosticReportPayload {
 	schema: 2;
 	platform?: ClientPlatform;
 	feedback?: DiagnosticFeedback;
+	findings?: string[];
 	app: {
 		version: string;
 		build: string;
@@ -94,6 +146,8 @@ export const MAX_FEEDBACK_MESSAGE_CHARS = 500;
 
 const MODEL_RE = /^[A-Za-z0-9._-]{1,96}$/;
 const ORDINAL_DEVICE_ID_RE = /^device-[0-9]{1,4}$/;
+const FINDING_CODE_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const ENUM_TOKEN_RE = /^[A-Za-z0-9._-]{1,48}$/;
 const ALLOWED_VALUE_KINDS = new Set<ReadingValueKind>([
 	"bool",
 	"number",
@@ -102,6 +156,22 @@ const ALLOWED_VALUE_KINDS = new Set<ReadingValueKind>([
 	"object",
 	"null",
 	"none",
+]);
+const ALLOWED_VALIDATION_REASONS = new Set<ValidationFailureReason>([
+	"typeMismatch",
+	"invalidBoolean",
+	"nonFiniteNumber",
+	"belowMinimum",
+	"aboveMaximum",
+	"unsupportedFormat",
+]);
+const ALLOWED_READ_METHODS = new Set<DiagnosticReadMethod>(["get_properties", "legacyMiio"]);
+const ALLOWED_COMMAND_SOURCES = new Set<DiagnosticCommandSource>(["mac", "appleHome"]);
+const ALLOWED_COMMAND_OUTCOMES = new Set<DiagnosticCommandOutcome>([
+	"prepared",
+	"accepted",
+	"confirmed",
+	"failed",
 ]);
 
 const FORBIDDEN_SECRET_PATTERNS: readonly RegExp[] = [
@@ -314,6 +384,7 @@ const TOP_KEYS = new Set([
 	"schema",
 	"platform",
 	"feedback",
+	"findings",
 	"app",
 	"macOS",
 	"bridge",
@@ -349,16 +420,155 @@ const DEVICE_KEYS = new Set([
 	"lastError",
 	"retryFailures",
 	"isProbing",
+	"lan",
+	"home",
+	"recentCommands",
 	"readings",
 	"homeKitReadFailures",
 ]);
 
+const LAN_KEYS = new Set([
+	"readMethod",
+	"firmware",
+	"probeFailure",
+	"discoveryMatched",
+	"reads",
+	"failures",
+	"timeouts",
+	"batchLimit",
+	"suppressedProperties",
+	"backoffSeconds",
+]);
+
+// Service/accessory custom names and live characteristic values are strictly prohibited.
+const HOME_KEYS = new Set(["services", "excludedCount", "omittedCount"]);
+const HOME_SERVICE_KEYS = new Set(["type", "primary", "sources"]);
+
+// Raw command payloads, arguments, values, and timestamps are strictly prohibited.
+const COMMAND_KEYS = new Set(["source", "capability", "outcome", "errorCode"]);
+
 // Raw sensor/control values and timestamps are strictly prohibited; only `valueKind` is accepted.
-const READING_KEYS = new Set(["id", "name", "valueKind", "code", "error"]);
+const READING_KEYS = new Set(["id", "name", "valueKind", "code", "error", "validationReason"]);
 
 const FAILURE_KEYS = new Set(["service", "characteristic", "source", "status"]);
 
-const MISSING_SPEC_KEYS = new Set(["id", "model", "specType"]);
+const MISSING_SPEC_KEYS = new Set(["id", "model", "specType", "discoveryMatched", "probeFailure"]);
+
+function validateDeviceLan(raw: unknown, path: string): DiagnosticDeviceLan | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const obj = asRecord(raw, path);
+	assertAllowedKeys(obj, LAN_KEYS, path);
+
+	let readMethod: DiagnosticReadMethod | undefined;
+	if (obj.readMethod !== undefined && obj.readMethod !== null) {
+		const candidate = expectString(
+			obj.readMethod,
+			`${path}.readMethod`,
+			32,
+		) as DiagnosticReadMethod;
+		if (!ALLOWED_READ_METHODS.has(candidate)) {
+			throw new HttpError(400, `${path}.readMethod is invalid`);
+		}
+		readMethod = candidate;
+	}
+	const firmware = expectOptionalString(obj.firmware, `${path}.firmware`, 64);
+	let probeFailure: string | undefined;
+	if (obj.probeFailure !== undefined && obj.probeFailure !== null) {
+		const candidate = expectString(obj.probeFailure, `${path}.probeFailure`, 48);
+		if (!ENUM_TOKEN_RE.test(candidate)) {
+			throw new HttpError(400, `${path}.probeFailure must be an enum identifier`);
+		}
+		probeFailure = candidate;
+	}
+	const discoveryMatched = expectOptionalBoolean(obj.discoveryMatched, `${path}.discoveryMatched`);
+	const reads = expectOptionalInt(obj.reads, `${path}.reads`, 0, 10_000_000);
+	const failures = expectOptionalInt(obj.failures, `${path}.failures`, 0, 10_000_000);
+	const timeouts = expectOptionalInt(obj.timeouts, `${path}.timeouts`, 0, 10_000_000);
+	const batchLimit = expectOptionalInt(obj.batchLimit, `${path}.batchLimit`, 1, 64);
+	const suppressedProperties = expectOptionalInt(
+		obj.suppressedProperties,
+		`${path}.suppressedProperties`,
+		0,
+		500,
+	);
+	const backoffSeconds = expectOptionalInt(obj.backoffSeconds, `${path}.backoffSeconds`, 0, 86_400);
+
+	return {
+		...(readMethod !== undefined ? { readMethod } : {}),
+		...(firmware !== undefined && firmware !== "" ? { firmware } : {}),
+		...(probeFailure !== undefined ? { probeFailure } : {}),
+		...(discoveryMatched !== undefined ? { discoveryMatched } : {}),
+		...(reads !== undefined ? { reads } : {}),
+		...(failures !== undefined ? { failures } : {}),
+		...(timeouts !== undefined ? { timeouts } : {}),
+		...(batchLimit !== undefined ? { batchLimit } : {}),
+		...(suppressedProperties !== undefined ? { suppressedProperties } : {}),
+		...(backoffSeconds !== undefined ? { backoffSeconds } : {}),
+	};
+}
+
+function validateDeviceHome(raw: unknown, path: string): DiagnosticDeviceHome | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const obj = asRecord(raw, path);
+	assertAllowedKeys(obj, HOME_KEYS, path);
+
+	if (!Array.isArray(obj.services) || obj.services.length > 100) {
+		throw new HttpError(400, `${path}.services must be an array of at most 100 items`);
+	}
+	const services: DiagnosticHomeService[] = obj.services.map((s, sIdx) => {
+		const sPath = `${path}.services[${sIdx}]`;
+		const sObj = asRecord(s, sPath);
+		assertAllowedKeys(sObj, HOME_SERVICE_KEYS, sPath);
+		const type = expectString(sObj.type, `${sPath}.type`, 48);
+		const primary = expectBoolean(sObj.primary, `${sPath}.primary`);
+		if (!Array.isArray(sObj.sources) || sObj.sources.length > 32) {
+			throw new HttpError(400, `${sPath}.sources must be an array of at most 32 items`);
+		}
+		const sources = sObj.sources.map((src, srcIdx) =>
+			expectString(src, `${sPath}.sources[${srcIdx}]`, 96),
+		);
+		return { type, primary, sources };
+	});
+
+	const excludedCount = expectOptionalInt(obj.excludedCount, `${path}.excludedCount`, 0, 200);
+	const omittedCount = expectOptionalInt(obj.omittedCount, `${path}.omittedCount`, 0, 500);
+	return {
+		services,
+		...(excludedCount !== undefined ? { excludedCount } : {}),
+		...(omittedCount !== undefined ? { omittedCount } : {}),
+	};
+}
+
+function validateRecentCommands(
+	raw: unknown,
+	path: string,
+): DiagnosticCommandSummary[] | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (!Array.isArray(raw) || raw.length > 15) {
+		throw new HttpError(400, `${path} must be an array of at most 15 items`);
+	}
+	return raw.map((item, idx) => {
+		const cPath = `${path}[${idx}]`;
+		const cObj = asRecord(item, cPath);
+		assertAllowedKeys(cObj, COMMAND_KEYS, cPath);
+		const source = expectString(cObj.source, `${cPath}.source`, 16) as DiagnosticCommandSource;
+		if (!ALLOWED_COMMAND_SOURCES.has(source)) {
+			throw new HttpError(400, `${cPath}.source is invalid`);
+		}
+		const capability = expectString(cObj.capability, `${cPath}.capability`, 64);
+		const outcome = expectString(cObj.outcome, `${cPath}.outcome`, 16) as DiagnosticCommandOutcome;
+		if (!ALLOWED_COMMAND_OUTCOMES.has(outcome)) {
+			throw new HttpError(400, `${cPath}.outcome is invalid`);
+		}
+		const errorCode = expectOptionalString(cObj.errorCode, `${cPath}.errorCode`, 128);
+		return {
+			source,
+			capability,
+			outcome,
+			...(errorCode !== undefined && errorCode !== "" ? { errorCode } : {}),
+		};
+	});
+}
 
 export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticReport {
 	const root = asRecord(raw, "root");
@@ -404,6 +614,23 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 				...(feedbackCategory !== "" ? { category: feedbackCategory } : {}),
 				...(feedbackMessage !== "" ? { message: feedbackMessage } : {}),
 			};
+		}
+	}
+
+	let findings: string[] | undefined;
+	if (root.findings !== undefined && root.findings !== null) {
+		if (!Array.isArray(root.findings) || root.findings.length > 32) {
+			throw new HttpError(400, "findings must be an array of at most 32 items");
+		}
+		const normalized = root.findings.map((item, idx) => {
+			const code = expectString(item, `findings[${idx}]`, 80);
+			if (!FINDING_CODE_RE.test(code)) {
+				throw new HttpError(400, `findings[${idx}] must be a diagnostic enum code`);
+			}
+			return code;
+		});
+		if (normalized.length > 0) {
+			findings = normalized;
 		}
 	}
 
@@ -464,6 +691,10 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		);
 		const isProbing = expectOptionalBoolean(obj.isProbing, `${path}.isProbing`);
 
+		const lan = validateDeviceLan(obj.lan, `${path}.lan`);
+		const home = validateDeviceHome(obj.home, `${path}.home`);
+		const recentCommands = validateRecentCommands(obj.recentCommands, `${path}.recentCommands`);
+
 		if (!Array.isArray(obj.readings) || obj.readings.length > 120) {
 			throw new HttpError(400, `${path}.readings must be an array of at most 120 items`);
 		}
@@ -481,12 +712,25 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 			}
 			const code = expectOptionalInt(rObj.code, `${rPath}.code`, -1_000_000, 1_000_000);
 			const error = expectOptionalString(rObj.error, `${rPath}.error`, 512);
+			let validationReason: ValidationFailureReason | undefined;
+			if (rObj.validationReason !== undefined && rObj.validationReason !== null) {
+				const reasonRaw = expectString(
+					rObj.validationReason,
+					`${rPath}.validationReason`,
+					32,
+				) as ValidationFailureReason;
+				if (!ALLOWED_VALIDATION_REASONS.has(reasonRaw)) {
+					throw new HttpError(400, `${rPath}.validationReason is invalid`);
+				}
+				validationReason = reasonRaw;
+			}
 			return {
 				id: expectString(rObj.id, `${rPath}.id`, 64),
 				name: expectString(rObj.name, `${rPath}.name`, 128, true),
 				valueKind: valueKindRaw,
 				...(code !== undefined ? { code } : {}),
 				...(error !== undefined ? { error } : {}),
+				...(validationReason !== undefined ? { validationReason } : {}),
 			};
 		});
 
@@ -516,6 +760,9 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 			...(lastError !== undefined ? { lastError } : {}),
 			...(retryFailures !== undefined ? { retryFailures } : {}),
 			...(isProbing !== undefined ? { isProbing } : {}),
+			...(lan !== undefined && Object.keys(lan).length > 0 ? { lan } : {}),
+			...(home !== undefined ? { home } : {}),
+			...(recentCommands !== undefined && recentCommands.length > 0 ? { recentCommands } : {}),
 			readings,
 			homeKitReadFailures,
 		};
@@ -535,11 +782,25 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 				throw new HttpError(400, `${path}.model has invalid format`);
 			}
 			const specType = expectOptionalString(obj.specType, `${path}.specType`, 200);
+			const discoveryMatched = expectOptionalBoolean(
+				obj.discoveryMatched,
+				`${path}.discoveryMatched`,
+			);
+			let probeFailure: string | undefined;
+			if (obj.probeFailure !== undefined && obj.probeFailure !== null) {
+				const candidate = expectString(obj.probeFailure, `${path}.probeFailure`, 48);
+				if (!ENUM_TOKEN_RE.test(candidate)) {
+					throw new HttpError(400, `${path}.probeFailure must be an enum identifier`);
+				}
+				probeFailure = candidate;
+			}
 			modelCounts.set(model, (modelCounts.get(model) ?? 0) + 1);
 			return {
 				id,
 				model,
 				...(specType !== undefined ? { specType } : {}),
+				...(discoveryMatched !== undefined ? { discoveryMatched } : {}),
+				...(probeFailure !== undefined ? { probeFailure } : {}),
 			};
 		},
 	);
@@ -548,6 +809,7 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		schema: 2,
 		...(platform !== "macos" ? { platform } : {}),
 		...(feedbackPayload !== undefined ? { feedback: feedbackPayload } : {}),
+		...(findings !== undefined ? { findings } : {}),
 		app: { version: appVersion, build },
 		macOS,
 		bridge: bridgeStatus,

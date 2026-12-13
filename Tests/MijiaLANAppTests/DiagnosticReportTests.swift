@@ -2,6 +2,7 @@ import Foundation
 import MijiaCore
 import MijiaHomeKitBridge
 import MijiaLAN
+import MijiaSupport
 import Testing
 @testable import MijiaLANApp
 
@@ -377,6 +378,100 @@ struct DiagnosticReportTests {
         try await Task.sleep(nanoseconds: 80_000_000)
         #expect(counter.value == 1)
     }
+
+    @Test("Upload payload includes zero-privacy LAN, Home topology, command outcome, and finding codes while stripping service names, command payloads, and DIDs")
+    func uploadEnrichedTechnicalDiagnosticsPrivacy() async throws {
+        let token = "00112233445566778899aabbccddeeff"
+        let tokenData = try #require(MiioToken.parse(token))
+        let schema = try #require(DeviceSchema.bundled(model: "chunmi.health_pot.a1"))
+        let device = LocalDevice(did: "306981113", name: "书房私密养生壶", model: "chunmi.health_pot.a1",
+                                 host: "192.0.2.18", token: token, mac: "AA:BB:CC:DD:EE:99", specType: schema.type)
+        let config = LocalHomeConfig(devices: [device])
+        let transport = OverRangeMiioTransport(deviceID: 306_981_113, token: tokenData)
+        let api = LANMiotAPI(config: { config }, transport: transport)
+        let controller = DeviceController(api: api, config: { config })
+        defer { controller.shutdown() }
+        await controller.retry(did: "306981113")
+        await controller.refreshForDiagnostics()
+        let snapshot = try #require(controller.snapshots["306981113"])
+
+        var failedCmd = DeviceCommandRecord(
+            at: Date(), source: .appleHome, capabilityID: "a:2:1",
+            request: #"action {"aiid":1,"did":"306981113","in":[{"piid":3,"value":5}],"siid":2}"#
+        )
+        failedCmd.outcome = .failed
+        failedCmd.errorCode = "deviceError(code: -4004, host: 192.0.2.18, did: 306981113)"
+        failedCmd.onlineAfter = true
+
+        var link = LANLinkStats(since: Date())
+        link.reads = 25; link.failures = 2; link.timeouts = 1
+        let lanDiag = LANDeviceDiagnostics(
+            firmware: "2.1.8_0006",
+            link: link,
+            readMethod: "get_properties",
+            lastProbe: .init(at: Date(), trigger: "discovery", failure: LANFailureEvidence(MiioError.noEncryptedReply)),
+            endpoint: .init(lastHelloAt: Date(), lastAuthenticatedReplyAt: Date(), batchLimit: 8, suppressedProperties: 2, backoffSeconds: 60, lastFallback: nil)
+        )
+        let published = [
+            HomeKitBridgeController.PublishedService(
+                key: "control:a:2:1=4", type: "Switch", isPrimary: false, name: "用户的私密烧水开关名",
+                characteristics: [.init(type: "On", source: "kettleMenu(4)", value: .bool(true), status: 0)]
+            ),
+        ]
+
+        let data = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [snapshot], retryStates: [:], hidden: [], failures: [],
+            bridge: .init(status: "running(port: 51826)", paired: true, accessories: 1, keepsMacAwake: true),
+            commands: ["306981113": [failedCmd]],
+            lan: ["306981113": lanDiag],
+            home: ["306981113": published],
+            excludedServices: ["306981113": ["control:a:2:1=5"]],
+            omittedServiceCounts: ["306981113": 3],
+            discovery: .init(at: Date(), outcome: "completed", respondingDevices: 1, matchingDeviceIDs: ["306981113"], addressChangedDeviceIDs: ["306981113"], addressChangesSaved: true)
+        ))
+
+        let text = String(decoding: data, as: UTF8.self)
+        for forbidden in [
+            "书房私密养生壶", "用户的私密烧水开关名", "306981113", "192.0.2.18",
+            "AA:BB:CC:DD:EE:99", token, "999999", #""value":5"#, "51826",
+        ] {
+            #expect(!text.contains(forbidden), "Leaked private fragment: \(forbidden)")
+        }
+
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let findings = try #require(json["findings"] as? [String])
+        #expect(findings.contains("noPrimaryHomeService"))
+        #expect(findings.contains("deviceFoundAtDifferentAddress"))
+
+        let row = try #require((json["devices"] as? [[String: Any]])?.first)
+        let lanRow = try #require(row["lan"] as? [String: Any])
+        #expect(lanRow["readMethod"] as? String == "get_properties")
+        #expect(lanRow["firmware"] as? String == "2.1.8_0006")
+        #expect(lanRow["probeFailure"] as? String == "helloWithoutEncryptedReply")
+        #expect(lanRow["discoveryMatched"] as? Bool == true)
+        #expect(lanRow["batchLimit"] as? Int == 8)
+        #expect(lanRow["suppressedProperties"] as? Int == 2)
+
+        let homeRow = try #require(row["home"] as? [String: Any])
+        #expect(homeRow["excludedCount"] as? Int == 1)
+        #expect(homeRow["omittedCount"] as? Int == 3)
+        let firstService = try #require((homeRow["services"] as? [[String: Any]])?.first)
+        #expect(firstService["name"] == nil)
+        #expect(firstService["type"] as? String == "Switch")
+        #expect(firstService["sources"] as? [String] == ["kettleMenu(4)"])
+
+        let cmds = try #require(row["recentCommands"] as? [[String: Any]])
+        #expect(cmds.count == 1)
+        #expect(cmds[0]["request"] == nil)
+        #expect(cmds[0]["source"] as? String == "appleHome")
+        #expect(cmds[0]["capability"] as? String == "a:2:1")
+        #expect(cmds[0]["outcome"] as? String == "failed")
+        #expect((cmds[0]["errorCode"] as? String)?.contains("[redacted-ip]") == true)
+
+        let readings = try #require(row["readings"] as? [[String: Any]])
+        let badRow = try #require(readings.first { $0["id"] as? String == "p:5:33" })
+        #expect(badRow["validationReason"] as? String == "aboveMaximum")
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {
@@ -418,4 +513,40 @@ private final class StubDiagnosticsURLProtocol: URLProtocol, @unchecked Sendable
     }
 
     override func stopLoading() {}
+}
+
+private struct OverRangeMiioTransport: MiioTransport {
+    let deviceID: UInt32
+    let token: Data
+
+    func exchange(_ packet: Data, host: String, port: UInt16, timeout: TimeSpan) async throws -> Data {
+        if packet == MiioPacket.hello {
+            var reply = [UInt8]([0x21, 0x31, 0x00, 0x20, 0, 0, 0, 0])
+            reply += withUnsafeBytes(of: deviceID.bigEndian, Array.init)
+            reply += withUnsafeBytes(of: UInt32(100).bigEndian, Array.init)
+            reply += [UInt8](repeating: 0xFF, count: 16)
+            return Data(reply)
+        }
+        let (_, payload) = try MiioPacket.decode(packet, token: token)
+        let rawData = Data(payload.prefix { $0 != 0 })
+        let req = (try? JSONSerialization.jsonObject(with: rawData) as? [String: Any]) ?? [:]
+        let id = req["id"] as? Int ?? 1
+        if req["method"] as? String == "miIO.info" {
+            let infoData = try JSONSerialization.data(withJSONObject: ["id": id, "result": ["model": "chunmi.health_pot.a1", "fw_ver": "2.1.8_0006"]])
+            return try MiioPacket.encode(infoData + [0], token: token, deviceID: deviceID, stamp: 101)
+        }
+        let params = req["params"] as? [[String: Any]] ?? []
+        let items: [[String: Any]] = params.map { item in
+            let siid = item["siid"] as? Int ?? 2
+            let piid = item["piid"] as? Int ?? 1
+            let val: Any = (siid == 5 && piid == 33) ? 999_999 : (piid == 1 && siid == 2 ? 1 : 1)
+            return ["did": String(deviceID), "siid": siid, "piid": piid, "code": 0, "value": val]
+        }
+        let respData = try JSONSerialization.data(withJSONObject: ["id": id, "result": items])
+        return try MiioPacket.encode(respData + [0], token: token, deviceID: deviceID, stamp: 101)
+    }
+
+    func broadcast(_ packet: Data, port: UInt16, duration: TimeSpan, rounds: Int) async throws -> [MiioDatagram] {
+        []
+    }
 }

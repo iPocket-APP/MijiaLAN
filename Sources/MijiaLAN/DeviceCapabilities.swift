@@ -143,6 +143,20 @@ public struct DeviceCapability: Equatable, Sendable, Identifiable {
         }
     }
 
+    /// Timers, wake-up / sleep-aid durations, brightness and fan speeds often report `0` on the wire while disabled
+    /// or powered off even when the vendor spec declares a write range starting at `1` or `20` (e.g. `leishi` lights).
+    private var allowsZeroWhenInactive: Bool {
+        guard options.isEmpty else { return false }
+        if ["kelvin", "celsius"].contains(unit) || name.contains("temperature") || name.hasSuffix("-ct") {
+            return false
+        }
+        if ["minutes", "seconds", "hours", "days", "percentage"].contains(unit) {
+            return true
+        }
+        let lower = name.lowercased()
+        return ["time", "delay", "duration", "minute", "countdown", "bright", "speed", "level"].contains { lower.contains($0) }
+    }
+
     func validateReading(_ value: JSONValue) -> Result<JSONValue, DeviceReading.ValidationFailure> {
         if format == "bool" {
             if case .bool = value { return .success(value) }
@@ -154,7 +168,10 @@ public struct DeviceCapability: Equatable, Sendable, Identifiable {
         if isNumeric {
             guard case .number(let n) = value else { return .failure(.typeMismatch) }
             guard n.isFinite else { return .failure(.nonFiniteNumber) }
-            if let min, n < min { return .failure(.belowMinimum) }
+            if let min, n < min {
+                if n == 0, min > 0, allowsZeroWhenInactive { return .success(value) }
+                return .failure(.belowMinimum)
+            }
             if let max, n > max { return .failure(.aboveMaximum) }
             // Specs often list fewer options than the firmware reports, such as a fan whose mode list holds only
             // Auto. An unlisted number is still what the device says: it matches none of the options.
@@ -258,6 +275,29 @@ public struct DeviceReading: Equatable, Sendable {
             case .null: (actualType, actualNumber) = ("null", nil)
             case .array: (actualType, actualNumber) = ("array", nil)
             case .object: (actualType, actualNumber) = ("object", nil)
+            }
+        }
+
+        public var errorDescription: String {
+            switch reason {
+            case .typeMismatch:
+                L10n.tr("设备返回的数据类型与规格不符（收到 \(actualType)，规格为 \(expectedFormat)）",
+                        "The returned data type does not match the specification (received \(actualType), expected \(expectedFormat)).")
+            case .invalidBoolean:
+                L10n.tr("设备返回的开关状态值不符合规格",
+                        "The returned boolean value does not match the device specification.")
+            case .nonFiniteNumber:
+                L10n.tr("设备返回的数值无效",
+                        "The device returned a non-finite number.")
+            case .belowMinimum:
+                L10n.tr("设备返回的数值低于规格下限",
+                        "The returned value is below the specification minimum.")
+            case .aboveMaximum:
+                L10n.tr("设备返回的数值高于规格上限",
+                        "The returned value is above the specification maximum.")
+            case .unsupportedFormat:
+                L10n.tr("暂不支持此属性的数据格式（\(expectedFormat)）",
+                        "Unsupported property data format (\(expectedFormat)).")
             }
         }
     }
@@ -449,7 +489,7 @@ public enum DeviceCapabilityCatalog {
     ]
     private static let unverifiedNames: Set<String> = [
         "swing-updown-manual", "swing-lr-manual", "start-left", "start-right", "start-up", "start-down",
-        "recipe-id", "recipe-name", "recipe-sync", "data-value",
+        "recipe-id", "recipe-name", "recipe-sync", "data-value", "enable-time-period",
     ]
 
     public static func capabilities(schema: DeviceSchema, model: String) -> [DeviceCapability] {

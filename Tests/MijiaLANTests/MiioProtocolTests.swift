@@ -134,6 +134,44 @@ struct MiioClientTests {
         }
     }
 
+    @Test("Write acknowledgements omitting code must match the requested properties without error")
+    func writeAcknowledgementsWithoutCode() async throws {
+        let network = FakeMiioNetwork()
+        let device = network.add(host: "192.168.1.55", token: token, deviceID: 82)
+        let client = MiioClient(host: "192.168.1.55", token: MiioToken.parse(token)!, transport: network)
+        let writes = [
+            MiotPropWrite(did: "82", siid: 2, piid: 1, value: .bool(true)),
+            MiotPropWrite(did: "82", siid: 2, piid: 2, value: .number(50)),
+        ]
+
+        device.rawReply = #""result":[{"did":82,"siid":2,"piid":1},{"siid":2,"piid":2,"value":50}]"#
+        try await client.setProperties(writes)
+
+        for invalid in [
+            #""result":[{}]"#,
+            #""result":[{"did":"82","siid":2,"piid":9}]"#,
+            #""result":[{"did":"999","siid":2,"piid":1}]"#,
+            #""result":[{"did":"82","siid":2,"piid":1,"value":false}]"#,
+            #""result":[{"did":"82","siid":2,"piid":1,"error":"busy"}]"#,
+            #""result":[{"did":"82","siid":2,"piid":1,"code":null}]"#,
+        ] {
+            device.rawReply = invalid
+            await #expect(throws: MiioError.self, "\(invalid)") {
+                try await client.setProperties([writes[0]])
+            }
+        }
+
+        // Duplicate partial acknowledgements cannot satisfy two distinct writes.
+        device.rawReply = #""result":[{"did":"82","siid":2,"piid":1},{"did":"82","siid":2,"piid":1}]"#
+        await #expect(throws: MiioError.self) { try await client.setProperties(writes) }
+
+        // Actions still require an explicit code.
+        device.rawReply = #""result":{"did":"82","siid":2,"aiid":1}"#
+        await #expect(throws: MiioError.self) {
+            try await client.action(MiotActionCall(did: "82", siid: 2, aiid: 1, inputs: []))
+        }
+    }
+
     @Test("Discovery keeps one entry per device and drops our own broadcast")
     func discovery() async throws {
         let network = FakeMiioNetwork()

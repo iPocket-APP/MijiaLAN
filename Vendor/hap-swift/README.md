@@ -118,6 +118,10 @@ linked updates, physical changes, failures, resets and context lifetime.
 ### Power and level writes (2026-11-08)
 
 Within a characteristic PUT, power-on writes run before level writes and power-off writes run afterward.
+When a PUT turns a service off (`On=false` or `Active=0`), companion operating writes in that same service
+(such as `RotationSpeed`, target mode, swing, thresholds or `Brightness`) are flagged via
+`HAPBridge.isSuppressedByServicePowerOff` so the bridge validates and reconciles them without switching modes or
+powering the device back on; child lock, display units, naming and other services of the same accessory still run.
 The status response follows the original order. Standalone nonzero brightness writes use the same device
 queue operation as the app dimmer, which turns on an off lamp before setting its level. Confirming reads are
 published after pending Home writes complete, keeping a lamp's intermediate fade levels out of Home.

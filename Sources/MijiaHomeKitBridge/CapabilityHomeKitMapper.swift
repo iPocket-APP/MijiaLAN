@@ -5,7 +5,7 @@ import MijiaLAN
 
 public enum CapabilityHAPBinding: Sendable {
     public enum Conversion: Sendable {
-        case direct, active, running, mired, fanSpeed, purifierMode, filterChange
+        case direct, active, running, mired, fanSpeed, rotationDirection, purifierMode, filterChange
         /// Map the device's PM2.5 reading in µg/m³ to the five HomeKit air quality levels.
         case airQuality
         /// Power as a HAP current state: off is 0 (inactive), on is the given working state.
@@ -122,6 +122,10 @@ public enum CapabilityHomeKitMapper {
         }
         var builder = Builder(ids: identifiers, names: names)
         var consumed: Set<String> = []
+        if unsupportedHomeCategories.contains(s.schema.category) {
+            let info = base?.info ?? AccessoryInfo(name: s.device.name, manufacturer: "Xiaomi", model: s.device.model, serialNumber: s.id, firmwareRevision: "1.0.0")
+            return CapabilityHomeKitPlan(info: info, services: [], bindings: [:], signature: info.name + "|")
+        }
         if s.schema.category == "air-conditioner", let base, hasLegacyClimateLayout(s, plan: base) {
             for (i, service) in base.services.enumerated() {
                 let key = base.serviceKeys[i]
@@ -148,27 +152,7 @@ public enum CapabilityHomeKitMapper {
                         binding: .property(power.id, active ? .active : .direct), writable: true, min: active ? 0 : nil, max: active ? 1 : nil)
             consumed.insert(power.id)
             if category == "fan" {
-                let levels = fanLevels(s)
-                if let speed = fanSpeed(s) {
-                    builder.add(key, type: .rotationSpeed, format: .float, binding: .property(speed.id, .fanSpeed), writable: true, min: 0, max: 100, step: 1, unit: .percentage)
-                    consumed.insert(speed.id)
-                    // The gears are coarse settings of the same motor speed.
-                    if let levels { consumed.insert(levels.capability.id) }
-                } else if let levels {
-                    builder.add(key, type: .rotationSpeed, format: .float, binding: .property(levels.capability.id, .fanLevel(levels.values)), writable: true,
-                                min: 0, max: 100, step: 100 / Double(levels.values.count), unit: .percentage)
-                    consumed.insert(levels.capability.id)
-                }
-                if let swing = s.capability("fan", "horizontal-swing") {
-                    builder.add(key, type: .swingMode, format: .uint8, binding: .property(swing.id, .active), writable: true, min: 0, max: 1)
-                    consumed.insert(swing.id)
-                }
-                if let mode = s.capability("fan", "mode"), mode.writable, mode.readable, let auto = option(mode, autoModes),
-                   let manual = mode.options.first(where: { $0.value != auto })?.value {
-                    builder.add(key, type: targetFanState, format: .uint8, binding: .property(mode.id, .fanAuto(auto: auto, manual: manual)), writable: true, min: 0, max: 1)
-                    // Only the auto option is covered; the fan's other modes remain named switches.
-                    consumed.insert("\(mode.id)=\(auto)")
-                }
+                addFanCharacteristics(s, siid: power.siid, allowCrossServiceSpeed: true, key: key, into: &builder, consumed: &consumed)
             } else if category == "air-purifier" {
                 builder.add(key, type: HAPCharacteristicType(rawValue: "A9"), format: .uint8, binding: .property(power.id, .running), min: 0, max: 2)
                 let mode = s.capability(category, "mode")
@@ -183,18 +167,7 @@ public enum CapabilityHomeKitMapper {
                     consumed.insert(favorite.capability.id)
                 }
             } else if category == "light" {
-                if let c = s.capability("light", "brightness"), c.writable {
-                    // Most lights count 1–100; others 1–255 or 1–65535, which Home's percentage has to be scaled to.
-                    let scaled = c.max != 100 && c.min != nil && c.max != nil
-                    builder.add(key, type: .brightness, format: .int, binding: .property(c.id, scaled ? .percent : .direct), writable: true,
-                                min: 0, max: 100, step: 1, unit: .percentage)
-                    consumed.insert(c.id)
-                }
-                if let c = s.capability("light", "color-temperature"), c.writable, let lo = c.min, let hi = c.max {
-                    builder.add(key, type: .colorTemperature, format: .int, binding: .property(c.id, .mired), writable: true,
-                                min: (1_000_000 / hi).rounded(), max: (1_000_000 / lo).rounded(), step: 1)
-                    consumed.insert(c.id)
-                }
+                addLightCharacteristics(s, siid: power.siid, fallbackToFirstLight: true, key: key, into: &builder, consumed: &consumed)
             } else {
                 builder.add(key, type: .outletInUse, format: .bool, binding: .property(power.id, .direct))
             }
@@ -203,6 +176,9 @@ public enum CapabilityHomeKitMapper {
         // Fields in a manufacturer's own namespace reach Home only for reviewed models; elsewhere their meaning is
         // unknown (dmaker's private "on" would read as a second power switch), so they stay on the Mac.
         let reviewed = DeviceSchema.bundledModels.contains(s.device.model)
+        if !reviewed {
+            addSecondaryNativeServices(s, into: &builder, consumed: &consumed)
+        }
         // A writable temperature is a set point, never a measurement.
         for cap in s.capabilities where cap.readable && !cap.writable && (reviewed || !cap.vendorDefined) && !consumed.contains(cap.id) {
             let type: HAPServiceType
@@ -343,12 +319,16 @@ public enum CapabilityHomeKitMapper {
     /// Fan modes that let the device choose its own speed, such as dmaker's Smart.
     static let autoModes: Set<String> = ["auto", "automatic", "smart", "smartwind"]
 
+    /// Categories Apple Home has no HAP bridge service for (smart speakers also reject LAN MIoT property reads).
+    static let unsupportedHomeCategories: Set<String> = ["speaker"]
+
     /// The percentage speed, wherever the vendor put it: dmaker fans keep it in their own service, and some
     /// Xiaomi fans name it fan-level beside the gear list.
-    static func fanSpeed(_ s: DeviceSnapshot) -> DeviceCapability? {
+    static func fanSpeed(_ s: DeviceSnapshot, siid: Int? = nil) -> DeviceCapability? {
         let speeds = s.capabilities.filter {
             $0.kind == .property && ["speed-level", "fan-level"].contains($0.name) && $0.control == .number && $0.readable && $0.writable
                 && ($0.min == 0 || $0.min == 1) && $0.max == 100 && $0.step == 1
+                && (siid == nil || $0.siid == siid)
         }
         return speeds.first { $0.service == s.schema.category } ?? speeds.first
     }
@@ -368,11 +348,109 @@ public enum CapabilityHomeKitMapper {
     }
 
     /// A fan's gear list without an auto entry: a fan's 0% is off, so auto has nowhere on the slider.
-    static func fanLevels(_ s: DeviceSnapshot) -> (capability: DeviceCapability, values: [Int])? {
-        for c in s.capabilities where c.service == s.schema.category && c.name == "fan-level" {
+    static func fanLevels(_ s: DeviceSnapshot, siid: Int? = nil) -> (capability: DeviceCapability, values: [Int])? {
+        for c in s.capabilities where (siid == nil ? c.service == s.schema.category : c.siid == siid && c.service == "fan") && c.name == "fan-level" {
             if let g = gears(c), g.auto == nil { return (c, g.values) }
         }
         return nil
+    }
+
+    private static func serviceCapability(_ s: DeviceSnapshot, siid: Int, name: String) -> DeviceCapability? {
+        s.capabilities.first { $0.kind == .property && $0.siid == siid && $0.name == name }
+    }
+
+    private static func addFanCharacteristics(_ s: DeviceSnapshot, siid: Int, allowCrossServiceSpeed: Bool, key: String,
+                                              into builder: inout Builder, consumed: inout Set<String>) {
+        let levels = fanLevels(s, siid: allowCrossServiceSpeed ? nil : siid) ?? fanLevels(s, siid: siid)
+        let speed = fanSpeed(s, siid: siid) ?? (allowCrossServiceSpeed ? fanSpeed(s) : nil)
+        if let speed {
+            builder.add(key, type: .rotationSpeed, format: .float, binding: .property(speed.id, .fanSpeed), writable: true, min: 0, max: 100, step: 1, unit: .percentage)
+            consumed.insert(speed.id)
+            // The gears are coarse settings of the same motor speed.
+            if let levels { consumed.insert(levels.capability.id) }
+        } else if let levels {
+            builder.add(key, type: .rotationSpeed, format: .float, binding: .property(levels.capability.id, .fanLevel(levels.values)), writable: true,
+                        min: 0, max: 100, step: 100 / Double(levels.values.count), unit: .percentage)
+            consumed.insert(levels.capability.id)
+        }
+        if let swing = serviceCapability(s, siid: siid, name: "horizontal-swing") ?? (allowCrossServiceSpeed ? s.capability("fan", "horizontal-swing") : nil),
+           swing.writable {
+            builder.add(key, type: .swingMode, format: .uint8, binding: .property(swing.id, .active), writable: true, min: 0, max: 1)
+            consumed.insert(swing.id)
+        }
+        if let mode = serviceCapability(s, siid: siid, name: "mode") ?? (allowCrossServiceSpeed ? s.capability("fan", "mode") : nil),
+           mode.writable, mode.readable, let auto = option(mode, autoModes),
+           let manual = mode.options.first(where: { $0.value != auto })?.value {
+            builder.add(key, type: targetFanState, format: .uint8, binding: .property(mode.id, .fanAuto(auto: auto, manual: manual)), writable: true, min: 0, max: 1)
+            // Only the auto option is covered; the fan's other modes remain named switches.
+            consumed.insert("\(mode.id)=\(auto)")
+        }
+        if let reverse = serviceCapability(s, siid: siid, name: "wind-reverse"),
+           reverse.format == "bool", reverse.readable, reverse.writable, !reverse.vendorDefined {
+            builder.add(key, type: .rotationDirection, format: .int, binding: .property(reverse.id, .rotationDirection), writable: true, min: 0, max: 1, step: 1)
+            consumed.insert(reverse.id)
+        }
+    }
+
+    private static func addLightCharacteristics(_ s: DeviceSnapshot, siid: Int, fallbackToFirstLight: Bool, key: String,
+                                                into builder: inout Builder, consumed: inout Set<String>) {
+        let brightness = serviceCapability(s, siid: siid, name: "brightness") ?? (fallbackToFirstLight ? s.capability("light", "brightness") : nil)
+        if let c = brightness, c.control == .number, c.writable {
+            // Most lights count 1–100; others 1–255 or 1–65535, which Home's percentage has to be scaled to.
+            let scaled = c.max != 100 && c.min != nil && c.max != nil
+            builder.add(key, type: .brightness, format: .int, binding: .property(c.id, scaled ? .percent : .direct), writable: true,
+                        min: 0, max: 100, step: 1, unit: .percentage)
+            consumed.insert(c.id)
+        }
+        let colorTemp = serviceCapability(s, siid: siid, name: "color-temperature") ?? (fallbackToFirstLight ? s.capability("light", "color-temperature") : nil)
+        if let c = colorTemp, c.control == .number, c.writable, let lo = c.min, let hi = c.max, lo > 0, hi >= lo {
+            builder.add(key, type: .colorTemperature, format: .int, binding: .property(c.id, .mired), writable: true,
+                        min: (1_000_000 / hi).rounded(), max: (1_000_000 / lo).rounded(), step: 1)
+            consumed.insert(c.id)
+        }
+    }
+
+    /// Composite devices such as ceiling fan-lights (`category == "light"` with a secondary `fan` service) or
+    /// dual-zone dimmable lamps get native Home services for their secondary parts instead of flat switches that
+    /// drop fan speed or secondary dimming.
+    private static func addSecondaryNativeServices(_ s: DeviceSnapshot, into builder: inout Builder, consumed: inout Set<String>) {
+        if s.schema.category != "fan" {
+            for on in s.capabilities where on.kind == .property && on.service == "fan" && on.name == "on"
+                && on.format == "bool" && on.readable && on.writable && !on.vendorDefined && !consumed.contains(on.id) {
+                let key = "fan:" + on.id
+                builder.service(key, type: .fanV2, primary: builder.services.isEmpty)
+                builder.add(key, type: .active, format: .uint8, binding: .property(on.id, .active), writable: true, min: 0, max: 1)
+                consumed.insert(on.id)
+                addFanCharacteristics(s, siid: on.siid, allowCrossServiceSpeed: false, key: key, into: &builder, consumed: &consumed)
+                builder.names(key, title: on.title)
+            }
+        }
+        if s.schema.category == "light" {
+            for on in s.capabilities where on.kind == .property && ["light", "night-light", "ambient-light"].contains(on.service) && on.name == "on"
+                && on.format == "bool" && on.readable && on.writable && !on.vendorDefined && !consumed.contains(on.id) {
+                let hasDimming = serviceCapability(s, siid: on.siid, name: "brightness").map { $0.control == .number && $0.writable } == true
+                let hasColorTemp = serviceCapability(s, siid: on.siid, name: "color-temperature").map {
+                    $0.control == .number && $0.writable && ($0.min ?? 0) > 0 && ($0.max ?? 0) >= ($0.min ?? 0)
+                } == true
+                guard hasDimming || hasColorTemp else { continue }
+                let key = "light:" + on.id
+                builder.service(key, type: .lightbulb, primary: builder.services.isEmpty)
+                builder.add(key, type: .on, format: .bool, binding: .property(on.id, .direct), writable: true)
+                consumed.insert(on.id)
+                addLightCharacteristics(s, siid: on.siid, fallbackToFirstLight: false, key: key, into: &builder, consumed: &consumed)
+                builder.names(key, title: on.title)
+            }
+        }
+    }
+
+    private static func fanPower(for c: DeviceCapability, in s: DeviceSnapshot) -> DeviceCapability? {
+        if c.service == "fan",
+           let local = s.capabilities.first(where: {
+               $0.kind == .property && $0.siid == c.siid && $0.service == "fan" && $0.name == "on" && !$0.vendorDefined
+           }) {
+            return local
+        }
+        return s.capability("fan", "on") ?? s.primaryPower
     }
 
     /// Option names that mean off, compared like `option`. Some lists name their values only in the comment, as in
@@ -424,10 +502,10 @@ public enum CapabilityHomeKitMapper {
     static let settingServices: Set<String> = [
         "alarm", "indicator-light", "screen", "display", "physical-controls-locked", "delay", "no-disturb", "panel-service",
         "remote-control-management", "iot-linkage", "detect-nobody-save-energy", "switch-sensor", "occupancy-sensor", "speaker",
-        "camera-control",
+        "microphone", "intelligent-speaker", "play-control", "clock", "camera-control",
     ]
     static let settingWords = ["position", "direction", "angle", "sensitivity", "distance", "effect", "linkage", "power-on-state",
-                               "screen", "volume", "language", "alarm", "indicator", "reset", "display-unit", "room-size"]
+                               "flex-switch", "screen", "volume", "language", "alarm", "indicator", "reset", "display-unit", "room-size"]
 
     /// An unreviewed model's switch candidates, most useful first: actions, the device's own mode, swing, the rest of
     /// its main service, then other services. Settings stay on the Mac.
@@ -756,12 +834,14 @@ public enum CapabilityHomeKitMapper {
                 // Use the historical HJ 633-2012 PM2.5 breakpoints as fixed thresholds for device readings.
                 return n.map { pm in .uint8(1 + UInt8([35.0, 75, 115, 150].filter { pm > $0 }.count)) }
             case .fanSpeed:
-                guard let power = s.value("fan", "on")?.boolValue else { return nil }
+                guard let powerCap = fanPower(for: c, in: s), let power = s.value(powerCap.id)?.boolValue else { return nil }
                 return n.map { .float(power ? $0 : 0) }
             case .fanLevel(let levels, _):
-                guard let power = s.primaryPower.flatMap({ s.value($0.id)?.boolValue }), let n,
+                guard let powerCap = fanPower(for: c, in: s), let power = s.value(powerCap.id)?.boolValue, let n,
                       let i = levels.firstIndex(where: { Double($0) == n }) else { return nil }
                 return .float(power ? Double(i + 1) * 100 / Double(levels.count) : 0)
+            case .rotationDirection:
+                return b.map { .int32($0 ? 1 : 0) }
             case .gear(let levels, let auto):
                 guard let n else { return nil }
                 if let auto, n == Double(auto) { return .float(0) }
@@ -783,7 +863,8 @@ public enum CapabilityHomeKitMapper {
                 return match.map { .uint8($0.1) }
             case .percent:
                 guard let n, let lo = c.min, let hi = c.max, hi > lo else { return nil }
-                return .float(((n - lo) * 100 / (hi - lo)).rounded())
+                let scaled = ((n - lo) * 100 / (hi - lo)).rounded()
+                return .float(min(100, max(0, scaled)))
             case .position(let opening, let closing):
                 guard let n else { return nil }
                 return .uint8(n == opening.map(Double.init) ? 1 : n == closing.map(Double.init) ? 0 : 2)
@@ -851,13 +932,16 @@ public enum CapabilityHomeKitMapper {
                 let raw = base + ((1_000_000 / n - base) / c.step).rounded() * c.step
                 return [.set(id, .number(min(c.max ?? raw, max(base, raw))))]
             case .fanSpeed:
-                guard (0...100).contains(n), let power = s.capability("fan", "on") else { throw HAPError.invalidValue }
+                guard (0...100).contains(n), let power = fanPower(for: c, in: s), power.writable else { throw HAPError.invalidValue }
                 return n == 0 ? [.set(power.id, .bool(false))] : [.set(id, .number(n.rounded())), .set(power.id, .bool(true))]
             case .fanLevel(let levels, let mode):
-                guard (0...100).contains(n), !levels.isEmpty, let power = s.primaryPower else { throw HAPError.invalidValue }
+                guard (0...100).contains(n), !levels.isEmpty, let power = fanPower(for: c, in: s), power.writable else { throw HAPError.invalidValue }
                 if n == 0 { return [.set(power.id, .bool(false))] }
                 return [.set(id, .number(Double(gear(n, of: levels))))] + (mode.map { [.set($0.id, .number(Double($0.value)))] } ?? [])
                     + [.set(power.id, .bool(true))]
+            case .rotationDirection:
+                guard n == 0 || n == 1 else { throw HAPError.invalidValue }
+                return [.set(id, .bool(n != 0))]
             case .gear(let levels, let auto):
                 guard (0...100).contains(n), !levels.isEmpty else { throw HAPError.invalidValue }
                 if n == 0 { return auto.map { [.set(id, .number(Double($0)))] } ?? [] }
@@ -877,13 +961,19 @@ public enum CapabilityHomeKitMapper {
                 return [.set(id, .number(Double(mode)))] + (s.primaryPower.map { [.set($0.id, .bool(true))] } ?? [])
             case .percent:
                 guard (0...100).contains(n), let lo = c.min, let hi = c.max, hi > lo else { throw HAPError.invalidValue }
-                if c.name == "brightness", n == 0, let power = s.capability("light", "on") { return [.set(power.id, .bool(false))] }
+                if c.name == "brightness", n == 0,
+                   let power = serviceCapability(s, siid: c.siid, name: "on").flatMap({ $0.writable && !$0.vendorDefined ? $0 : nil }) ?? s.capability("light", "on") {
+                    return [.set(power.id, .bool(false))]
+                }
                 let raw = lo + ((n * (hi - lo) / 100) / c.step).rounded() * c.step
                 let target = min(hi, max(lo, raw))
                 if primaryLightBrightness { return [.setLightBrightness(target)] }
                 return [.set(id, .number(target))]
             case .active, .direct:
-                if c.name == "brightness", n == 0, let power = s.capability("light", "on") { return [.set(power.id, .bool(false))] }
+                if c.name == "brightness", n == 0,
+                   let power = serviceCapability(s, siid: c.siid, name: "on").flatMap({ $0.writable && !$0.vendorDefined ? $0 : nil }) ?? s.capability("light", "on") {
+                    return [.set(power.id, .bool(false))]
+                }
                 if primaryLightBrightness { return [.setLightBrightness(n)] }
                 return [.set(id, c.format == "bool" ? .bool(n != 0) : .number(n))]
             default: throw HAPError.readOnly

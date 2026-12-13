@@ -778,6 +778,99 @@ struct WireHomeKitIntegrationTests {
         await controller.close(); await fixture.stop()
     }
 
+    @Test("A turn-off PUT bundled with rotation speed and target mode never switches mode or powers the purifier back on")
+    func turnOffSuppressesBundledSpeedAndMode() async throws {
+        let fixture = try await Fixture.make()
+        let controller = WireHAPController(port: fixture.port)
+        do {
+            let (active, currentState) = try await pairedPurifier(controller, fixture)
+            let database = try json(await controller.request("GET", "/accessories"))
+            let device = try #require(database["accessories"]?.arrayValue?.first { $0["aid"]?.intValue == 2 })
+            let services = device["services"]?.arrayValue ?? []
+            let purifier = try #require(services.first { $0["type"]?.stringValue == "BB" })
+            let chars = purifier["characteristics"]?.arrayValue ?? []
+            let targetState = try #require(chars.first { $0["type"]?.stringValue == "A8" }?["iid"]?.intValue)
+            let speed = try #require(chars.first { $0["type"]?.stringValue == "29" }?["iid"]?.intValue)
+            let childLock = try #require(chars.first { $0["type"]?.stringValue == "A7" }?["iid"]?.intValue)
+            // An unrelated switch service on the same accessory (the buzzer/alarm toggle) must not be suppressed
+            // when the purifier service turns off.
+            let alarmSwitchOn = try #require(services.first { service in
+                guard service["type"]?.stringValue == "49" else { return false }
+                let label = service["characteristics"]?.arrayValue?.first { $0["type"]?.stringValue == "23" }?["value"]?.stringValue
+                return label == "提示音" || label == "Alarm"
+            }?["characteristics"]?.arrayValue?.first { $0["type"]?.stringValue == "25" }?["iid"]?.intValue)
+
+            let subscribe = JSONValue.object(["characteristics": .array([active, currentState, targetState, speed].map {
+                .object(["aid": .number(2), "iid": .number(Double($0)), "ev": .bool(true)])
+            })])
+            #expect(try await controller.request("PUT", "/characteristics", body: data(subscribe)).status == 204)
+            for _ in 0..<4 { _ = try await controller.nextEvent() }
+
+            func collectCorrections(expecting expectedIIDs: Set<Int>) async throws -> [Int: JSONValue] {
+                var seen: [Int: JSONValue] = [:]
+                while !expectedIIDs.isSubset(of: seen.keys) {
+                    let entries = try json(await controller.nextEvent())["characteristics"]?.arrayValue ?? []
+                    for entry in entries {
+                        if let iid = entry["iid"]?.intValue, let value = entry["value"] {
+                            seen[iid] = value
+                        }
+                    }
+                }
+                return seen
+            }
+
+            // Purifier starts on in Auto mode (TargetAirPurifierState=1). Apple Home's Turn Off automation
+            // bundles RotationSpeed and Manual target state alongside Active=0; child lock and another service
+            // on the same accessory must still reach the device.
+            let turnOff = JSONValue.object(["characteristics": .array([
+                .object(["aid": .number(2), "iid": .number(Double(speed)), "value": .number(60)]),
+                .object(["aid": .number(2), "iid": .number(Double(targetState)), "value": .number(0)]),
+                .object(["aid": .number(2), "iid": .number(Double(childLock)), "value": .number(1)]),
+                .object(["aid": .number(2), "iid": .number(Double(alarmSwitchOn)), "value": .bool(true)]),
+                .object(["aid": .number(2), "iid": .number(Double(active)), "value": .number(0)]),
+            ])])
+            #expect(try await controller.request("PUT", "/characteristics", body: data(turnOff)).status == 204)
+            await fixture.settle()
+
+            #expect(fixture.device.propertyWrites == ["6.1=true", "8.1=true", "2.1=false"])
+
+            let firstEvents = try await collectCorrections(expecting: [currentState, targetState, speed])
+            #expect(firstEvents[currentState]?.intValue == 0)
+            #expect(firstEvents[targetState]?.intValue == 1)
+            #expect(firstEvents[speed]?.doubleValue == 0)
+
+            let state = try json(await controller.request(
+                "GET", "/characteristics?id=2.\(active),2.\(currentState),2.\(targetState),2.\(speed),2.\(childLock)"
+            ))["characteristics"]?.arrayValue ?? []
+            #expect(state.first { $0["iid"]?.intValue == active }?["value"]?.intValue == 0)
+            #expect(state.first { $0["iid"]?.intValue == currentState }?["value"]?.intValue == 0)
+            #expect(state.first { $0["iid"]?.intValue == targetState }?["value"]?.intValue == 1)
+            #expect(state.first { $0["iid"]?.intValue == speed }?["value"]?.doubleValue == 0)
+            #expect(state.first { $0["iid"]?.intValue == childLock }?["value"]?.intValue == 1)
+
+            // Running the Turn Off automation again while already off must not briefly power the purifier on
+            // or leave Home holding the unapplied speed/mode.
+            let beforeRepeatCount = fixture.device.propertyWrites.count
+            let repeatOff = JSONValue.object(["characteristics": .array([
+                .object(["aid": .number(2), "iid": .number(Double(active)), "value": .number(0)]),
+                .object(["aid": .number(2), "iid": .number(Double(speed)), "value": .number(60)]),
+                .object(["aid": .number(2), "iid": .number(Double(targetState)), "value": .number(0)]),
+            ])])
+            #expect(try await controller.request("PUT", "/characteristics", body: data(repeatOff)).status == 204)
+            await fixture.settle()
+            #expect(Array(fixture.device.propertyWrites.dropFirst(beforeRepeatCount)) == ["2.1=false"])
+
+            let secondEvents = try await collectCorrections(expecting: [targetState, speed])
+            #expect(secondEvents[targetState]?.intValue == 1)
+            #expect(secondEvents[speed]?.doubleValue == 0)
+            #expect(fixture.device.error == nil)
+        } catch {
+            await controller.close(); await fixture.stop()
+            throw error
+        }
+        await controller.close(); await fixture.stop()
+    }
+
     private func rotationSpeed(_ controller: WireHAPController) async throws -> Int {
         let database = try json(await controller.request("GET", "/accessories"))
         let device = try #require(database["accessories"]?.arrayValue?.first { $0["aid"]?.intValue == 2 })

@@ -345,7 +345,7 @@ export function renderReportDetailPage(
 				<h2>缺少本地规格的设备（${payload.devicesWithoutSpecs.length} 台）</h2>
 				<table>
 					<thead>
-						<tr><th>序号</th><th>型号</th><th>Spec URN</th></tr>
+						<tr><th>序号</th><th>型号</th><th>Spec URN</th><th>广播发现 / 探测</th></tr>
 					</thead>
 					<tbody>
 						${payload.devicesWithoutSpecs
@@ -354,11 +354,37 @@ export function renderReportDetailPage(
 									<td class="mono">${escapeHtml(d.id)}</td>
 									<td class="mono"><strong>${escapeHtml(d.model)}</strong></td>
 									<td class="mono muted">${escapeHtml(d.specType || "—")}</td>
+									<td class="mono muted">${
+										d.discoveryMatched === undefined && !d.probeFailure
+											? "—"
+											: [
+													d.discoveryMatched !== undefined
+														? d.discoveryMatched
+															? "广播可见"
+															: "广播未见"
+														: "",
+													d.probeFailure ? `probe=${escapeHtml(d.probeFailure)}` : "",
+												]
+													.filter(Boolean)
+													.join(" · ")
+									}</td>
 								</tr>`,
 							)
 							.join("\n")}
 					</tbody>
 				</table>
+			</div>`
+			: "";
+
+	const findingsSection =
+		payload.findings && payload.findings.length > 0
+			? `<div class="card">
+				<h2>自动诊断线索（${payload.findings.length} 项）</h2>
+				<div class="toolbar">
+					${payload.findings
+						.map((f) => `<span class="badge badge-warn mono">${escapeHtml(f)}</span>`)
+						.join(" ")}
+				</div>
 			</div>`
 			: "";
 
@@ -380,17 +406,123 @@ export function renderReportDetailPage(
 												r.valueKind && r.valueKind !== "none"
 													? `<span class="badge badge-ok">${escapeHtml(r.valueKind)}</span>`
 													: `<span class="muted">none</span>`;
+											const validationBadge = r.validationReason
+												? ` <span class="badge badge-warn mono">${escapeHtml(r.validationReason)}</span>`
+												: "";
 											return `<tr>
 												<td class="mono">${escapeHtml(r.id)}</td>
 												<td>${escapeHtml(r.name || "—")}</td>
 												<td class="mono">${kindLabel}</td>
 												<td class="mono">${r.code !== undefined ? (r.code === 0 ? "0" : `<span class="badge badge-err">${r.code}</span>`) : "—"}</td>
-												<td class="muted">${escapeHtml(r.error ?? "")}</td>
+												<td class="muted">${escapeHtml(r.error ?? "")}${validationBadge}</td>
 											</tr>`;
 										})
 										.join("\n");
 
-						const shouldOpen = d.homeKitReadFailures.length > 0 || readingErrorCount > 0;
+						const failedCommandCount = (d.recentCommands ?? []).filter(
+							(c) => c.outcome === "failed",
+						).length;
+						const shouldOpen =
+							d.homeKitReadFailures.length > 0 || readingErrorCount > 0 || failedCommandCount > 0;
+
+						const lanBadges: string[] = [];
+						if (d.lan) {
+							if (d.lan.readMethod) {
+								lanBadges.push(`<span class="badge mono">${escapeHtml(d.lan.readMethod)}</span>`);
+							}
+							if (d.lan.firmware) {
+								lanBadges.push(`<span class="badge mono">fw ${escapeHtml(d.lan.firmware)}</span>`);
+							}
+							if (d.lan.discoveryMatched !== undefined) {
+								lanBadges.push(
+									d.lan.discoveryMatched
+										? `<span class="badge badge-ok">广播可见</span>`
+										: `<span class="badge badge-warn">广播未见</span>`,
+								);
+							}
+							if (d.lan.probeFailure) {
+								lanBadges.push(
+									`<span class="badge badge-err mono">probe: ${escapeHtml(d.lan.probeFailure)}</span>`,
+								);
+							}
+							if (d.lan.reads !== undefined) {
+								const failInfo =
+									(d.lan.failures ?? 0) > 0
+										? ` · 失败 ${d.lan.failures}（超时 ${d.lan.timeouts ?? 0}）`
+										: "";
+								lanBadges.push(
+									`<span class="badge">读取 ${d.lan.reads} 次${escapeHtml(failInfo)}</span>`,
+								);
+							}
+							if (d.lan.batchLimit !== undefined && d.lan.batchLimit < 15) {
+								lanBadges.push(
+									`<span class="badge badge-warn">分批上限 ${d.lan.batchLimit}</span>`,
+								);
+							}
+							if (d.lan.suppressedProperties) {
+								lanBadges.push(
+									`<span class="badge badge-warn">压制属性 ${d.lan.suppressedProperties}</span>`,
+								);
+							}
+							if (d.lan.backoffSeconds) {
+								lanBadges.push(
+									`<span class="badge badge-warn">读取退避 ${d.lan.backoffSeconds}s</span>`,
+								);
+							}
+						}
+						const lanHtml =
+							lanBadges.length > 0
+								? `<div class="toolbar" style="margin-bottom:8px;">${lanBadges.join(" ")}</div>`
+								: "";
+
+						const commandsHtml =
+							d.recentCommands && d.recentCommands.length > 0
+								? `<details${failedCommandCount > 0 ? " open" : ""} style="margin-bottom:8px;">
+									<summary class="muted" style="cursor:pointer;">最近控制指令（${d.recentCommands.length} 条${failedCommandCount > 0 ? ` · ${failedCommandCount} 条失败` : ""} · 不含写入值）</summary>
+									<table style="margin-top:6px;">
+										<thead><tr><th>来源</th><th>属性 / 动作</th><th>结果</th><th>错误码</th></tr></thead>
+										<tbody>
+											${d.recentCommands
+												.map((c) => {
+													const outClass =
+														c.outcome === "failed"
+															? "badge-err"
+															: c.outcome === "confirmed"
+																? "badge-ok"
+																: "badge-info";
+													return `<tr>
+														<td class="mono">${escapeHtml(c.source)}</td>
+														<td class="mono">${escapeHtml(c.capability)}</td>
+														<td><span class="badge ${outClass} mono">${escapeHtml(c.outcome)}</span></td>
+														<td class="mono muted">${escapeHtml(c.errorCode ?? "—")}</td>
+													</tr>`;
+												})
+												.join("\n")}
+										</tbody>
+									</table>
+								</details>`
+								: "";
+
+						const homeHtml =
+							d.home && d.home.services.length > 0
+								? `<details style="margin-bottom:8px;">
+									<summary class="muted" style="cursor:pointer;">HomeKit 服务映射拓扑（${d.home.services.length} 个服务${d.home.excludedCount ? ` · 已隐藏 ${d.home.excludedCount}` : ""}${d.home.omittedCount ? ` · 超限省略 ${d.home.omittedCount}` : ""}）</summary>
+									<table style="margin-top:6px;">
+										<thead><tr><th>HAP 服务</th><th>主服务</th><th>绑定属性源</th></tr></thead>
+										<tbody>
+											${d.home.services
+												.map(
+													(s) => `<tr>
+														<td class="mono"><strong>${escapeHtml(s.type)}</strong></td>
+														<td>${s.primary ? `<span class="badge badge-info">Primary</span>` : `<span class="muted">—</span>`}</td>
+														<td class="mono muted">${escapeHtml(s.sources.join(", ") || "—")}</td>
+													</tr>`,
+												)
+												.join("\n")}
+										</tbody>
+									</table>
+								</details>`
+								: "";
 
 						return `<div class="card">
 							<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:8px;">
@@ -401,12 +533,16 @@ export function renderReportDetailPage(
 								<div class="toolbar">
 									<span class="badge ${healthClass}">${escapeHtml(d.health)}</span>
 									<span class="badge">${d.homeKitSupported ? (d.homeIncluded ? "已加入家庭" : "家庭已隐藏") : "无家庭映射"}</span>
+									${failedCommandCount > 0 ? `<span class="badge badge-err">${failedCommandCount} 条控制失败</span>` : ""}
 									${readingErrorCount > 0 ? `<span class="badge badge-err">${readingErrorCount} 项属性异常</span>` : ""}
 									${d.retryFailures ? `<span class="badge badge-warn">重试失败 ${d.retryFailures} 次</span>` : ""}
 								</div>
 							</div>
 							<div class="muted mono" style="margin-bottom:6px;">Spec: ${escapeHtml(d.specType ?? "—")}</div>
+							${lanHtml}
 							${d.lastError ? `<div class="badge badge-err" style="margin-bottom:8px;">最近错误：${escapeHtml(d.lastError)}</div>` : ""}
+							${commandsHtml}
+							${homeHtml}
 							<details${shouldOpen ? " open" : ""}>
 								<summary class="muted" style="cursor:pointer;">查看属性读取状态（${d.readings.length} 项 · 不采集具体数值）</summary>
 								<table style="margin-top:6px;">
@@ -465,6 +601,7 @@ export function renderReportDetailPage(
 			</div>
 		</div>
 
+		${findingsSection}
 		${failuresSection}
 		${missingSpecsSection}
 		${devicesHtml}

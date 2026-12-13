@@ -23,6 +23,7 @@ public actor MiioClient {
     private var batchLimit = MiioClient.propertiesPerRequest
     private var unanswered: [MiotPropKey: MonotonicClock.Instant] = [:]
     private var propertyRetryAt: MonotonicClock.Instant?
+    private var consecutivePropertyBackoffs = 0
     private var lastReadFallback: LANPropertyReadFallback?
     private var calling = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -194,6 +195,7 @@ public actor MiioClient {
 
     func resetPropertyReadBackoff() {
         propertyRetryAt = nil
+        consecutivePropertyBackoffs = 0
         unanswered.removeAll()
         batchLimit = Self.propertiesPerRequest
     }
@@ -227,7 +229,7 @@ extension MiioClient {
     public static let propertiesPerRequest = 15
     private static let fallbackAttemptTimeout: TimeSpan = .milliseconds(300)
     private static let fallbackBudget: TimeSpan = .milliseconds(1500)
-    private static let propertyRetryDelay: TimeSpan = .seconds(60)
+    private static let propertyRetryDelays: [TimeSpan] = [.seconds(60), .seconds(120), .seconds(300), .seconds(600)]
     private static let unansweredRetryDelay: TimeSpan = .seconds(600)
     private typealias Property = (siid: Int, piid: Int)
 
@@ -271,7 +273,8 @@ extension MiioClient {
             let chunk = asked[start..<min(start + batchLimit, asked.count)]
             start += chunk.count
             do {
-                values.merge(try await readChunk(did: did, chunk)) { _, new in new }
+                let batchRetries = consecutivePropertyBackoffs > 0 ? 0 : nil
+                values.merge(try await readChunk(did: did, chunk, retryCount: batchRetries)) { _, new in new }
                 answered = true
             } catch MiioError.deviceError(let code, let message) where code == Self.userAckTimeoutCode {
                 ackError = .deviceError(code: code, message: message)
@@ -321,19 +324,22 @@ extension MiioClient {
             lastReadFallback = fallback
         }
         if answered {
+            consecutivePropertyBackoffs = 0
             for property in failedSingles { unanswered[property] = MonotonicClock.now + Self.unansweredRetryDelay }
         } else if let ackError {
-            propertyRetryAt = MonotonicClock.now + Self.propertyRetryDelay
+            let delayIndex = min(consecutivePropertyBackoffs, Self.propertyRetryDelays.count - 1)
+            consecutivePropertyBackoffs += 1
+            propertyRetryAt = MonotonicClock.now + Self.propertyRetryDelays[delayIndex]
             throw ackError
         }
         return values
     }
 
-    private func readChunk(did: String, _ chunk: ArraySlice<Property>, fallbackTimeout: TimeSpan? = nil) async throws -> [MiotPropKey: DeviceReading] {
+    private func readChunk(did: String, _ chunk: ArraySlice<Property>, fallbackTimeout: TimeSpan? = nil, retryCount: Int? = nil) async throws -> [MiotPropKey: DeviceReading] {
         let params = JSONValue.array(chunk.map {
             .object(["did": .string(did), "siid": .number(Double($0.siid)), "piid": .number(Double($0.piid))])
         })
-        let result = try await call("get_properties", params: params, timeout: fallbackTimeout, retryCount: fallbackTimeout.map { _ in 0 })
+        let result = try await call("get_properties", params: params, timeout: fallbackTimeout, retryCount: fallbackTimeout.map { _ in 0 } ?? retryCount)
         var values: [MiotPropKey: DeviceReading] = [:]
         for property in chunk {
             values[.init(did: did, siid: property.siid, piid: property.piid)] =
@@ -356,7 +362,7 @@ extension MiioClient {
     public func setProperties(_ writes: [MiotPropWrite]) async throws {
         let result = try await call("set_properties", params: Self.setParams(writes))
         guard let items = result.arrayValue, items.count == writes.count else { throw MiioError.badResponse(L10n.tr("写入结果数量不符", "The number of write results does not match.")) }
-        try Self.checkCodes(items)
+        try Self.checkWriteResults(items, for: writes)
     }
 
     /// `inputIDs` are the action's input piids from the spec, in order. On the LAN each argument goes out as
@@ -394,6 +400,54 @@ extension MiioClient {
             guard let code = item["code"]?.integer else { throw MiioError.badResponse(L10n.tr("响应缺少返回码", "The response is missing a result code.")) }
             if code != 0 && code != 1 { throw MiioError.deviceError(code: code, message: Self.propertyError(code)) }
         }
+    }
+
+    /// Some LAN firmware acknowledges `set_properties` by echoing the written property without a `code` field.
+    /// Accept such an entry only when it has no `code`/`error` and matches an unclaimed request in `writes`.
+    static func checkWriteResults(_ items: [JSONValue], for writes: [MiotPropWrite]) throws {
+        var remaining = Array(writes.indices)
+        for item in items {
+            guard case .object(let fields) = item, fields["code"] != nil,
+                  let siid = fields["siid"]?.integer, let piid = fields["piid"]?.integer else { continue }
+            if let index = remaining.firstIndex(where: {
+                writes[$0].siid == siid && writes[$0].piid == piid
+                    && (fields["did"] == nil || fields["did"] == .null || fields["did"]?.idString == writes[$0].did)
+            }) {
+                remaining.remove(at: index)
+            }
+        }
+        for item in items {
+            guard case .object(let fields) = item else {
+                throw MiioError.badResponse(L10n.tr("响应缺少返回码", "The response is missing a result code."))
+            }
+            if let rawCode = fields["code"] {
+                guard let code = rawCode.integer else {
+                    throw MiioError.badResponse(L10n.tr("响应缺少返回码", "The response is missing a result code."))
+                }
+                if code != 0 && code != 1 { throw MiioError.deviceError(code: code, message: Self.propertyError(code)) }
+                continue
+            }
+            guard let index = remaining.firstIndex(where: { isWriteAcknowledgement(fields, for: writes[$0]) }) else {
+                throw MiioError.badResponse(L10n.tr("响应缺少返回码", "The response is missing a result code."))
+            }
+            remaining.remove(at: index)
+        }
+    }
+
+    private static func isWriteAcknowledgement(_ fields: [String: JSONValue], for write: MiotPropWrite) -> Bool {
+        if let error = fields["error"], error != .null { return false }
+        guard fields["siid"]?.integer == write.siid, fields["piid"]?.integer == write.piid else { return false }
+        if let did = fields["did"], did != .null, did.idString != write.did { return false }
+        if let value = fields["value"], value != .null, !sameWriteValue(value, write.value) { return false }
+        return true
+    }
+
+    private static func sameWriteValue(_ lhs: JSONValue, _ rhs: JSONValue) -> Bool {
+        if lhs == rhs { return true }
+        if case .number(let a) = lhs, case .number(let b) = rhs, a.isFinite, b.isFinite {
+            return abs(a - b) < 0.00001
+        }
+        return false
     }
 
     static func propertyError(_ code: Int?) -> String {

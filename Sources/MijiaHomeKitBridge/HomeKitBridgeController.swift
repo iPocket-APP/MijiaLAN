@@ -934,7 +934,7 @@ public final class HomeKitBridgeController: ObservableObject {
         "36": "Temperature Display Units", "A7": "Lock Physical Controls", "26": "Outlet In Use", "95": "Air Quality",
         "C6": "PM2.5 Density", "A9": "Current Air Purifier State", "A8": "Target Air Purifier State", "AB": "Filter Life Level",
         "AC": "Filter Change Indication", "6D": "Current Position", "7C": "Target Position", "72": "Position State",
-        "AF": "Current Fan State", "BF": "Target Fan State",
+        "AF": "Current Fan State", "BF": "Target Fan State", "28": "Rotation Direction",
     ]
 
     private func commitCapabilityValues(bridge: HAPBridge) async {
@@ -984,9 +984,11 @@ public final class HomeKitBridgeController: ObservableObject {
             default:
                 let commands = try CapabilityHomeKitMapper.commands(binding, value: value, snapshot: snapshot)
                 if commands.isEmpty { break }
-                guard commands.contains(where: \.hasAction) else {
+                let suppressed = HAPBridge.isSuppressedByServicePowerOff
+                guard !suppressed && commands.contains(where: \.hasAction) else {
                     guard snapshot.isOnline else { throw HAPError.unavailable }
-                    await applyInBackground(did: did, iid: iid, binding: binding, value: value)
+                    await applyInBackground(did: did, iid: iid, binding: binding, value: value,
+                                            suppressedByPowerOff: suppressed)
                     return
                 }
                 // An action reports its own outcome, so Home waits for it, after the writes still on their way.
@@ -1025,14 +1027,16 @@ public final class HomeKitBridgeController: ObservableObject {
     /// waiting, and a write answered after that stays "Updating" in Home: [Brightness 2, On] answered 270 ms later,
     /// after the finger had lifted at 31, left the lamp's tile spinning until Home was reopened. So Home is answered
     /// at once, the device applies the writes in order, and a reading that differs once it settles is published.
-    private func applyInBackground(did: String, iid: UInt64, binding: CapabilityHAPBinding, value: HAPCharacteristicValue) async {
+    private func applyInBackground(did: String, iid: UInt64, binding: CapabilityHAPBinding,
+                                   value: HAPCharacteristicValue, suppressedByPowerOff: Bool = false) async {
         let id = UUID()
         newestWrites[did, default: [:]][iid] = id
         settlingWrites[did, default: 0] += 1
         let previous = deviceWrites[did]?.task
         deviceWrites[did] = (id, Task { @MainActor [weak self] in
             await previous?.value
-            await self?.apply(did: did, iid: iid, binding: binding, value: value, id: id)
+            await self?.apply(did: did, iid: iid, binding: binding, value: value, id: id,
+                              suppressedByPowerOff: suppressedByPowerOff)
         })
         // Cached as what Home now shows, so a different reading is published as a change. Zero brightness turns a
         // lamp off and keeps its level, which must not be sent back over Home's finished gesture.
@@ -1043,8 +1047,10 @@ public final class HomeKitBridgeController: ObservableObject {
         publishedCapabilityValues[did, default: [:]][iid] = PublishedValue(value: shown, status: HAPStatus.success.rawValue)
     }
 
-    private func apply(did: String, iid: UInt64, binding: CapabilityHAPBinding, value: HAPCharacteristicValue, id: UUID) async {
-        if newestWrites[did]?[iid] == id, let capabilities, let snapshot = capabilities.snapshots[did] {
+    private func apply(did: String, iid: UInt64, binding: CapabilityHAPBinding, value: HAPCharacteristicValue,
+                       id: UUID, suppressedByPowerOff: Bool) async {
+        if !suppressedByPowerOff, newestWrites[did]?[iid] == id,
+           let capabilities, let snapshot = capabilities.snapshots[did] {
             do {
                 // Mapped again: an earlier write can change what this one needs, such as turning power on.
                 let commands = try CapabilityHomeKitMapper.commands(binding, value: value, snapshot: snapshot)
@@ -1166,6 +1172,7 @@ public final class HomeKitBridgeController: ObservableObject {
         guard let store, let device = store.devices.first(where: { $0.id == deviceId }), device.isOnline else { throw HAPError.unavailable }
         if role == .climateDisplayUnits { return }
         guard let write = HomeKitAccessoryMapper.write(role, value: value, to: device) else { return }
+        if HAPBridge.isSuppressedByServicePowerOff { return }
         if let capabilities {
             let entity = MiotAddress.make(did: deviceId, siid: 2)
             let command: MijiaCore.DeviceCommand = switch write {

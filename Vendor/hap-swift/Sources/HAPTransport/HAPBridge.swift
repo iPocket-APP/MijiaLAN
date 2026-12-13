@@ -162,6 +162,8 @@ public actor HAPBridge {
     // A task-local follows awaited adapters and their child tasks without mixing concurrent writers.
     // Tokens also bound the lifetime: a child task that outlives its write must not mute later events.
     @TaskLocal private static var writeOrigin: WriteOrigin?
+    /// True while handling a non-power characteristic sent in the same PUT request as a power-off for its service.
+    @TaskLocal public static var isSuppressedByServicePowerOff = false
     private var pendingWrites: [String: [UUID: PendingWrite]] = [:]
 
     /// Set the handler called when a subscribed characteristic value changes.
@@ -345,8 +347,19 @@ public actor HAPBridge {
         accessories[aid]?.services.lazy.flatMap(\.characteristics).first { $0.iid == iid }?.type
     }
 
+    func characteristicContext(aid: UInt64, iid: UInt64) -> (serviceIID: UInt64, type: HAPCharacteristicType)? {
+        guard let accessory = accessories[aid] else { return nil }
+        for service in accessory.services {
+            if let char = service.characteristics.first(where: { $0.iid == iid }) {
+                return (service.iid, char.type)
+            }
+        }
+        return nil
+    }
+
     public func writeCharacteristic(aid: UInt64, iid: UInt64, value: HAPCharacteristicValue,
-                                    originatingConnectionID: Int? = nil) async throws {
+                                    originatingConnectionID: Int? = nil,
+                                    suppressedByServicePowerOff: Bool = false) async throws {
         guard var accessory = accessories[aid] else {
             throw HAPError.notFound
         }
@@ -384,12 +397,14 @@ public actor HAPBridge {
             }
         }
         try await Self.$writeOrigin.withValue(origin) {
-            if let handler = writeHandlers[key] {
-                try await handler(normalizedValue)
-            }
-            // Handlers that perform a real device readback own the resulting value. A failed write never changes cache.
-            if !managedValues.contains(key) {
-                updateCharacteristic(aid: aid, iid: iid, value: normalizedValue)
+            try await Self.$isSuppressedByServicePowerOff.withValue(suppressedByServicePowerOff) {
+                if let handler = writeHandlers[key] {
+                    try await handler(normalizedValue)
+                }
+                // Handlers that perform a real device readback own the resulting value. A failed write never changes cache.
+                if !managedValues.contains(key) {
+                    updateCharacteristic(aid: aid, iid: iid, value: normalizedValue)
+                }
             }
         }
     }

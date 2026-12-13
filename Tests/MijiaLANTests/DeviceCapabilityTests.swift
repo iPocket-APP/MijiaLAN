@@ -62,7 +62,7 @@ struct DeviceCapabilityTests {
         #expect(controller.snapshots["123"]?.commandReceipt?.confirmedAt == nil)
     }
 
-    @Test("A write reply without a return code is rejected")
+    @Test("A write reply without a return code is rejected when it does not identify the requested property")
     func missingCode() async throws {
         let (controller, fake, _) = try makeController(model: "dmaker.fan.p28")
         await controller.refreshNow()
@@ -70,6 +70,18 @@ struct DeviceCapabilityTests {
         await #expect(throws: (any Error).self) { try await controller.execute(did: "123", .set("p:8:1", .number(43))) }
         #expect(controller.snapshots["123"]?.commandReceipt?.acceptedAt == nil)
         #expect(controller.snapshots["123"]?.value("p:8:1") == .number(1))
+    }
+
+    @Test("A write reply that omits code but echoes the matching property is accepted and confirmed by readback")
+    func matchingWriteWithoutCode() async throws {
+        let (controller, fake, _) = try makeController(model: "dmaker.fan.p28")
+        await controller.refreshNow()
+        fake.echoWriteWithoutCode = true
+        try await controller.execute(did: "123", .set("p:8:1", .number(43)))
+        #expect(controller.snapshots["123"]?.value("p:8:1") == .number(43))
+        #expect(controller.snapshots["123"]?.commandReceipt?.acceptedAt != nil)
+        #expect(controller.snapshots["123"]?.commandReceipt?.confirmedAt != nil)
+        #expect(controller.snapshots["123"]?.isOnline == true)
     }
 
     @Test("All ten pinned schemas retain service IDs, enum comments and ordered action arguments", arguments: DeviceSchema.bundledModels)
@@ -377,6 +389,39 @@ struct DeviceCapabilityTests {
         #expect(controller.snapshots["123"]?.value("p:8:1") == .number(1))
         #expect(fake.receivedWrites.isEmpty)
         #expect(fake.receivedMethods.contains("miIO.info"))
+    }
+
+    @Test("Inactive zero readings for timers and brightness pass read validation while writes and temperatures keep strict bounds")
+    func inactiveZeroReadingsAndTimePeriodSafety() throws {
+        let spec = #"""
+        {"type": "urn:miot-spec-v2:device:light:0000A001:leishi-eps127:4", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:light:00007802:leishi-eps127:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:leishi-eps127:1", "format": "bool", "access": ["read", "write", "notify"]},
+            {"iid": 3, "type": "urn:miot-spec-v2:property:brightness:0000000D:leishi-eps127:1", "format": "uint8", "unit": "percentage", "access": ["read", "write", "notify"], "value-range": [1, 100, 1]},
+            {"iid": 5, "type": "urn:miot-spec-v2:property:color-temperature:0000000F:leishi-eps127:1", "format": "uint32", "unit": "kelvin", "access": ["read", "write", "notify"], "value-range": [3000, 5700, 1]},
+            {"iid": 10, "type": "urn:miot-spec-v2:property:enable-time-period:00000153:leishi-eps127:2", "format": "uint32", "access": ["read", "write", "notify"], "value-range": [0, 14401440, 1]}
+          ]},
+          {"iid": 3, "type": "urn:leishi-spec:service:mode-setting:00007801:leishi-eps127:1", "properties": [
+            {"iid": 1, "type": "urn:leishi-spec:property:wake-up-time:00000001:leishi-eps127:1", "format": "uint8", "access": ["read", "write", "notify"], "value-range": [1, 60, 1]},
+            {"iid": 2, "type": "urn:leishi-spec:property:wake-up-brightness:00000002:leishi-eps127:1", "format": "uint8", "access": ["read", "write", "notify"], "value-range": [20, 100, 1]},
+            {"iid": 7, "type": "urn:leishi-spec:property:night-light-offtime:00000008:leishi-eps127:4", "format": "uint8", "access": ["read", "write", "notify"], "value-range": [1, 60, 1]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(spec.utf8))
+        let caps = Dictionary(uniqueKeysWithValues: DeviceCapabilityCatalog.capabilities(schema: schema, model: "leishi.light.eps127").map { ($0.id, $0) })
+
+        for id in ["p:2:3", "p:3:1", "p:3:2", "p:3:7"] {
+            let cap = try #require(caps[id])
+            #expect(try cap.validatedReading(.number(0)) == .number(0))
+            #expect(throws: DeviceControlError.self) { try cap.validatedReading(.number(-1)) }
+            #expect(throws: DeviceControlError.self) { try cap.validated(.number(0)) }
+        }
+        let colorTemp = try #require(caps["p:2:5"])
+        #expect(throws: DeviceControlError.self) { try colorTemp.validatedReading(.number(0)) }
+
+        let period = try #require(caps["p:2:10"])
+        #expect(!period.writable && period.control == .reading)
     }
 
     private func makeController(model: String) throws -> (DeviceController, FakeMiioNetwork.Device, LANMiotAPI) {

@@ -357,4 +357,87 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		);
 		expect(check.status).toBe(404);
 	});
+
+	it("accepts 0.5.2 zero-privacy technical diagnostics (findings, lan, home topology, recentCommands, validationReason) while blocking private subfields", async () => {
+		const base = validReportPayload();
+		const enriched = {
+			...base,
+			findings: ["commandUnansweredWhileOnline", "homeKitPairingAttempt:noSetupOrNewTCPObserved"],
+			devices: [
+				{
+					...base.devices[0]!,
+					lan: {
+						readMethod: "get_properties",
+						firmware: "2.1.8_0020",
+						probeFailure: "helloWithoutEncryptedReply",
+						discoveryMatched: true,
+						reads: 42,
+						failures: 2,
+						timeouts: 1,
+						batchLimit: 7,
+						suppressedProperties: 1,
+						backoffSeconds: 60,
+					},
+					home: {
+						services: [
+							{ type: "Lightbulb", primary: true, sources: ["p:2:1 direct", "p:2:2 direct"] },
+							{ type: "Fan v2", primary: false, sources: ["p:3:1 active", "p:3:2 fanLevel"] },
+						],
+						excludedCount: 1,
+						omittedCount: 0,
+					},
+					recentCommands: [
+						{
+							source: "appleHome",
+							capability: "a:2:1",
+							outcome: "failed",
+							errorCode: "unanswered",
+						},
+					],
+					readings: [
+						{
+							id: "p:3:1",
+							name: "Wake Up Time",
+							valueKind: "none",
+							code: 0,
+							error: "设备返回的数值高于规格上限",
+							validationReason: "aboveMaximum",
+						},
+					],
+				},
+			],
+		};
+
+		const res = await postReport(enriched, "198.51.100.90");
+		expect(res.status).toBe(201);
+		const { code } = (await res.json()) as { code: string };
+
+		const htmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		expect(htmlRes.status).toBe(200);
+		const html = await htmlRes.text();
+		expect(html).toContain("commandUnansweredWhileOnline");
+		expect(html).toContain("helloWithoutEncryptedReply");
+		expect(html).toContain("Fan v2");
+		expect(html).toContain("aboveMaximum");
+		expect(html).toContain("1 条控制失败");
+
+		// Reject leaked service name inside home.services
+		const withHomeName = structuredClone(enriched);
+		(withHomeName.devices[0]!.home.services[0] as Record<string, unknown>).name = "主卧吊扇";
+		expect((await postReport(withHomeName, "198.51.100.91")).status).toBe(400);
+
+		// Reject raw request payload inside recentCommands
+		const withRawRequest = structuredClone(enriched);
+		(withRawRequest.devices[0]!.recentCommands[0] as Record<string, unknown>).request =
+			'set_properties [{"value":25}]';
+		expect((await postReport(withRawRequest, "198.51.100.92")).status).toBe(400);
+
+		// Reject free-form text in findings array
+		const withBadFinding = structuredClone(enriched);
+		withBadFinding.findings = ["not a valid enum code!"];
+		expect((await postReport(withBadFinding, "198.51.100.93")).status).toBe(400);
+	});
 });

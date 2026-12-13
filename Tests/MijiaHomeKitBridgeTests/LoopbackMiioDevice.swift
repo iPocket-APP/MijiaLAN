@@ -15,6 +15,7 @@ final class LoopbackMiioDevice: Sendable {
         var encryptedRequests = 0
         var writes = 0
         var lampWrites: [String] = []
+        var propertyWrites: [String] = []
         /// Values from `set_properties`, reported back by later reads.
         var written: [String: JSONValue] = [:]
         /// How many reads after a write still report a value on the way to it, like a light fading to a new level:
@@ -71,6 +72,7 @@ final class LoopbackMiioDevice: Sendable {
                             if model == Self.lampModel, method.hasPrefix("set_") { state.lampWrites.append(method) }
                             if method == "set_properties" {
                                 for p in params {
+                                    state.propertyWrites.append("\(key(p))=\((p["value"] ?? .null).compactJSONString)")
                                     if state.ignoresWrites { continue }
                                     if state.ignoresSetsWhileOff, key(p) != "2.1",
                                        (state.written["2.1"] ?? initialValues["2.1"]) == .bool(false) { continue }
@@ -159,6 +161,7 @@ final class LoopbackMiioDevice: Sendable {
     var encryptedRequests: Int { storage.state.withLock { $0.encryptedRequests } }
     var writes: Int { storage.state.withLock { $0.writes } }
     var lampWrites: [String] { storage.state.withLock { $0.lampWrites } }
+    var propertyWrites: [String] { storage.state.withLock { $0.propertyWrites } }
     var error: String? { storage.state.withLock { $0.error } }
     func stop() async {
         storage.state.withLock { $0.stopped = true }

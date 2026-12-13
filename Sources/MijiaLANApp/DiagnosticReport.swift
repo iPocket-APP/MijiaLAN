@@ -271,7 +271,12 @@ enum DiagnosticReport {
         return try? JSONSerialization.data(withJSONObject: output, options: [.prettyPrinted, .sortedKeys])
     }
 
-    static func uploadJSON(model: AppModel, feedback: Feedback? = nil) -> Data? {
+    static func uploadJSON(
+        model: AppModel,
+        lan: [String: LANDeviceDiagnostics] = [:],
+        pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
+        feedback: Feedback? = nil
+    ) -> Data? {
         let bridgeLabel: String = switch model.bridge.status {
         case .stopped: "stopped"
         case .waitingForDevices: "waitingForDevices"
@@ -282,12 +287,25 @@ enum DiagnosticReport {
         let snapshots = Array(model.devices.snapshots.values)
         let snapshotIDs = Set(snapshots.map(\.id))
         let missing = model.config.devices.filter { !snapshotIDs.contains($0.did) }
+        let home = Dictionary(uniqueKeysWithValues: snapshots.compactMap { s in
+            model.bridge.publishedServices(for: s.id).map { (s.id, $0) }
+        })
+        let omitted = Dictionary(uniqueKeysWithValues: model.bridge.serviceLimitWarnings.map {
+            ($0.id, $0.omittedServiceCount)
+        })
         return uploadJSON(
             snapshots: snapshots, retryStates: model.devices.retryStates,
             hidden: model.store.hiddenDeviceIds, failures: model.bridge.readFailures,
             bridge: Bridge(status: bridgeLabel, paired: model.bridge.isPaired,
                            accessories: model.bridge.exposedDeviceCount, keepsMacAwake: model.bridge.keepsMacAwake),
             withoutSpecs: missing,
+            commands: model.devices.commandLog,
+            lan: lan,
+            home: home,
+            excludedServices: model.bridge.excludedServices,
+            omittedServiceCounts: omitted,
+            pairing: pairing,
+            discovery: model.rediscoveryEvidence,
             feedback: feedback
         )
     }
@@ -295,6 +313,79 @@ enum DiagnosticReport {
     nonisolated private static func sanitizeBridgeStatus(_ raw: String) -> String {
         if raw.hasPrefix("running(") { return "running" }
         return redactSensitiveText(raw)
+    }
+
+    nonisolated private static func isSafeEnumToken(_ text: String, allowColon: Bool = false) -> Bool {
+        guard !text.isEmpty, text.count <= (allowColon ? 80 : 48) else { return false }
+        return text.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 48...57, 65...90, 97...122, 45, 46, 95: true
+            case 58: allowColon
+            default: false
+            }
+        }
+    }
+
+    nonisolated private static func sanitizeCommandErrorCode(_ raw: String) -> String? {
+        var current = redactSensitiveText(raw)
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        for (regex, replacement) in feedbackPIIRedactionRules {
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            current = regex.stringByReplacingMatches(in: current, options: [], range: range, withTemplate: replacement)
+        }
+        let trimmed = String(current.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func uploadFindingCodes(
+        snapshots: [DeviceSnapshot],
+        failuresByDevice: [String: [HomeKitBridgeController.ReadFailure]],
+        commands: [String: [DeviceCommandRecord]],
+        lan: [String: LANDeviceDiagnostics],
+        home: [String: [HomeKitBridgeController.PublishedService]],
+        pairing: HomeKitBridgeController.PairingDiagnostics?,
+        paired: Bool,
+        discoveryMatched: Set<String>?,
+        addressesChanged: Set<String>
+    ) -> [String] {
+        var codes: [String] = []
+        var seen: Set<String> = []
+        func appendCode(_ raw: String) {
+            guard isSafeEnumToken(raw, allowColon: true), !containsUnredactedSecret(raw), seen.insert(raw).inserted else { return }
+            codes.append(raw)
+        }
+
+        if let pairing {
+            for item in homeKitFindings(pairing, paired: paired) {
+                guard let kind = item["kind"] as? String else { continue }
+                let detail = (item["stage"] as? String)
+                    ?? (item["reason"] as? String)
+                    ?? (item["outcome"] as? String)
+                    ?? (item["homeResult"] as? String)
+                if let detail, isSafeEnumToken(detail) {
+                    appendCode("\(kind):\(detail)")
+                } else {
+                    appendCode(kind)
+                }
+            }
+        }
+
+        let genericKinds: Set<String> = ["deviceNotOnline", "homeReadFailures", "readFailures"]
+        for item in findings(
+            snapshots: snapshots, failures: failuresByDevice, commands: commands, lan: lan, home: home,
+            discoveryMatched: discoveryMatched, addressesChanged: addressesChanged
+        ) {
+            guard let kind = item["kind"] as? String, !genericKinds.contains(kind) else { continue }
+            appendCode(kind)
+        }
+        return Array(codes.prefix(32))
+    }
+
+    nonisolated private static func containsUnredactedSecret(_ text: String) -> Bool {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return redactionRules.contains { regex, _ in regex.firstMatch(in: text, options: [], range: range) != nil }
     }
 
     nonisolated private static func readingValueKind(_ value: JSONValue?) -> String {
@@ -315,6 +406,13 @@ enum DiagnosticReport {
         snapshots: [DeviceSnapshot], retryStates: [String: ProbeRetryState], hidden: Set<String>,
         failures: [HomeKitBridgeController.ReadFailure], bridge: Bridge,
         withoutSpecs: [LocalDevice] = [],
+        commands: [String: [DeviceCommandRecord]] = [:],
+        lan: [String: LANDeviceDiagnostics] = [:],
+        home: [String: [HomeKitBridgeController.PublishedService]] = [:],
+        excludedServices: [String: Set<String>] = [:],
+        omittedServiceCounts: [String: Int] = [:],
+        pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
+        discovery: AppModel.RediscoveryEvidence? = nil,
         feedback: Feedback? = nil
     ) -> Data? {
         let sortedSnapshots = snapshots.sorted {
@@ -331,6 +429,8 @@ enum DiagnosticReport {
         }
 
         let failuresByDevice = Dictionary(grouping: failures, by: \.deviceID)
+        let discoveryMatches = discovery?.matchingDeviceIDs.map(Set.init)
+        let addressChanges = Set(discovery?.addressChangedDeviceIDs ?? [])
         let rows: [[String: Any]] = sortedSnapshots.map { s in
             var row: [String: Any] = [
                 "id": anonymousIDs[s.id] ?? "device-0",
@@ -342,13 +442,16 @@ enum DiagnosticReport {
                     let reading = s.readings[c.id]
                     var entry: [String: Any] = [
                         "id": c.id,
-                        "name": redactSensitiveText(c.title),
+                        "name": String(redactSensitiveText(c.title).prefix(128)),
                         "valueKind": readingValueKind(reading?.value),
                     ]
                     if let reading {
                         entry["code"] = reading.code
                         if let error = reading.error {
-                            entry["error"] = redactSensitiveText(error)
+                            entry["error"] = String(redactSensitiveText(error).prefix(512))
+                        }
+                        if let reason = reading.validation?.reason.rawValue {
+                            entry["validationReason"] = reason
                         }
                     }
                     return entry
@@ -357,18 +460,91 @@ enum DiagnosticReport {
                     [
                         "service": $0.service,
                         "characteristic": $0.characteristic,
-                        "source": redactSensitiveText($0.source),
+                        "source": String(redactSensitiveText($0.source).prefix(128)),
                         "status": $0.status,
                     ]
                 },
             ]
             row["specType"] = s.schema.type
             if let lastError = s.health.lastError {
-                row["lastError"] = redactSensitiveText(lastError)
+                row["lastError"] = String(redactSensitiveText(lastError).prefix(512))
             }
             if let retry = retryStates[s.id] {
                 row["retryFailures"] = retry.consecutiveFailures
                 row["isProbing"] = retry.isProbing
+            }
+
+            var lanDict: [String: Any] = [:]
+            if let deviceLan = lan[s.id] {
+                if let method = deviceLan.readMethod, ["get_properties", "legacyMiio"].contains(method) {
+                    lanDict["readMethod"] = method
+                }
+                if let fw = deviceLan.firmware {
+                    let cleanFw = String(redactSensitiveText(fw).trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+                    if !cleanFw.isEmpty { lanDict["firmware"] = cleanFw }
+                }
+                if let probeKind = (deviceLan.exportProbe ?? deviceLan.lastProbe)?.failure?.kind.rawValue,
+                   isSafeEnumToken(probeKind) {
+                    lanDict["probeFailure"] = probeKind
+                }
+                if let link = deviceLan.link {
+                    lanDict["reads"] = min(10_000_000, max(0, link.reads))
+                    lanDict["failures"] = min(10_000_000, max(0, link.failures))
+                    lanDict["timeouts"] = min(10_000_000, max(0, link.timeouts))
+                }
+                if let ep = deviceLan.endpoint {
+                    lanDict["batchLimit"] = min(64, max(1, ep.batchLimit))
+                    lanDict["suppressedProperties"] = min(500, max(0, ep.suppressedProperties))
+                    lanDict["backoffSeconds"] = min(86_400, max(0, ep.backoffSeconds))
+                }
+            }
+            if let matched = discoveryMatches?.contains(s.id) {
+                lanDict["discoveryMatched"] = matched
+            }
+            if !lanDict.isEmpty {
+                row["lan"] = lanDict
+            }
+
+            if let services = home[s.id] {
+                var homeDict: [String: Any] = [
+                    "services": services.prefix(100).map { svc -> [String: Any] in
+                        let cleanType = String(redactSensitiveText(svc.type).trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+                        let sources = Array(svc.characteristics.map {
+                            String(redactSensitiveText($0.source).trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+                        }.filter { !$0.isEmpty }.prefix(32))
+                        return [
+                            "type": cleanType.isEmpty ? "Unknown" : cleanType,
+                            "primary": svc.isPrimary,
+                            "sources": sources,
+                        ]
+                    },
+                ]
+                if let excludedCount = excludedServices[s.id]?.count, excludedCount > 0 {
+                    homeDict["excludedCount"] = min(200, excludedCount)
+                }
+                if let omittedCount = omittedServiceCounts[s.id], omittedCount > 0 {
+                    homeDict["omittedCount"] = min(500, omittedCount)
+                }
+                row["home"] = homeDict
+            }
+
+            if let deviceCommands = commands[s.id], !deviceCommands.isEmpty {
+                let summarized: [[String: Any]] = deviceCommands.suffix(15).compactMap { cmd in
+                    let cap = String(redactSensitiveText(cmd.capabilityID).trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+                    guard !cap.isEmpty else { return nil }
+                    var entry: [String: Any] = [
+                        "source": cmd.source.rawValue,
+                        "capability": cap,
+                        "outcome": cmd.outcome.rawValue,
+                    ]
+                    if let rawCode = cmd.errorCode, let cleanCode = sanitizeCommandErrorCode(rawCode) {
+                        entry["errorCode"] = cleanCode
+                    }
+                    return entry
+                }
+                if !summarized.isEmpty {
+                    row["recentCommands"] = summarized
+                }
             }
             return row
         }
@@ -394,9 +570,24 @@ enum DiagnosticReport {
                     "model": d.model,
                 ]
                 row["specType"] = d.specType
+                if let matched = discoveryMatches?.contains(d.did) {
+                    row["discoveryMatched"] = matched
+                }
+                if let probeKind = (lan[d.did]?.exportProbe ?? lan[d.did]?.lastProbe)?.failure?.kind.rawValue,
+                   isSafeEnumToken(probeKind) {
+                    row["probeFailure"] = probeKind
+                }
                 return row
             },
         ]
+        let findingCodes = uploadFindingCodes(
+            snapshots: sortedSnapshots, failuresByDevice: failuresByDevice, commands: commands,
+            lan: lan, home: home, pairing: pairing, paired: bridge.paired,
+            discoveryMatched: discoveryMatches, addressesChanged: addressChanges
+        )
+        if !findingCodes.isEmpty {
+            output["findings"] = findingCodes
+        }
         if let feedback {
             var feedbackDict: [String: Any] = [:]
             if let category = feedback.category {
@@ -456,7 +647,12 @@ enum DiagnosticReport {
 
         await model.devices.refreshForDiagnostics()
         try? await MonotonicClock.sleep(for: .milliseconds(300))
-        guard let payload = uploadJSON(model: model, feedback: feedback) else { throw UploadError.invalidPayload }
+        let lan = await model.devices.lan.diagnostics(probeOffline: false)
+        let pairing: HomeKitBridgeController.PairingDiagnostics? =
+            (!model.bridge.isPaired || feedback?.category == .pairing) ? await model.bridge.pairingDiagnostics() : nil
+        guard let payload = uploadJSON(model: model, lan: lan, pairing: pairing, feedback: feedback) else {
+            throw UploadError.invalidPayload
+        }
         return try await sendUploadPayload(payload, to: targetURL, session: session)
     }
 

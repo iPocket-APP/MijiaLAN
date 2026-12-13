@@ -37,6 +37,9 @@ public struct LANProbeEvidence: Equatable, Encodable, Sendable {
     public let at: Date
     public let trigger: String
     public let failure: LANFailureEvidence?
+    public init(at: Date, trigger: String, failure: LANFailureEvidence?) {
+        self.at = at; self.trigger = trigger; self.failure = failure
+    }
 }
 
 public struct LANPropertyReadFallback: Equatable, Encodable, Sendable {
@@ -58,4 +61,13 @@ public struct LANClientEvidence: Equatable, Encodable, Sendable {
     public let suppressedProperties: Int
     public let backoffSeconds: Int
     public let lastFallback: LANPropertyReadFallback?
+    public init(lastHelloAt: Date?, lastAuthenticatedReplyAt: Date?, batchLimit: Int,
+                suppressedProperties: Int, backoffSeconds: Int, lastFallback: LANPropertyReadFallback?) {
+        self.lastHelloAt = lastHelloAt
+        self.lastAuthenticatedReplyAt = lastAuthenticatedReplyAt
+        self.batchLimit = batchLimit
+        self.suppressedProperties = suppressedProperties
+        self.backoffSeconds = backoffSeconds
+        self.lastFallback = lastFallback
+    }
 }

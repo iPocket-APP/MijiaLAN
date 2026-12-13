@@ -18,6 +18,11 @@ struct CapabilityNamingTests {
         ("地图类型 0:实时图 1:指哪图", "地图类型"),
         ("AI 识别开关 AI 识别开关关闭：脏污识别开关自动关闭", "AI 识别开关"),
         ("30%湿度", "30%湿度"),
+        ("灯光变化模式 1渐变 0跳变", "灯光变化模式"),
+        ("我的\t 模式2亮度", "我的模式2亮度"),
+        ("我的\t模式2的色温", "我的模式2的色温"),
+        ("我的 模式2亮度", "我的模式2亮度"),
+        ("亮度增加\t", "亮度增加"),
     ])
     func comment(text: String, name: String) {
         #expect(CapabilityNames.comment(text) == name)
@@ -83,6 +88,34 @@ struct CapabilityNamingTests {
             #expect(titles["p:2:3"] == "菜单")
             #expect(titles["p:5:18"] == "菜单 2")
         }
+    }
+
+    @Test("Speaker properties without Chinese comments use the shared vocabulary and service qualifiers")
+    func speakerTitles() throws {
+        let speakerSpec = #"""
+        {"type": "urn:miot-spec-v2:device:speaker:0000A015:xiaomi-lx06:2", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:speaker:0000781C:xiaomi-lx06:1", "description": "Speaker", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:volume:00000013:xiaomi-lx06:1", "description": "Volume", "format": "uint8", "access": ["read", "write"], "value-range": [6, 100, 1]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:mute:00000040:xiaomi-lx06:1", "description": "Mute", "format": "bool", "access": ["read", "write"]}
+          ]},
+          {"iid": 4, "type": "urn:miot-spec-v2:service:microphone:00007826:xiaomi-lx06:1", "description": "Microphone", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:mute:00000040:xiaomi-lx06:1", "description": "Mute", "format": "bool", "access": ["read", "write"]}
+          ]},
+          {"iid": 5, "type": "urn:miot-spec-v2:service:intelligent-speaker:0000789B:xiaomi-lx06:1", "description": "Intelligent Speaker", "properties": [
+            {"iid": 3, "type": "urn:miot-spec-v2:property:sleep-mode:00000028:xiaomi-lx06:1", "description": "Sleep Mode", "format": "bool", "access": ["read", "write", "notify"]},
+            {"iid": 4, "type": "urn:miot-spec-v2:property:audio-id:00000259:xiaomi-lx06:1", "description": "Audio Id", "format": "string", "access": ["read", "notify"]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(speakerSpec.utf8))
+        let zh = L10n.$overrideLanguage.withValue(.zhHans) {
+            Dictionary(uniqueKeysWithValues: DeviceCapabilityCatalog.capabilities(schema: schema, model: "xiaomi.wifispeaker.lx06").map { ($0.id, $0.title) })
+        }
+        #expect(zh["p:2:1"] == "音量")
+        #expect(zh["p:2:2"] == "静音")
+        #expect(zh["p:4:1"] == "麦克风静音")
+        #expect(zh["p:5:3"] == "睡眠模式")
+        #expect(zh["p:5:4"] == "音频编号")
     }
 
     private func capabilities() throws -> [DeviceCapability] {
