@@ -230,13 +230,16 @@ struct PanelMemoryTests {
         let suiteName = "com.mijialan.tests.shrink.\(UUID().uuidString)"
         defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
         let model = AppModel(
-            environment: ["MIJIALAN_UI_PREVIEW": "1", "MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
-            secretStorage: nil,
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: .memory(),
             ephemeralDefaultsSuite: suiteName
         )
         defer { model.shutdown() }
 
-        let session = PanelSession(route: .home)
+        // Start on Settings (~630pt in both Debug and Release builds) so shrinking
+        // to Report an Issue (~420pt) exercises a large >150pt height contraction
+        // without depending on `#if DEBUG`-only preview device seeds.
+        let session = PanelSession(route: .settings)
         let window = NSWindow(
             contentRect: NSRect(x: 100, y: 200, width: PanelView.width, height: PanelView.maxHeight),
             styleMask: [.borderless],
@@ -262,12 +265,15 @@ struct PanelMemoryTests {
         }
 
         presentation.show()
-        host.layoutSubtreeIfNeeded()
-        try await MonotonicClock.sleep(for: .milliseconds(120))
-        host.layoutSubtreeIfNeeded()
+        for _ in 0..<20 {
+            host.layoutSubtreeIfNeeded()
+            try await MonotonicClock.sleep(for: .milliseconds(16))
+        }
+        let tallHeight = window.frame.height
+        #expect(tallHeight > 550)
         let initialWindowTop = window.frame.maxY
 
-        // Trigger transition from tall Home (~607pt) to shorter Report an Issue (~406pt)
+        // Shrink from tall Settings (>550pt) into shorter Report an Issue (<500pt)
         PanelMotion.animate(reducedMotion: false) {
             session.route = .feedback
         } completion: {}
@@ -278,8 +284,21 @@ struct PanelMemoryTests {
             #expect(abs(window.frame.maxY - initialWindowTop) <= 1.0)
         }
         #expect(window.frame.height < 500)
+        #expect(tallHeight - window.frame.height > 100)
 
-        // Return from shorter Report an Issue (~406pt) back to tall Home (~607pt)
+        // Expand from shorter Report an Issue back to tall Settings
+        PanelMotion.animate(reducedMotion: false) {
+            session.route = .settings
+        } completion: {}
+
+        for _ in 0..<30 {
+            try await MonotonicClock.sleep(for: .milliseconds(16))
+            host.layoutSubtreeIfNeeded()
+            #expect(abs(window.frame.maxY - initialWindowTop) <= 1.0)
+        }
+        #expect(abs(window.frame.height - tallHeight) <= 2.0)
+
+        // And return to Home cleanly with top edge pinned
         PanelMotion.animate(reducedMotion: false) {
             session.route = .home
         } completion: {}
@@ -289,7 +308,6 @@ struct PanelMemoryTests {
             host.layoutSubtreeIfNeeded()
             #expect(abs(window.frame.maxY - initialWindowTop) <= 1.0)
         }
-        #expect(window.frame.height > 550)
     }
 
     private func settle(_ condition: () -> Bool) async {
