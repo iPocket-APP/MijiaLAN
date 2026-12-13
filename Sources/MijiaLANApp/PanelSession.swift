@@ -4,6 +4,7 @@ import SwiftUI
 enum ControlCenterRoute: Hashable {
     case home
     case setupGuide
+    case feedback
     case device(String)
     case settings
     case settingsHomeKit
@@ -14,7 +15,7 @@ enum ControlCenterRoute: Hashable {
     var depth: Int {
         switch self {
         case .home: 0
-        case .device, .settings, .setupGuide: 1
+        case .device, .settings, .setupGuide, .feedback: 1
         default: 2
         }
     }
@@ -23,6 +24,7 @@ enum ControlCenterRoute: Hashable {
         switch self {
         case .home: "home"
         case .setupGuide: "setup-guide"
+        case .feedback: "feedback"
         case .device: "device"
         case .settings: "settings"
         case .settingsHomeKit: "homekit"
@@ -43,6 +45,7 @@ final class PanelSession: ObservableObject {
     @Published var selectedOffline: String?
     @Published var setupGuideUsesExistingDevices = false
     let manual = PanelManualDraft()
+    let feedback = PanelFeedbackDraft()
     @Published private var expanded: [String: Set<String>] = [:]
     var layouts: [ControlCenterRoute: PanelPageLayout] = [:]
     // Scroll updates must not invalidate the page or its layout while scrolling.
@@ -87,6 +90,32 @@ final class PanelManualDraft: ObservableObject {
     @Published var name = ""
     @Published var submitted = false
     @Published var confirmation: String?
+}
+
+@MainActor
+final class PanelFeedbackDraft: ObservableObject {
+    @Published var category: DiagnosticReport.FeedbackCategory?
+    @Published var message = "" {
+        didSet {
+            let limit = DiagnosticReport.Feedback.maxMessageCharacters
+            if message.count > limit {
+                message = String(message.prefix(limit))
+            }
+        }
+    }
+
+    var hasContent: Bool {
+        category != nil || !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func buildFeedback() -> DiagnosticReport.Feedback {
+        DiagnosticReport.Feedback(category: category, message: message)
+    }
+
+    func clear() {
+        category = nil
+        message = ""
+    }
 }
 
 @MainActor

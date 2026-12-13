@@ -19,6 +19,43 @@ enum DiagnosticReport {
         var keepsMacAwake: Bool
     }
 
+    enum FeedbackCategory: String, CaseIterable, Equatable, Sendable {
+        case pairing
+        case offline
+        case control
+        case status
+        case other
+
+        var title: String {
+            switch self {
+            case .pairing: L10n.tr("家庭配对", "Home Pairing")
+            case .offline: L10n.tr("设备离线", "Device Offline")
+            case .control: L10n.tr("控制无响应", "Control Failed")
+            case .status: L10n.tr("状态显示异常", "Status Display")
+            case .other: L10n.tr("其他", "Other")
+            }
+        }
+    }
+
+    struct Feedback: Equatable, Sendable {
+        nonisolated static let maxMessageCharacters = 500
+        var category: FeedbackCategory?
+        var message: String
+
+        nonisolated init(category: FeedbackCategory? = nil, message: String = "") {
+            self.category = category
+            self.message = message
+        }
+
+        nonisolated var sanitizedMessage: String {
+            DiagnosticReport.sanitizeFeedbackMessage(message)
+        }
+
+        nonisolated var isEmpty: Bool {
+            category == nil && sanitizedMessage.isEmpty
+        }
+    }
+
     struct UploadReceipt: Equatable, Sendable {
         let code: String
         let expiresAt: String?
@@ -85,6 +122,47 @@ enum DiagnosticReport {
     nonisolated static func redactSensitiveText(_ text: String) -> String {
         var current = text
         for (regex, replacement) in redactionRules {
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            current = regex.stringByReplacingMatches(in: current, options: [], range: range, withTemplate: replacement)
+        }
+        return current
+    }
+
+    private nonisolated static let feedbackPIIRedactionRules: [(NSRegularExpression, String)] = {
+        let patterns: [(String, String)] = [
+            (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "[redacted-email]"),
+            (#"(?<!\d)\d{3}-\d{2}-\d{3}(?!\d)"#, "[redacted-setup-code]"),
+            (#"(?<!\d)1[3-9]\d[\s-]\d{4}[\s-]\d{4}(?!\d)"#, "[redacted-number]"),
+            (#"(?<!\d)\d{8,}(?!\d)"#, "[redacted-id]"),
+        ]
+        return patterns.compactMap { pattern, replacement in
+            (try? NSRegularExpression(pattern: pattern)).map { ($0, replacement) }
+        }
+    }()
+
+    /// Normalizes and scrubs user-typed problem descriptions so accidental IPs, tokens, setup codes,
+    /// email addresses, phone numbers, or cloud account/device IDs never leave the Mac.
+    nonisolated static func sanitizeFeedbackMessage(_ raw: String) -> String {
+        let unifiedNewlines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\t", with: " ")
+        var filtered = String()
+        filtered.reserveCapacity(unifiedNewlines.count)
+        for scalar in unifiedNewlines.unicodeScalars {
+            if scalar == "\n" || (scalar.value >= 32 && scalar.value != 127) {
+                filtered.unicodeScalars.append(scalar)
+            }
+        }
+        var collapsed = filtered
+        while collapsed.contains("\n\n\n") {
+            collapsed = collapsed.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        let trimmed = String(collapsed.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Feedback.maxMessageCharacters))
+        guard !trimmed.isEmpty else { return "" }
+
+        var current = redactSensitiveText(trimmed)
+        for (regex, replacement) in feedbackPIIRedactionRules {
             let range = NSRange(current.startIndex..<current.endIndex, in: current)
             current = regex.stringByReplacingMatches(in: current, options: [], range: range, withTemplate: replacement)
         }
@@ -193,7 +271,7 @@ enum DiagnosticReport {
         return try? JSONSerialization.data(withJSONObject: output, options: [.prettyPrinted, .sortedKeys])
     }
 
-    static func uploadJSON(model: AppModel) -> Data? {
+    static func uploadJSON(model: AppModel, feedback: Feedback? = nil) -> Data? {
         let bridgeLabel: String = switch model.bridge.status {
         case .stopped: "stopped"
         case .waitingForDevices: "waitingForDevices"
@@ -209,7 +287,8 @@ enum DiagnosticReport {
             hidden: model.store.hiddenDeviceIds, failures: model.bridge.readFailures,
             bridge: Bridge(status: bridgeLabel, paired: model.bridge.isPaired,
                            accessories: model.bridge.exposedDeviceCount, keepsMacAwake: model.bridge.keepsMacAwake),
-            withoutSpecs: missing
+            withoutSpecs: missing,
+            feedback: feedback
         )
     }
 
@@ -235,7 +314,8 @@ enum DiagnosticReport {
     static func uploadJSON(
         snapshots: [DeviceSnapshot], retryStates: [String: ProbeRetryState], hidden: Set<String>,
         failures: [HomeKitBridgeController.ReadFailure], bridge: Bridge,
-        withoutSpecs: [LocalDevice] = []
+        withoutSpecs: [LocalDevice] = [],
+        feedback: Feedback? = nil
     ) -> Data? {
         let sortedSnapshots = snapshots.sorted {
             ($0.device.model, $0.schema.type, $0.id) < ($1.device.model, $1.schema.type, $1.id)
@@ -296,7 +376,7 @@ enum DiagnosticReport {
         let info = Bundle.main.infoDictionary
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let coarseMacOS = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
-        let output: [String: Any] = [
+        var output: [String: Any] = [
             "schema": uploadSchemaVersion,
             "app": [
                 "version": info?["CFBundleShortVersionString"] as? String ?? "",
@@ -317,6 +397,19 @@ enum DiagnosticReport {
                 return row
             },
         ]
+        if let feedback {
+            var feedbackDict: [String: Any] = [:]
+            if let category = feedback.category {
+                feedbackDict["category"] = category.rawValue
+            }
+            let message = feedback.sanitizedMessage
+            if !message.isEmpty {
+                feedbackDict["message"] = message
+            }
+            if !feedbackDict.isEmpty {
+                output["feedback"] = feedbackDict
+            }
+        }
         return try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
     }
 
@@ -350,7 +443,12 @@ enum DiagnosticReport {
     }
 
     /// Refreshes device readings once and posts the zero-privacy technical snapshot when the user clicks Send.
-    static func upload(model: AppModel, endpoint: URL? = nil, session: URLSession? = nil) async throws -> UploadReceipt {
+    static func upload(
+        model: AppModel,
+        feedback: Feedback? = nil,
+        endpoint: URL? = nil,
+        session: URLSession? = nil
+    ) async throws -> UploadReceipt {
         let targetURL = try endpoint.map {
             try validateUploadEndpoint($0)
             return $0
@@ -358,7 +456,7 @@ enum DiagnosticReport {
 
         await model.devices.refreshForDiagnostics()
         try? await MonotonicClock.sleep(for: .milliseconds(300))
-        guard let payload = uploadJSON(model: model) else { throw UploadError.invalidPayload }
+        guard let payload = uploadJSON(model: model, feedback: feedback) else { throw UploadError.invalidPayload }
         return try await sendUploadPayload(payload, to: targetURL, session: session)
     }
 

@@ -1,8 +1,4 @@
-import {
-	renderDashboardPage,
-	renderLoginPage,
-	renderReportDetailPage,
-} from "./adminHtml.ts";
+import { renderDashboardPage, renderLoginPage, renderReportDetailPage } from "./adminHtml.ts";
 import {
 	buildLogoutCookie,
 	buildSessionCookie,
@@ -68,10 +64,7 @@ function htmlResponse(
 	});
 }
 
-function redirectSeeOther(
-	location: string,
-	extraHeaders: Record<string, string> = {},
-): Response {
+function redirectSeeOther(location: string, extraHeaders: Record<string, string> = {}): Response {
 	return new Response(null, {
 		status: 303,
 		headers: {
@@ -92,36 +85,22 @@ function rateLimitKey(request: Request): string {
 	return request.headers.get("CF-Connecting-IP") ?? "local";
 }
 
-async function handleDiagnosticUpload(
-	request: Request,
-	env: Env,
-): Promise<Response> {
+async function handleDiagnosticUpload(request: Request, env: Env): Promise<Response> {
 	if (request.method !== "POST") {
-		return jsonResponse(
-			{ error: "method not allowed" },
-			405,
-			{ Allow: "POST" },
-		);
+		return jsonResponse({ error: "method not allowed" }, 405, { Allow: "POST" });
 	}
 
 	const { success } = await env.UPLOAD_LIMITER.limit({
 		key: rateLimitKey(request),
 	});
 	if (!success) {
-		return jsonResponse(
-			{ error: "rate limit exceeded" },
-			429,
-			{ "Retry-After": "60" },
-		);
+		return jsonResponse({ error: "rate limit exceeded" }, 429, { "Retry-After": "60" });
 	}
 
 	const rawBody = await readBoundedJsonBody(request);
 	const validated = validateDiagnosticPayload(rawBody);
 
-	const retentionDays = Math.min(
-		parsePositiveInt(env.RETENTION_DAYS, 30),
-		365,
-	);
+	const retentionDays = Math.min(parsePositiveInt(env.RETENTION_DAYS, 30), 365);
 	const dailyLimit = parsePositiveInt(env.DAILY_REPORT_LIMIT, 500);
 
 	const inserted = await insertDiagnosticReport(env.DB, validated, {
@@ -130,11 +109,9 @@ async function handleDiagnosticUpload(
 	});
 
 	if (!inserted.ok) {
-		return jsonResponse(
-			{ error: "daily diagnostic quota reached" },
-			429,
-			{ "Retry-After": String(secondsUntilNextUtcMidnight()) },
-		);
+		return jsonResponse({ error: "daily diagnostic quota reached" }, 429, {
+			"Retry-After": String(secondsUntilNextUtcMidnight()),
+		});
 	}
 
 	return jsonResponse(
@@ -147,11 +124,7 @@ async function handleDiagnosticUpload(
 	);
 }
 
-async function handleAdminRoutes(
-	request: Request,
-	url: URL,
-	env: Env,
-): Promise<Response> {
+async function handleAdminRoutes(request: Request, url: URL, env: Env): Promise<Response> {
 	const path = url.pathname;
 	const isApiRoute = path.startsWith("/admin/api/");
 
@@ -176,14 +149,13 @@ async function handleAdminRoutes(
 			key: rateLimitKey(request),
 		});
 		if (!success) {
-			return htmlResponse(
-				renderLoginPage("尝试次数过多，请一分钟后再试。"),
-				429,
-				{ "Retry-After": "60" },
-			);
+			return htmlResponse(renderLoginPage("尝试次数过多，请一分钟后再试。"), 429, {
+				"Retry-After": "60",
+			});
 		}
 		const formData = await request.formData();
-		const submitted = String(formData.get("token") ?? "");
+		const tokenEntry = formData.get("token");
+		const submitted = typeof tokenEntry === "string" ? tokenEntry : "";
 		const valid = await verifyAdminToken(submitted, env.ADMIN_TOKEN);
 		if (!valid) {
 			return htmlResponse(renderLoginPage("ADMIN_TOKEN 不正确。"), 401);
@@ -213,11 +185,13 @@ async function handleAdminRoutes(
 	// JSON Admin API
 	if (path === "/admin/api/reports" && request.method === "GET") {
 		const query = url.searchParams.get("q") ?? undefined;
-		const limit = parsePositiveInt(
-			url.searchParams.get("limit") ?? undefined,
-			50,
-		);
-		const reports = await listRecentReports(env.DB, { query, limit });
+		const onlyFeedback = url.searchParams.get("feedback") === "1";
+		const limit = parsePositiveInt(url.searchParams.get("limit") ?? undefined, 50);
+		const reports = await listRecentReports(env.DB, {
+			query,
+			onlyFeedback,
+			limit,
+		});
 		return jsonResponse({ reports });
 	}
 
@@ -242,18 +216,19 @@ async function handleAdminRoutes(
 				? jsonResponse({ deleted: true })
 				: jsonResponse({ error: "report not found" }, 404);
 		}
-		return jsonResponse(
-			{ error: "method not allowed" },
-			405,
-			{ Allow: "GET, DELETE" },
-		);
+		return jsonResponse({ error: "method not allowed" }, 405, { Allow: "GET, DELETE" });
 	}
 
 	// HTML Admin Dashboard
 	if ((path === "/admin" || path === "/admin/") && request.method === "GET") {
 		const query = url.searchParams.get("q") ?? "";
-		const rows = await listRecentReports(env.DB, { query, limit: 50 });
-		return htmlResponse(renderDashboardPage(rows, query));
+		const onlyFeedback = url.searchParams.get("feedback") === "1";
+		const rows = await listRecentReports(env.DB, {
+			query,
+			onlyFeedback,
+			limit: 50,
+		});
+		return htmlResponse(renderDashboardPage(rows, query, onlyFeedback));
 	}
 
 	const rawJsonMatch = /^\/admin\/reports\/([^/]+)\/raw\.json$/.exec(path);

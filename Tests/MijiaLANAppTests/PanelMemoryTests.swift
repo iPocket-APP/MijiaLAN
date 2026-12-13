@@ -107,6 +107,8 @@ struct PanelMemoryTests {
         state.selectedOffline = "removed"
         state.manual.host = "192.0.2.1"
         state.manual.name = "Unsaved name"
+        state.feedback.category = .pairing
+        state.feedback.message = "家庭扫码提示未找到配件"
         let number = state.numberDraft(deviceID: "kept", capabilityID: "p:2:1")
         number.text = "4321"
         number.isEditing = true
@@ -122,6 +124,8 @@ struct PanelMemoryTests {
         #expect(state.scrollOffsets[.settingsDevices] == 147)
         #expect(state.manual.host == "192.0.2.1")
         #expect(state.manual.name == "Unsaved name")
+        #expect(state.feedback.category == .pairing)
+        #expect(state.feedback.message == "家庭扫码提示未找到配件")
         #expect(state.numberDraft(deviceID: "kept", capabilityID: "p:2:1") === number)
         #expect(number.text == "4321" && number.isEditing)
         #expect(state.expansion(deviceID: "kept", section: "information").wrappedValue)
@@ -180,6 +184,44 @@ struct PanelMemoryTests {
             recorder.stop()
             window.contentView = nil
         }
+    }
+
+    @Test("Warm home underlay survives forward/back navigation without leaking when the panel unloads")
+    func warmHomeReturnAndCleanUnload() async throws {
+        _ = NSApplication.shared
+        let suiteName = "com.mijialan.tests.nav.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let model = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: .memory(),
+            ephemeralDefaultsSuite: suiteName
+        )
+        defer { model.shutdown() }
+
+        let session = PanelSession(route: .home)
+        let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: PanelView.width, height: PanelView.maxHeight),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        weak var weakHost: NSView?
+        do {
+            let host = NSHostingView(rootView: PanelView(model: model, scrolls: true, reduceMotionOverride: false, session: session))
+            window.contentView = host
+            weakHost = host
+            host.layoutSubtreeIfNeeded()
+            try await MonotonicClock.sleep(for: .milliseconds(60))
+
+            session.route = .feedback
+            host.layoutSubtreeIfNeeded()
+            try await MonotonicClock.sleep(for: .milliseconds(80))
+
+            session.route = .home
+            host.layoutSubtreeIfNeeded()
+            try await MonotonicClock.sleep(for: .milliseconds(80))
+            #expect(session.layouts[.home] != nil)
+        }
+        window.contentView = nil
+        await settle { weakHost == nil }
+        #expect(weakHost == nil)
     }
 
     private func settle(_ condition: () -> Bool) async {

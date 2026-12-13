@@ -2,9 +2,8 @@ import { bindings, defineConfig, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 export default defineConfig(({ mode }) => {
-	const nodeEnv = (
-		globalThis as { process?: { env?: Record<string, string | undefined> } }
-	).process?.env;
+	const nodeEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+		?.env;
 	const customDomain =
 		nodeEnv?.DIAGNOSTICS_DOMAIN?.trim() ||
 		(mode === "production" ? "diagnostics.ipocket.xyz" : undefined);
@@ -44,9 +43,7 @@ export default defineConfig(({ mode }) => {
 				RETENTION_DAYS: bindings.text("30"),
 				DAILY_REPORT_LIMIT: bindings.text("500"),
 				ADMIN_TOKEN:
-					mode === "test"
-						? bindings.text("local-vitest-only-admin-passphrase")
-						: bindings.secret(),
+					mode === "test" ? bindings.text("local-vitest-only-admin-passphrase") : bindings.secret(),
 			},
 		},
 	};

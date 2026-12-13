@@ -8,6 +8,7 @@ import {
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 import initSql from "../migrations/0001_init.sql?raw";
+import feedbackSql from "../migrations/0002_add_feedback.sql?raw";
 import worker from "../src/index.ts";
 
 const ADMIN_TOKEN = "local-vitest-only-admin-passphrase";
@@ -16,6 +17,13 @@ const MIGRATIONS = [
 	{
 		name: "0001_init.sql",
 		queries: initSql
+			.split(";")
+			.map((s) => s.trim())
+			.filter((s) => s.length > 0),
+	},
+	{
+		name: "0002_add_feedback.sql",
+		queries: feedbackSql
 			.split(";")
 			.map((s) => s.trim())
 			.filter((s) => s.length > 0),
@@ -101,7 +109,9 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 			expiresAt: string;
 			retentionDays: number;
 		};
-		expect(receipt.code).toMatch(/^MJ-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+		expect(receipt.code).toMatch(
+			/^MJ-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/,
+		);
 		expect(receipt.retentionDays).toBe(30);
 
 		const unauthApi = await exports.default.fetch(
@@ -109,17 +119,14 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		);
 		expect(unauthApi.status).toBe(401);
 
-		const csrfLogin = await exports.default.fetch(
-			"https://diagnostics.ipocket.xyz/admin/login",
-			{
-				method: "POST",
-				headers: {
-					Origin: "https://evil.example",
-					"Content-Type": "application/x-www-form-urlencoded",
-				},
-				body: new URLSearchParams({ token: ADMIN_TOKEN }),
+		const csrfLogin = await exports.default.fetch("https://diagnostics.ipocket.xyz/admin/login", {
+			method: "POST",
+			headers: {
+				Origin: "https://evil.example",
+				"Content-Type": "application/x-www-form-urlencoded",
 			},
-		);
+			body: new URLSearchParams({ token: ADMIN_TOKEN }),
+		});
 		expect(csrfLogin.status).toBe(403);
 
 		const crossSiteNullOrigin = await exports.default.fetch(
@@ -136,19 +143,16 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		);
 		expect(crossSiteNullOrigin.status).toBe(403);
 
-		const loginRes = await exports.default.fetch(
-			"https://diagnostics.ipocket.xyz/admin/login",
-			{
-				method: "POST",
-				redirect: "manual",
-				headers: {
-					Origin: "null",
-					"Sec-Fetch-Site": "same-origin",
-					"Content-Type": "application/x-www-form-urlencoded",
-				},
-				body: new URLSearchParams({ token: ADMIN_TOKEN }),
+		const loginRes = await exports.default.fetch("https://diagnostics.ipocket.xyz/admin/login", {
+			method: "POST",
+			redirect: "manual",
+			headers: {
+				Origin: "null",
+				"Sec-Fetch-Site": "same-origin",
+				"Content-Type": "application/x-www-form-urlencoded",
 			},
-		);
+			body: new URLSearchParams({ token: ADMIN_TOKEN }),
+		});
 		expect(loginRes.status).toBe(303);
 		const setCookie = loginRes.headers.get("set-cookie") ?? "";
 		expect(setCookie).toContain("__Host-mijialan_diag_admin=");
@@ -159,9 +163,7 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 			{ headers: { Cookie: cookiePair } },
 		);
 		expect(detailHtmlRes.status).toBe(200);
-		expect(detailHtmlRes.headers.get("content-security-policy")).toContain(
-			"script-src 'none'",
-		);
+		expect(detailHtmlRes.headers.get("content-security-policy")).toContain("script-src 'none'");
 		const html = await detailHtmlRes.text();
 		expect(html).toContain(receipt.code);
 		expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
@@ -180,9 +182,7 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 
 	it("strictly rejects custom device names, live reading values, schema 1, raw DIDs, tokens, IPs, and MACs", async () => {
 		// Reject legacy schema 1
-		expect(
-			(await postReport(validReportPayload({ schema: 1 }), "198.51.100.10")).status,
-		).toBe(400);
+		expect((await postReport(validReportPayload({ schema: 1 }), "198.51.100.10")).status).toBe(400);
 
 		// Reject custom device name field
 		const withDeviceName = validReportPayload();
@@ -201,8 +201,7 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 
 		// Leaked 32-hex miIO token inside error string
 		const leakedToken = validReportPayload();
-		leakedToken.devices[0]!.lastError =
-			"token=00112233445566778899aabbccddeeff";
+		leakedToken.devices[0]!.lastError = "token=00112233445566778899aabbccddeeff";
 		expect((await postReport(leakedToken, "198.51.100.3")).status).toBe(400);
 
 		// Leaked LAN IPv4 address
@@ -257,13 +256,93 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		expect(detail.macos).toBe("Windows 10.0.22631");
 	});
 
+	it("accepts user issue feedback, auto-redacts PII/secrets in free text, and supports admin filtering", async () => {
+		// Pure diagnostic report without feedback (0.5.0 compatibility)
+		const plainRes = await postReport(validReportPayload(), "198.51.100.40");
+		expect(plainRes.status).toBe(201);
+		const plainReceipt = (await plainRes.json()) as { code: string };
+
+		// Feedback report containing accidental IP, token, email, setup code, phone/DID, and XSS payload
+		const fbRes = await postReport(
+			validReportPayload({
+				feedback: {
+					category: "pairing",
+					message:
+						"扫码 X-HM://0024ABCD1234 或输 123-45-678 连不上 192.168.1.25，token 00112233445566778899aabbccddeeff，邮箱 user@example.com 手机 13812345678 <img src=x onerror=alert(1)>",
+				},
+			}),
+			"198.51.100.41",
+		);
+		expect(fbRes.status).toBe(201);
+		const fbReceipt = (await fbRes.json()) as { code: string };
+
+		// Invalid feedback category rejected
+		const badCatRes = await postReport(
+			validReportPayload({
+				feedback: { category: "unknown_cat", message: "test" },
+			}),
+			"198.51.100.42",
+		);
+		expect(badCatRes.status).toBe(400);
+
+		// Oversized feedback message (> 500 chars) rejected
+		const tooLongRes = await postReport(
+			validReportPayload({
+				feedback: { category: "other", message: "啊".repeat(501) },
+			}),
+			"198.51.100.43",
+		);
+		expect(tooLongRes.status).toBe(400);
+
+		// Verify sanitized storage via JSON admin API
+		const detailRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/api/reports/${fbReceipt.code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		expect(detailRes.status).toBe(200);
+		const detail = (await detailRes.json()) as {
+			feedback_category: string;
+			feedback_message: string;
+			payload: { feedback?: { category?: string; message?: string } };
+		};
+		expect(detail.feedback_category).toBe("pairing");
+		expect(detail.feedback_message).not.toContain("192.168.1.25");
+		expect(detail.feedback_message).not.toContain("00112233445566778899aabbccddeeff");
+		expect(detail.feedback_message).not.toContain("user@example.com");
+		expect(detail.feedback_message).not.toContain("13812345678");
+		expect(detail.feedback_message).not.toContain("123-45-678");
+		expect(detail.feedback_message).not.toContain("X-HM://");
+		expect(detail.feedback_message).toContain("[redacted-ip]");
+		expect(detail.feedback_message).toContain("[redacted-email]");
+		expect(detail.payload.feedback?.category).toBe("pairing");
+
+		// Verify ?feedback=1 filter returns only the feedback report
+		const filteredRes = await exports.default.fetch(
+			"https://diagnostics.ipocket.xyz/admin/api/reports?feedback=1",
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		const filtered = (await filteredRes.json()) as {
+			reports: { code: string }[];
+		};
+		expect(filtered.reports.map((r) => r.code)).toEqual([fbReceipt.code]);
+		expect(filtered.reports.map((r) => r.code)).not.toContain(plainReceipt.code);
+
+		// Verify HTML rendering escapes feedback XSS and renders category label
+		const htmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${fbReceipt.code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		const html = await htmlRes.text();
+		expect(html).toContain("家庭配对");
+		expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+		expect(html).not.toContain("<img src=x onerror=alert(1)>");
+	});
+
 	it("purges expired reports on the scheduled cron trigger", async () => {
 		const res = await postReport(validReportPayload(), "203.0.113.77");
 		const { code } = (await res.json()) as { code: string };
 
-		await env.DB.prepare(
-			"UPDATE diagnostic_reports SET expires_at = ?1 WHERE code = ?2",
-		)
+		await env.DB.prepare("UPDATE diagnostic_reports SET expires_at = ?1 WHERE code = ?2")
 			.bind("2020-01-01T00:00:00.000Z", code)
 			.run();
 

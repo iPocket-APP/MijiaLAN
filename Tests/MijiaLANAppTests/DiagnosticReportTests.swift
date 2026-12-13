@@ -288,6 +288,95 @@ struct DiagnosticReportTests {
         try await Task.sleep(nanoseconds: 80_000_000)
         #expect(counter.value == 1)
     }
+
+    @Test("Issue feedback payload sanitizes PII/secrets in free text, omits empty feedback, and shares the 60s cooldown")
+    func issueFeedbackRedactionAndSharedCooldown() async throws {
+        // 1. Empty feedback is omitted cleanly
+        let emptyData = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [], retryStates: [:], hidden: [], failures: [],
+            bridge: .init(status: "running", paired: true, accessories: 0, keepsMacAwake: false),
+            feedback: .init(category: nil, message: "   \n\t  ")
+        ))
+        let emptyJson = try #require(JSONSerialization.jsonObject(with: emptyData) as? [String: Any])
+        #expect(emptyJson["feedback"] == nil)
+
+        // 2. Free-text PII & secret scrubbing
+        let rawMessage = """
+        扫码 X-HM://0023ISYWY1A2B 或输入 123-45-678 连不上 192.168.31.57，\
+        token 是 00112233445566778899aabbccddeeff，邮箱 alice@example.com，\
+        手机 138-1234-5678 / 13987654321，设备 ID 109823741
+        """
+        let data = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [], retryStates: [:], hidden: [], failures: [],
+            bridge: .init(status: "running", paired: false, accessories: 1, keepsMacAwake: false),
+            feedback: .init(category: .pairing, message: rawMessage)
+        ))
+        let text = String(decoding: data, as: UTF8.self)
+        for forbidden in [
+            "X-HM://0023ISYWY1A2B", "123-45-678", "192.168.31.57",
+            "00112233445566778899aabbccddeeff", "alice@example.com",
+            "138-1234-5678", "13987654321", "109823741",
+        ] {
+            #expect(!text.contains(forbidden), "Leaked PII/secret in feedback: \(forbidden)")
+        }
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let fb = try #require(json["feedback"] as? [String: Any])
+        #expect(fb["category"] as? String == "pairing")
+        let scrubbed = try #require(fb["message"] as? String)
+        #expect(scrubbed.contains("[redacted-ip]"))
+        #expect(scrubbed.contains("[redacted-email]"))
+        #expect(scrubbed.contains("[redacted-setup-code]"))
+
+        // 3. Shared 60-second cooldown across feedback and Settings diagnostic send
+        let suiteName = "com.mijialan.tests.feedback.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let model = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: .memory(),
+            ephemeralDefaultsSuite: suiteName
+        )
+        defer { model.shutdown() }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubDiagnosticsURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let endpoint = try #require(URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics?case=feedback"))
+        let counter = LockedCounter()
+        StubDiagnosticsURLProtocol.setHandler(for: endpoint) { _ in
+            counter.increment()
+            let response = try #require(HTTPURLResponse(
+                url: endpoint, statusCode: 201, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            ))
+            let body = Data(#"{"code":"MJ-8Q3W-4Z9M","expiresAt":"2027-01-12T00:00:00Z","retentionDays":30}"#.utf8)
+            return (response, body)
+        }
+        defer { StubDiagnosticsURLProtocol.removeHandler(for: endpoint) }
+
+        // Blank feedback must never fire a network request
+        model.sendIssueFeedback(.init(), endpoint: endpoint, session: session)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(counter.value == 0)
+        #expect(model.feedbackUpload == .idle)
+
+        // Valid feedback sends once and arms the shared cooldown
+        model.sendIssueFeedback(.init(category: .control, message: "台灯在家庭 App 无响应"), endpoint: endpoint, session: session)
+        for _ in 0..<80 where model.feedbackUpload == .sending {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(counter.value == 1)
+        #expect(model.feedbackUpload == .sent(.init(code: "MJ-8Q3W-4Z9M", expiresAt: "2027-01-12T00:00:00Z", retentionDays: 30)))
+        #expect(model.diagnosticsUpload == .idle)
+        #expect(model.remainingDiagnosticsCooldownSeconds() > 0)
+
+        // Neither feedback nor Settings sendDiagnostics can bypass the shared 60-second cooldown
+        model.sendIssueFeedback(.init(category: .other, message: "第二次"), endpoint: endpoint, session: session)
+        model.sendDiagnostics(endpoint: endpoint, session: session)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        #expect(counter.value == 1)
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

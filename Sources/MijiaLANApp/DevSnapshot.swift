@@ -28,6 +28,7 @@ enum DevSnapshot {
         let route: ControlCenterRoute = environment["MIJIALAN_UI_PAGE"].map {
             switch $0 {
             case "setup-guide": .setupGuide
+            case "feedback": .feedback
             case "settings": .settings
             case "settings-homekit": .settingsHomeKit
             case "settings-devices": .settingsDevices

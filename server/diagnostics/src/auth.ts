@@ -78,17 +78,12 @@ export async function verifySessionToken(
 	const providedMac = fromHex(parts[2] ?? "");
 	if (!providedMac || providedMac.byteLength !== 32) return false;
 
-	const expectedMac = await hmacSha256(
-		configuredSecret.trim(),
-		`admin-session:v1.${exp}`,
-	);
+	const expectedMac = await hmacSha256(configuredSecret.trim(), `admin-session:v1.${exp}`);
 	return crypto.subtle.timingSafeEqual(providedMac, expectedMac);
 }
 
 export function cookieNameForUrl(url: URL): string {
-	return url.protocol === "https:"
-		? "__Host-mijialan_diag_admin"
-		: "mijialan_diag_admin";
+	return url.protocol === "https:" ? "__Host-mijialan_diag_admin" : "mijialan_diag_admin";
 }
 
 export function buildSessionCookie(url: URL, token: string): string {
@@ -109,13 +104,7 @@ export function buildSessionCookie(url: URL, token: string): string {
 
 export function buildLogoutCookie(url: URL): string {
 	const name = cookieNameForUrl(url);
-	const attributes = [
-		`${name}=`,
-		"HttpOnly",
-		"SameSite=Strict",
-		"Path=/",
-		"Max-Age=0",
-	];
+	const attributes = [`${name}=`, "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=0"];
 	if (url.protocol === "https:") {
 		attributes.push("Secure");
 	}
@@ -148,10 +137,7 @@ export async function isAuthorizedAdminRequest(
 	}
 
 	const url = new URL(request.url);
-	const cookieToken = readCookie(
-		request.headers.get("cookie"),
-		cookieNameForUrl(url),
-	);
+	const cookieToken = readCookie(request.headers.get("cookie"), cookieNameForUrl(url));
 	if (!cookieToken) return false;
 	return verifySessionToken(cookieToken, configuredSecret);
 }
@@ -165,11 +151,7 @@ export function verifySameOriginMutation(request: Request): boolean {
 
 	const targetOrigin = new URL(request.url).origin;
 	const secFetchSite = request.headers.get("sec-fetch-site");
-	if (
-		secFetchSite &&
-		secFetchSite !== "same-origin" &&
-		secFetchSite !== "none"
-	) {
+	if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
 		return false;
 	}
 

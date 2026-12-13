@@ -2,13 +2,13 @@
 
 基于 **Cloudflare Workers + D1 + Rate Limiting + Cron Triggers** 的纯手动诊断接收服务。
 
-- **零自动搜集**：没有后台遥测接口，仅在用户在 macOS 客户端「设置 → 诊断」主动点击 **「发送诊断」** 时接收一次白名单快照。
+- **零自动搜集**：没有后台遥测接口，仅在用户在客户端主动点击 **「? 遇到问题？」→「发送反馈与诊断」** 或 **「设置 → 诊断 → 发送诊断」** 时接收一次白名单快照。
 - **隐私多层防线**：
   - 不存储、不打印请求方 `CF-Connecting-IP`（仅在边缘内存限流器瞬时计数，1 次/分钟/IP）。
   - 拒绝未知 JSON 字段，拒绝真实米家 `did`（客户端已替换为单次报告内的 `device-1`, `device-2` 匿名序号）。
-  - 服务端二次正则扫描，拒绝任何夹带 32 位十六进制 Token、IPv4/IPv6 地址、MAC 地址或 `X-HM://` 配对码的载荷。
+  - 服务端二次正则扫描，拒绝任何夹带 32 位十六进制 Token、IPv4/IPv6 地址、MAC 地址或 `X-HM://` 配对码的结构化载荷；对用户手填的 `feedback.message` 执行客户端 + 服务端双重自动掩码脱敏（IP、MAC、Token、配对码、邮箱及连续 8 位以上数字均自动替换为占位符）。
   - 默认保留 **30 天**，由每日 Cron Trigger (`0 3 * * *`) 自动物理删除过期记录。
-- **管理查看台**：内置零外部依赖、零内联脚本（`script-src 'none'`）的服务端渲染管理台 `/admin` 与 Bearer JSON API `/admin/api/reports`。
+- **管理查看台**：内置零外部依赖、零内联脚本（`script-src 'none'`）的服务端渲染管理台 `/admin`（支持 `?feedback=1` 筛选问题反馈与关键词检索）与 Bearer JSON API `/admin/api/reports`。
 
 ## 本地开发与测试
 
@@ -51,5 +51,6 @@ npx cf deploy --secrets-file .dev.vars
 ```
 
 部署完成后：
+
 - 客户端默认上报地址：`https://diagnostics.ipocket.xyz/api/v1/diagnostics`（也可在打包客户端时通过 `MIJIALAN_DIAGNOSTICS_ENDPOINT="https://..." ./scripts/build_app.sh release` 覆盖）。
 - 开发者管理台：`https://diagnostics.ipocket.xyz/admin`（也可叠加 Cloudflare Access Zero Trust 保护 `/admin*`）。

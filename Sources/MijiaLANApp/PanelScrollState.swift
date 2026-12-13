@@ -80,10 +80,13 @@ struct PanelScrollState: NSViewRepresentable {
             let maximum = max(0, document.bounds.height - clip.bounds.height)
             guard desiredOffset == 0 || maximum > 0 else { return }
             let offset = min(maximum, max(0, desiredOffset))
-            restoring = true
-            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.isFlipped ? offset : maximum - offset))
-            scroll.reflectScrolledClipView(clip)
-            restoring = false
+            let targetY = document.isFlipped ? offset : maximum - offset
+            if abs(clip.bounds.minY - targetY) > 0.5 {
+                restoring = true
+                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: targetY))
+                scroll.reflectScrolledClipView(clip)
+                restoring = false
+            }
             // Keep the request through offscreen layout, then commit it after
             // AppKit orders the prepared window and finalizes the viewport.
             if window?.isVisible == true, isPresented {

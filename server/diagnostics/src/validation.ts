@@ -7,14 +7,7 @@ export class HttpError extends Error {
 	}
 }
 
-export type ReadingValueKind =
-	| "bool"
-	| "number"
-	| "string"
-	| "array"
-	| "object"
-	| "null"
-	| "none";
+export type ReadingValueKind = "bool" | "number" | "string" | "array" | "object" | "null" | "none";
 
 export interface DiagnosticReading {
 	id: string;
@@ -53,9 +46,17 @@ export interface DiagnosticMissingSpecDevice {
 
 export type ClientPlatform = "macos" | "windows" | "linux" | "nas";
 
+export type FeedbackCategory = "pairing" | "offline" | "control" | "status" | "other";
+
+export interface DiagnosticFeedback {
+	category?: FeedbackCategory;
+	message?: string;
+}
+
 export interface DiagnosticReportPayload {
 	schema: 2;
 	platform?: ClientPlatform;
+	feedback?: DiagnosticFeedback;
 	app: {
 		version: string;
 		build: string;
@@ -83,10 +84,13 @@ export interface ValidatedDiagnosticReport {
 	missingSpecCount: number;
 	failureCount: number;
 	modelsSummary: string;
+	feedbackCategory: FeedbackCategory | "";
+	feedbackMessage: string;
 	canonicalJson: string;
 }
 
 export const MAX_DIAGNOSTIC_BODY_BYTES = 64 * 1024;
+export const MAX_FEEDBACK_MESSAGE_CHARS = 500;
 
 const MODEL_RE = /^[A-Za-z0-9._-]{1,96}$/;
 const ORDINAL_DEVICE_ID_RE = /^device-[0-9]{1,4}$/;
@@ -113,6 +117,58 @@ const FORBIDDEN_SECRET_PATTERNS: readonly RegExp[] = [
 
 export function containsForbiddenSecret(value: string): boolean {
 	return FORBIDDEN_SECRET_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+const FEEDBACK_REDACTION_RULES: readonly [RegExp, string][] = [
+	[/X-HM:\/\/[0-9A-Za-z]+/gi, "[redacted-setup-uri]"],
+	[/(?<![0-9A-Fa-f])[0-9A-Fa-f]{32}(?![0-9A-Fa-f])/g, "[redacted-token]"],
+	[/(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])/g, "[redacted-mac]"],
+	[/(?<![0-9A-Fa-f-])(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f-])/g, "[redacted-mac]"],
+	[
+		/(?<![0-9.])(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?![0-9.])/g,
+		"[redacted-ip]",
+	],
+	[/\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[0-9A-Za-z._-]+)?\b/g, "[redacted-ip]"],
+	[
+		/(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5}(?:%[0-9A-Za-z._-]+)?(?![0-9A-Fa-f:])/g,
+		"[redacted-ip]",
+	],
+	[
+		/(?<![0-9A-Fa-f:])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}::(?:%[0-9A-Za-z._-]+)?(?![0-9A-Fa-f:])/g,
+		"[redacted-ip]",
+	],
+	[/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[redacted-email]"],
+	[/(?<!\d)\d{3}-\d{2}-\d{3}(?!\d)/g, "[redacted-setup-code]"],
+	[/(?<!\d)1[3-9]\d[\s-]\d{4}[\s-]\d{4}(?!\d)/g, "[redacted-number]"],
+	[/(?<!\d)\d{8,}(?!\d)/g, "[redacted-id]"],
+];
+
+export function sanitizeFeedbackMessage(raw: string): string {
+	let filtered = "";
+	for (const ch of raw.replace(/\r\n?/g, "\n").replace(/\t/g, " ")) {
+		const code = ch.charCodeAt(0);
+		if (code === 10 || (code >= 32 && code !== 127)) {
+			filtered += ch;
+		}
+	}
+	const normalized = filtered.replace(/\n{3,}/g, "\n\n").trim();
+
+	if (
+		normalized.length > MAX_FEEDBACK_MESSAGE_CHARS * 3 ||
+		Array.from(normalized).length > MAX_FEEDBACK_MESSAGE_CHARS
+	) {
+		throw new HttpError(400, `feedback.message exceeds ${MAX_FEEDBACK_MESSAGE_CHARS} characters`);
+	}
+
+	let current = normalized;
+	for (const [pattern, replacement] of FEEDBACK_REDACTION_RULES) {
+		current = current.replace(pattern, replacement);
+	}
+
+	if (containsForbiddenSecret(current)) {
+		throw new HttpError(400, "feedback.message contains unredacted address or credential data");
+	}
+	return current;
 }
 
 export async function readBoundedJsonBody(
@@ -204,12 +260,7 @@ function assertAllowedKeys(
 	}
 }
 
-function expectString(
-	value: unknown,
-	path: string,
-	maxLength: number,
-	allowEmpty = false,
-): string {
+function expectString(value: unknown, path: string, maxLength: number, allowEmpty = false): string {
 	if (typeof value !== "string") {
 		throw new HttpError(400, `${path} must be a string`);
 	}
@@ -220,19 +271,12 @@ function expectString(
 		throw new HttpError(400, `${path} exceeds ${maxLength} characters`);
 	}
 	if (containsForbiddenSecret(value)) {
-		throw new HttpError(
-			400,
-			`${path} contains unredacted address or credential data`,
-		);
+		throw new HttpError(400, `${path} contains unredacted address or credential data`);
 	}
 	return value;
 }
 
-function expectOptionalString(
-	value: unknown,
-	path: string,
-	maxLength: number,
-): string | undefined {
+function expectOptionalString(value: unknown, path: string, maxLength: number): string | undefined {
 	if (value === undefined || value === null) return undefined;
 	return expectString(value, path, maxLength, true);
 }
@@ -244,30 +288,14 @@ function expectBoolean(value: unknown, path: string): boolean {
 	return value;
 }
 
-function expectOptionalBoolean(
-	value: unknown,
-	path: string,
-): boolean | undefined {
+function expectOptionalBoolean(value: unknown, path: string): boolean | undefined {
 	if (value === undefined || value === null) return undefined;
 	return expectBoolean(value, path);
 }
 
-function expectInt(
-	value: unknown,
-	path: string,
-	min: number,
-	max: number,
-): number {
-	if (
-		typeof value !== "number" ||
-		!Number.isSafeInteger(value) ||
-		value < min ||
-		value > max
-	) {
-		throw new HttpError(
-			400,
-			`${path} must be an integer between ${min} and ${max}`,
-		);
+function expectInt(value: unknown, path: string, min: number, max: number): number {
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+		throw new HttpError(400, `${path} must be an integer between ${min} and ${max}`);
 	}
 	return value;
 }
@@ -285,6 +313,7 @@ function expectOptionalInt(
 const TOP_KEYS = new Set([
 	"schema",
 	"platform",
+	"feedback",
 	"app",
 	"macOS",
 	"bridge",
@@ -295,12 +324,17 @@ const TOP_KEYS = new Set([
 	"devicesWithoutSpecs",
 ]);
 
-const ALLOWED_PLATFORMS = new Set<ClientPlatform>([
-	"macos",
-	"windows",
-	"linux",
-	"nas",
+const FEEDBACK_KEYS = new Set(["category", "message"]);
+
+const ALLOWED_FEEDBACK_CATEGORIES = new Set<FeedbackCategory>([
+	"pairing",
+	"offline",
+	"control",
+	"status",
+	"other",
 ]);
+
+const ALLOWED_PLATFORMS = new Set<ClientPlatform>(["macos", "windows", "linux", "nas"]);
 
 const APP_KEYS = new Set(["version", "build"]);
 
@@ -320,34 +354,18 @@ const DEVICE_KEYS = new Set([
 ]);
 
 // Raw sensor/control values and timestamps are strictly prohibited; only `valueKind` is accepted.
-const READING_KEYS = new Set([
-	"id",
-	"name",
-	"valueKind",
-	"code",
-	"error",
-]);
+const READING_KEYS = new Set(["id", "name", "valueKind", "code", "error"]);
 
-const FAILURE_KEYS = new Set([
-	"service",
-	"characteristic",
-	"source",
-	"status",
-]);
+const FAILURE_KEYS = new Set(["service", "characteristic", "source", "status"]);
 
 const MISSING_SPEC_KEYS = new Set(["id", "model", "specType"]);
 
-export function validateDiagnosticPayload(
-	raw: unknown,
-): ValidatedDiagnosticReport {
+export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticReport {
 	const root = asRecord(raw, "root");
 	assertAllowedKeys(root, TOP_KEYS, "root");
 
 	if (root.schema !== 2) {
-		throw new HttpError(
-			400,
-			"unsupported schema version (privacy-minimized schema 2 required)",
-		);
+		throw new HttpError(400, "unsupported schema version (privacy-minimized schema 2 required)");
 	}
 
 	let platform: ClientPlatform = "macos";
@@ -357,6 +375,36 @@ export function validateDiagnosticPayload(
 			throw new HttpError(400, "platform must be macos, windows, linux, or nas");
 		}
 		platform = rawPlatform;
+	}
+
+	let feedbackCategory: FeedbackCategory | "" = "";
+	let feedbackMessage = "";
+	let feedbackPayload: DiagnosticFeedback | undefined;
+	if (root.feedback !== undefined && root.feedback !== null) {
+		const fbObj = asRecord(root.feedback, "feedback");
+		assertAllowedKeys(fbObj, FEEDBACK_KEYS, "feedback");
+		if (fbObj.category !== undefined && fbObj.category !== null && fbObj.category !== "") {
+			const rawCategory = expectString(fbObj.category, "feedback.category", 32) as FeedbackCategory;
+			if (!ALLOWED_FEEDBACK_CATEGORIES.has(rawCategory)) {
+				throw new HttpError(
+					400,
+					"feedback.category must be pairing, offline, control, status, or other",
+				);
+			}
+			feedbackCategory = rawCategory;
+		}
+		if (fbObj.message !== undefined && fbObj.message !== null) {
+			if (typeof fbObj.message !== "string") {
+				throw new HttpError(400, "feedback.message must be a string");
+			}
+			feedbackMessage = sanitizeFeedbackMessage(fbObj.message);
+		}
+		if (feedbackCategory !== "" || feedbackMessage !== "") {
+			feedbackPayload = {
+				...(feedbackCategory !== "" ? { category: feedbackCategory } : {}),
+				...(feedbackMessage !== "" ? { message: feedbackMessage } : {}),
+			};
+		}
 	}
 
 	const appObj = asRecord(root.app, "app");
@@ -377,14 +425,8 @@ export function validateDiagnosticPayload(
 	if (!Array.isArray(root.devices) || root.devices.length > 200) {
 		throw new HttpError(400, "devices must be an array of at most 200 entries");
 	}
-	if (
-		!Array.isArray(root.devicesWithoutSpecs) ||
-		root.devicesWithoutSpecs.length > 200
-	) {
-		throw new HttpError(
-			400,
-			"devicesWithoutSpecs must be an array of at most 200 entries",
-		);
+	if (!Array.isArray(root.devicesWithoutSpecs) || root.devicesWithoutSpecs.length > 200) {
+		throw new HttpError(400, "devicesWithoutSpecs must be an array of at most 200 entries");
 	}
 
 	let offlineCount = 0;
@@ -398,10 +440,7 @@ export function validateDiagnosticPayload(
 
 		const id = expectString(obj.id, `${path}.id`, 32);
 		if (!ORDINAL_DEVICE_ID_RE.test(id)) {
-			throw new HttpError(
-				400,
-				`${path}.id must be an anonymized ordinal identifier`,
-			);
+			throw new HttpError(400, `${path}.id must be an anonymized ordinal identifier`);
 		}
 		const model = expectString(obj.model, `${path}.model`, 96);
 		if (!MODEL_RE.test(model)) {
@@ -413,36 +452,20 @@ export function validateDiagnosticPayload(
 		}
 		modelCounts.set(model, (modelCounts.get(model) ?? 0) + 1);
 
-		const homeIncluded = expectBoolean(
-			obj.homeIncluded,
-			`${path}.homeIncluded`,
-		);
-		const homeKitSupported = expectBoolean(
-			obj.homeKitSupported,
-			`${path}.homeKitSupported`,
-		);
+		const homeIncluded = expectBoolean(obj.homeIncluded, `${path}.homeIncluded`);
+		const homeKitSupported = expectBoolean(obj.homeKitSupported, `${path}.homeKitSupported`);
 		const specType = expectOptionalString(obj.specType, `${path}.specType`, 200);
-		const lastError = expectOptionalString(
-			obj.lastError,
-			`${path}.lastError`,
-			512,
-		);
+		const lastError = expectOptionalString(obj.lastError, `${path}.lastError`, 512);
 		const retryFailures = expectOptionalInt(
 			obj.retryFailures,
 			`${path}.retryFailures`,
 			0,
 			1_000_000,
 		);
-		const isProbing = expectOptionalBoolean(
-			obj.isProbing,
-			`${path}.isProbing`,
-		);
+		const isProbing = expectOptionalBoolean(obj.isProbing, `${path}.isProbing`);
 
 		if (!Array.isArray(obj.readings) || obj.readings.length > 120) {
-			throw new HttpError(
-				400,
-				`${path}.readings must be an array of at most 120 items`,
-			);
+			throw new HttpError(400, `${path}.readings must be an array of at most 120 items`);
 		}
 		const readings: DiagnosticReading[] = obj.readings.map((r, rIdx) => {
 			const rPath = `${path}.readings[${rIdx}]`;
@@ -456,12 +479,7 @@ export function validateDiagnosticPayload(
 			if (!ALLOWED_VALUE_KINDS.has(valueKindRaw)) {
 				throw new HttpError(400, `${rPath}.valueKind is invalid`);
 			}
-			const code = expectOptionalInt(
-				rObj.code,
-				`${rPath}.code`,
-				-1_000_000,
-				1_000_000,
-			);
+			const code = expectOptionalInt(rObj.code, `${rPath}.code`, -1_000_000, 1_000_000);
 			const error = expectOptionalString(rObj.error, `${rPath}.error`, 512);
 			return {
 				id: expectString(rObj.id, `${rPath}.id`, 64),
@@ -472,31 +490,20 @@ export function validateDiagnosticPayload(
 			};
 		});
 
-		if (
-			!Array.isArray(obj.homeKitReadFailures) ||
-			obj.homeKitReadFailures.length > 60
-		) {
-			throw new HttpError(
-				400,
-				`${path}.homeKitReadFailures must be an array of at most 60 items`,
-			);
+		if (!Array.isArray(obj.homeKitReadFailures) || obj.homeKitReadFailures.length > 60) {
+			throw new HttpError(400, `${path}.homeKitReadFailures must be an array of at most 60 items`);
 		}
-		const homeKitReadFailures: DiagnosticReadFailure[] =
-			obj.homeKitReadFailures.map((f, fIdx) => {
-				const fPath = `${path}.homeKitReadFailures[${fIdx}]`;
-				const fObj = asRecord(f, fPath);
-				assertAllowedKeys(fObj, FAILURE_KEYS, fPath);
-				return {
-					service: expectString(fObj.service, `${fPath}.service`, 64),
-					characteristic: expectString(
-						fObj.characteristic,
-						`${fPath}.characteristic`,
-						64,
-					),
-					source: expectString(fObj.source, `${fPath}.source`, 128),
-					status: expectInt(fObj.status, `${fPath}.status`, -1_000_000, 1_000_000),
-				};
-			});
+		const homeKitReadFailures: DiagnosticReadFailure[] = obj.homeKitReadFailures.map((f, fIdx) => {
+			const fPath = `${path}.homeKitReadFailures[${fIdx}]`;
+			const fObj = asRecord(f, fPath);
+			assertAllowedKeys(fObj, FAILURE_KEYS, fPath);
+			return {
+				service: expectString(fObj.service, `${fPath}.service`, 64),
+				characteristic: expectString(fObj.characteristic, `${fPath}.characteristic`, 64),
+				source: expectString(fObj.source, `${fPath}.source`, 128),
+				status: expectInt(fObj.status, `${fPath}.status`, -1_000_000, 1_000_000),
+			};
+		});
 		failureCount += homeKitReadFailures.length;
 
 		return {
@@ -514,38 +521,33 @@ export function validateDiagnosticPayload(
 		};
 	});
 
-	const devicesWithoutSpecs: DiagnosticMissingSpecDevice[] =
-		root.devicesWithoutSpecs.map((item, idx) => {
+	const devicesWithoutSpecs: DiagnosticMissingSpecDevice[] = root.devicesWithoutSpecs.map(
+		(item, idx) => {
 			const path = `devicesWithoutSpecs[${idx}]`;
 			const obj = asRecord(item, path);
 			assertAllowedKeys(obj, MISSING_SPEC_KEYS, path);
 			const id = expectString(obj.id, `${path}.id`, 32);
 			if (!ORDINAL_DEVICE_ID_RE.test(id)) {
-				throw new HttpError(
-					400,
-					`${path}.id must be an anonymized ordinal identifier`,
-				);
+				throw new HttpError(400, `${path}.id must be an anonymized ordinal identifier`);
 			}
 			const model = expectString(obj.model, `${path}.model`, 96);
 			if (!MODEL_RE.test(model)) {
 				throw new HttpError(400, `${path}.model has invalid format`);
 			}
-			const specType = expectOptionalString(
-				obj.specType,
-				`${path}.specType`,
-				200,
-			);
+			const specType = expectOptionalString(obj.specType, `${path}.specType`, 200);
 			modelCounts.set(model, (modelCounts.get(model) ?? 0) + 1);
 			return {
 				id,
 				model,
 				...(specType !== undefined ? { specType } : {}),
 			};
-		});
+		},
+	);
 
 	const payload: DiagnosticReportPayload = {
 		schema: 2,
 		...(platform !== "macos" ? { platform } : {}),
+		...(feedbackPayload !== undefined ? { feedback: feedbackPayload } : {}),
 		app: { version: appVersion, build },
 		macOS,
 		bridge: bridgeStatus,
@@ -585,6 +587,8 @@ export function validateDiagnosticPayload(
 		missingSpecCount: devicesWithoutSpecs.length,
 		failureCount,
 		modelsSummary,
+		feedbackCategory,
+		feedbackMessage,
 		canonicalJson: JSON.stringify(payload),
 	};
 }

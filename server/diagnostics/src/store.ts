@@ -19,6 +19,8 @@ export interface DiagnosticReportSummaryRow {
 	missing_spec_count: number;
 	failure_count: number;
 	models_summary: string;
+	feedback_category: string;
+	feedback_message: string;
 }
 
 export interface DiagnosticReportDetailRow extends DiagnosticReportSummaryRow {
@@ -97,15 +99,15 @@ export async function insertDiagnosticReport(
 					app_version, build, macos, language,
 					bridge_status, paired, accessories,
 					device_count, offline_count, missing_spec_count, failure_count,
-					models_summary, payload_json
+					models_summary, feedback_category, feedback_message, payload_json
 				)
 				SELECT
 					?1, ?2, ?3, ?4,
 					?5, ?6, ?7, ?8,
 					?9, ?10, ?11,
 					?12, ?13, ?14, ?15,
-					?16, ?17
-				WHERE (SELECT COUNT(*) FROM diagnostic_reports WHERE day = ?2) < ?18`,
+					?16, ?17, ?18, ?19
+				WHERE (SELECT COUNT(*) FROM diagnostic_reports WHERE day = ?2) < ?20`,
 			)
 			.bind(
 				code,
@@ -124,6 +126,8 @@ export async function insertDiagnosticReport(
 				report.missingSpecCount,
 				report.failureCount,
 				report.modelsSummary,
+				report.feedbackCategory,
+				report.feedbackMessage,
 				report.canonicalJson,
 				options.dailyLimit,
 			)
@@ -150,26 +154,37 @@ function escapeLikePattern(term: string): string {
 	return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
+const SUMMARY_COLUMNS = `
+	code, day, created_at, expires_at,
+	app_version, build, macos, language,
+	bridge_status, paired, accessories,
+	device_count, offline_count, missing_spec_count, failure_count,
+	models_summary, feedback_category, feedback_message
+`;
+
 export async function listRecentReports(
 	db: D1Database,
-	options: { query?: string; limit?: number; nowIso?: string } = {},
+	options: {
+		query?: string;
+		onlyFeedback?: boolean;
+		limit?: number;
+		nowIso?: string;
+	} = {},
 ): Promise<DiagnosticReportSummaryRow[]> {
 	const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
 	const nowIso = options.nowIso ?? new Date().toISOString();
 	const rawQuery = options.query?.trim() ?? "";
+	const feedbackClause = options.onlyFeedback
+		? " AND (feedback_category != '' OR feedback_message != '')"
+		: "";
 
 	if (!rawQuery) {
 		const { results } = await db
 			.prepare(
-				`SELECT
-					code, day, created_at, expires_at,
-					app_version, build, macos, language,
-					bridge_status, paired, accessories,
-					device_count, offline_count, missing_spec_count, failure_count,
-					models_summary
+				`SELECT ${SUMMARY_COLUMNS}
 				FROM diagnostic_reports
-				WHERE expires_at > ?1
-				ORDER BY created_at DESC
+				WHERE expires_at > ?1${feedbackClause}
+				ORDER BY created_at DESC, (feedback_category != '' OR feedback_message != '') DESC, code ASC
 				LIMIT ?2`,
 			)
 			.bind(nowIso, limit)
@@ -181,14 +196,9 @@ export async function listRecentReports(
 	if (normalizedCode) {
 		const row = await db
 			.prepare(
-				`SELECT
-					code, day, created_at, expires_at,
-					app_version, build, macos, language,
-					bridge_status, paired, accessories,
-					device_count, offline_count, missing_spec_count, failure_count,
-					models_summary
+				`SELECT ${SUMMARY_COLUMNS}
 				FROM diagnostic_reports
-				WHERE code = ?1 AND expires_at > ?2`,
+				WHERE code = ?1 AND expires_at > ?2${feedbackClause}`,
 			)
 			.bind(normalizedCode, nowIso)
 			.first<DiagnosticReportSummaryRow>();
@@ -198,22 +208,19 @@ export async function listRecentReports(
 	const pattern = `%${escapeLikePattern(rawQuery)}%`;
 	const { results } = await db
 		.prepare(
-			`SELECT
-				code, day, created_at, expires_at,
-				app_version, build, macos, language,
-				bridge_status, paired, accessories,
-				device_count, offline_count, missing_spec_count, failure_count,
-				models_summary
+			`SELECT ${SUMMARY_COLUMNS}
 			FROM diagnostic_reports
-			WHERE expires_at > ?1
+			WHERE expires_at > ?1${feedbackClause}
 			  AND (
 				code LIKE ?2 ESCAPE '\\'
 				OR models_summary LIKE ?2 ESCAPE '\\'
 				OR app_version LIKE ?2 ESCAPE '\\'
 				OR bridge_status LIKE ?2 ESCAPE '\\'
 				OR macos LIKE ?2 ESCAPE '\\'
+				OR feedback_category LIKE ?2 ESCAPE '\\'
+				OR feedback_message LIKE ?2 ESCAPE '\\'
 			  )
-			ORDER BY created_at DESC
+			ORDER BY created_at DESC, (feedback_category != '' OR feedback_message != '') DESC, code ASC
 			LIMIT ?3`,
 		)
 		.bind(nowIso, pattern, limit)
@@ -230,12 +237,7 @@ export async function getReportByCode(
 	if (!code) return null;
 	return db
 		.prepare(
-			`SELECT
-				code, day, created_at, expires_at,
-				app_version, build, macos, language,
-				bridge_status, paired, accessories,
-				device_count, offline_count, missing_spec_count, failure_count,
-				models_summary, payload_json
+			`SELECT ${SUMMARY_COLUMNS}, payload_json
 			FROM diagnostic_reports
 			WHERE code = ?1 AND expires_at > ?2`,
 		)
@@ -243,16 +245,10 @@ export async function getReportByCode(
 		.first<DiagnosticReportDetailRow>();
 }
 
-export async function deleteReportByCode(
-	db: D1Database,
-	rawCode: string,
-): Promise<boolean> {
+export async function deleteReportByCode(db: D1Database, rawCode: string): Promise<boolean> {
 	const code = normalizeReportCode(rawCode);
 	if (!code) return false;
-	const res = await db
-		.prepare("DELETE FROM diagnostic_reports WHERE code = ?1")
-		.bind(code)
-		.run();
+	const res = await db.prepare("DELETE FROM diagnostic_reports WHERE code = ?1").bind(code).run();
 	return (res.meta?.changes ?? 0) > 0;
 }
 

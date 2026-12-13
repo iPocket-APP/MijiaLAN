@@ -1,11 +1,27 @@
-import type {
-	DiagnosticReportDetailRow,
-	DiagnosticReportSummaryRow,
-} from "./store.ts";
+import type { DiagnosticReportDetailRow, DiagnosticReportSummaryRow } from "./store.ts";
 import type { DiagnosticReportPayload } from "./validation.ts";
 
 function formatOsLabel(raw: string): string {
 	return /^(?:Windows|Linux|NAS)\b/i.test(raw) ? raw : `macOS ${raw}`;
+}
+
+const FEEDBACK_CATEGORY_LABELS: Readonly<Record<string, string>> = {
+	pairing: "家庭配对",
+	offline: "设备离线",
+	control: "控制无响应",
+	status: "状态显示异常",
+	other: "其他问题",
+};
+
+export function formatFeedbackCategory(raw: string | undefined): string {
+	if (!raw) return "问题反馈";
+	return FEEDBACK_CATEGORY_LABELS[raw] ?? raw;
+}
+
+function truncateText(text: string, maxChars: number): string {
+	const chars = Array.from(text.replace(/\s+/g, " ").trim());
+	if (chars.length <= maxChars) return chars.join("");
+	return `${chars.slice(0, maxChars).join("")}…`;
 }
 
 export function escapeHtml(value: string | number | boolean | null | undefined): string {
@@ -32,6 +48,8 @@ const BASE_STYLES = `
 	--warn-fg: #b25e00;
 	--err-bg: rgba(255, 59, 48, 0.14);
 	--err-fg: #c5221f;
+	--info-bg: rgba(0, 113, 227, 0.12);
+	--info-fg: #0066cc;
 	--code-bg: rgba(127, 127, 127, 0.12);
 }
 @media (prefers-color-scheme: dark) {
@@ -48,6 +66,8 @@ const BASE_STYLES = `
 		--warn-fg: #ff9f0a;
 		--err-bg: rgba(255, 69, 58, 0.18);
 		--err-fg: #ff6961;
+		--info-bg: rgba(41, 151, 255, 0.2);
+		--info-fg: #64b5ff;
 		--code-bg: rgba(255, 255, 255, 0.09);
 	}
 }
@@ -59,7 +79,7 @@ body {
 	color: var(--fg);
 	font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
 }
-.container { max-width: 1080px; margin: 0 auto; }
+.container { max-width: 1160px; margin: 0 auto; }
 .header {
 	display: flex;
 	flex-wrap: wrap;
@@ -90,6 +110,7 @@ h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
 .badge-ok { background: var(--ok-bg); color: var(--ok-fg); }
 .badge-warn { background: var(--warn-bg); color: var(--warn-fg); }
 .badge-err { background: var(--err-bg); color: var(--err-fg); }
+.badge-info { background: var(--info-bg); color: var(--info-fg); }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 input[type="text"], input[type="password"] {
@@ -189,13 +210,22 @@ export function renderLoginPage(errorMessage?: string): string {
 	);
 }
 
+function buildDashboardHref(query: string, onlyFeedback: boolean): string {
+	const params = new URLSearchParams();
+	if (query) params.set("q", query);
+	if (onlyFeedback) params.set("feedback", "1");
+	const qs = params.toString();
+	return qs ? `/admin?${qs}` : "/admin";
+}
+
 export function renderDashboardPage(
 	rows: DiagnosticReportSummaryRow[],
 	query: string,
+	onlyFeedback = false,
 ): string {
 	const tableRows =
 		rows.length === 0
-			? `<tr><td colspan="6" class="muted" style="text-align:center;padding:28px;">暂无匹配的诊断报告</td></tr>`
+			? `<tr><td colspan="7" class="muted" style="text-align:center;padding:28px;">暂无匹配的诊断报告</td></tr>`
 			: rows
 					.map((r) => {
 						const pairedBadge = r.paired
@@ -213,10 +243,18 @@ export function renderDashboardPage(
 							r.missing_spec_count > 0
 								? `<span class="badge badge-warn">${r.missing_spec_count} 缺规格</span>`
 								: "";
+						const hasFeedback = Boolean(r.feedback_category || r.feedback_message);
+						const feedbackCell = hasFeedback
+							? `<div>
+								<span class="badge badge-info">💬 ${escapeHtml(formatFeedbackCategory(r.feedback_category))}</span>
+								${r.feedback_message ? `<div style="margin-top:4px;max-width:280px;word-break:break-word;">${escapeHtml(truncateText(r.feedback_message, 68))}</div>` : ""}
+							</div>`
+							: `<span class="muted">—</span>`;
 						return `<tr>
 							<td class="mono"><a href="/admin/reports/${encodeURIComponent(r.code)}"><strong>${escapeHtml(r.code)}</strong></a></td>
 							<td class="mono muted">${escapeHtml(r.day)}</td>
 							<td>${escapeHtml(r.app_version)} (${escapeHtml(r.build)})<div class="muted">${escapeHtml(formatOsLabel(r.macos))}</div></td>
+							<td>${feedbackCell}</td>
 							<td>${pairedBadge} <span class="muted">${escapeHtml(r.bridge_status)}</span></td>
 							<td>
 								<span class="badge">${r.device_count} 台</span>
@@ -235,10 +273,13 @@ export function renderDashboardPage(
 				<div class="muted">零隐私模式：不含设备自定义名称、房间、实时读数值、DID 或网络地址 · 到期自动物理删除</div>
 			</div>
 			<div class="toolbar">
+				<a class="btn ${onlyFeedback ? "secondary" : ""}" href="${escapeHtml(buildDashboardHref(query, false))}">全部</a>
+				<a class="btn ${onlyFeedback ? "" : "secondary"}" href="${escapeHtml(buildDashboardHref(query, true))}">💬 仅看问题反馈</a>
 				<form method="get" action="/admin" class="toolbar">
-					<input type="text" name="q" value="${escapeHtml(query)}" placeholder="搜索诊断码 MJ-... 或型号" style="min-width:230px;">
+					${onlyFeedback ? `<input type="hidden" name="feedback" value="1">` : ""}
+					<input type="text" name="q" value="${escapeHtml(query)}" placeholder="搜索诊断码、型号或反馈描述" style="min-width:230px;">
 					<button type="submit" class="secondary">查询</button>
-					${query ? `<a class="btn secondary" href="/admin">清除</a>` : ""}
+					${query || onlyFeedback ? `<a class="btn secondary" href="/admin">重置</a>` : ""}
 				</form>
 				<form method="post" action="/admin/logout">
 					<button type="submit" class="secondary">退出</button>
@@ -252,6 +293,7 @@ export function renderDashboardPage(
 						<th>诊断码</th>
 						<th>接收日期 (UTC)</th>
 						<th>客户端环境</th>
+						<th>问题反馈</th>
 						<th>家庭桥接</th>
 						<th>设备状态</th>
 						<th>主要型号</th>
@@ -325,8 +367,7 @@ export function renderReportDetailPage(
 			? `<div class="card muted">报告中没有已加载规格的设备快照。</div>`
 			: payload.devices
 					.map((d) => {
-						const healthClass =
-							d.health === "online" ? "badge-ok" : "badge-warn";
+						const healthClass = d.health === "online" ? "badge-ok" : "badge-warn";
 						const readingErrorCount = d.readings.filter(
 							(r) => Boolean(r.error) || (r.code !== undefined && r.code !== 0),
 						).length;
@@ -349,8 +390,7 @@ export function renderReportDetailPage(
 										})
 										.join("\n");
 
-						const shouldOpen =
-							d.homeKitReadFailures.length > 0 || readingErrorCount > 0;
+						const shouldOpen = d.homeKitReadFailures.length > 0 || readingErrorCount > 0;
 
 						return `<div class="card">
 							<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:8px;">
@@ -378,6 +418,23 @@ export function renderReportDetailPage(
 					})
 					.join("\n");
 
+	const feedbackCategory = row.feedback_category || payload.feedback?.category || "";
+	const feedbackMessage = row.feedback_message || payload.feedback?.message || "";
+	const feedbackSection =
+		feedbackCategory || feedbackMessage
+			? `<div class="card" style="border-color:var(--accent);">
+				<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+					<h2 style="margin:0;">💬 用户问题反馈</h2>
+					<span class="badge badge-info">${escapeHtml(formatFeedbackCategory(feedbackCategory))}</span>
+				</div>
+				${
+					feedbackMessage
+						? `<div style="white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.6;">${escapeHtml(feedbackMessage)}</div>`
+						: `<div class="muted">用户仅选择了问题分类，未填写补充文字。</div>`
+				}
+			</div>`
+			: "";
+
 	const prettyJson = JSON.stringify(payload, null, 2);
 
 	return layout(
@@ -394,6 +451,8 @@ export function renderReportDetailPage(
 				</form>
 			</div>
 		</div>
+
+		${feedbackSection}
 
 		<div class="card">
 			<div class="grid">

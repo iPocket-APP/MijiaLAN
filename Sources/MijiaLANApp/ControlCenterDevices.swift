@@ -4,7 +4,7 @@ import SwiftUI
 
 struct ControlCenterDevices: View {
     @ObservedObject var model: AppModel
-    @ObservedObject var session: PanelSession
+    @Binding var selectedOffline: String?
     @EnvironmentObject private var devices: DeviceController
     let openDevice: (String) -> Void
     let openSetup: () -> Void
@@ -33,10 +33,8 @@ struct ControlCenterDevices: View {
                 }
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
-                    ForEach(online) { device in
-                        OnlineDeviceTile(model: model, device: device, snapshot: snapshots[device.did]) { openDevice(device.did) }
-                    }
+                DeviceTileGrid(devices: online, columns: 2, spacing: 8) { device in
+                    OnlineDeviceTile(model: model, device: device, snapshot: snapshots[device.did]) { openDevice(device.did) }
                 }
             }
             if !offline.isEmpty {
@@ -51,20 +49,54 @@ struct ControlCenterDevices: View {
                     .disabled(!model.retryingDeviceIDs.isEmpty)
                 }
                 .font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 4).padding(.top, 2)
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
-                    ForEach(offline) { device in
-                        OfflineDeviceTile(model: model, device: device, snapshot: snapshots[device.did],
-                                          retrying: model.retryingDeviceIDs.contains(device.did), selected: session.selectedOffline == device.did) {
-                            session.selectedOffline = session.selectedOffline == device.did ? nil : device.did
-                        }
+                DeviceTileGrid(devices: offline, columns: 3, spacing: 8) { device in
+                    OfflineDeviceTile(
+                        model: model,
+                        device: device,
+                        snapshot: snapshots[device.did],
+                        retrying: model.retryingDeviceIDs.contains(device.did),
+                        selected: selectedOffline == device.did
+                    ) {
+                        selectedOffline = selectedOffline == device.did ? nil : device.did
                     }
                 }
-                if let device = offline.first(where: { $0.did == session.selectedOffline }) {
+                if let device = offline.first(where: { $0.did == selectedOffline }) {
                     OfflineDeviceCard(model: model, device: device) { openDevice(device.did) }
                 }
             }
         }
         .padding(.horizontal, 12).padding(.top, 2).padding(.bottom, 12)
+    }
+}
+
+/// Single-pass deterministic grid for bounded menu-bar device lists.
+/// Avoids `LazyVGrid`'s multi-pass flexible column width negotiation inside a vertically fixed-size measure pass.
+private struct DeviceTileGrid<Tile: View>: View {
+    let devices: [LocalDevice]
+    let columns: Int
+    let spacing: CGFloat
+    @ViewBuilder let tile: (LocalDevice) -> Tile
+
+    var body: some View {
+        let rowCount = (devices.count + columns - 1) / columns
+        VStack(alignment: .leading, spacing: spacing) {
+            ForEach(0..<rowCount, id: \.self) { row in
+                let base = row * columns
+                HStack(alignment: .top, spacing: spacing) {
+                    ForEach(0..<columns, id: \.self) { column in
+                        let index = base + column
+                        if index < devices.count {
+                            let device = devices[index]
+                            tile(device).id(device.did)
+                        } else {
+                            Color.clear
+                                .frame(maxWidth: .infinity, minHeight: 0)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -85,6 +117,14 @@ private struct OnlineDeviceTile: View {
 
     var body: some View {
         let palette = ControlCenterPalette(scheme: scheme)
+        let displayName = DevicePresentation.name(device)
+        let tileTitle = DevicePresentation.tileName(device)
+        let summaryText = DevicePresentation.summary(snapshot)
+        let subtitle = if let room = device.roomName, !room.isEmpty {
+            summaryText.isEmpty ? room : "\(room) · \(summaryText)"
+        } else {
+            summaryText
+        }
         Button(action: activate) {
             VStack(alignment: .leading, spacing: 10) {
                 ZStack {
@@ -94,8 +134,8 @@ private struct OnlineDeviceTile: View {
                 }
                 .foregroundStyle(isOn ? .white : .primary).frame(width: 32, height: 32)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(DevicePresentation.tileName(device)).font(.system(size: 14, weight: .semibold)).lineLimit(2)
-                    Text([device.roomName, DevicePresentation.summary(snapshot)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text(tileTitle).font(.system(size: 14, weight: .semibold)).lineLimit(2)
+                    Text(subtitle)
                         .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -105,10 +145,10 @@ private struct OnlineDeviceTile: View {
         .buttonStyle(ControlCenterButtonStyle(radius: 14))
         .background(palette.tile, in: .rect(cornerRadius: 14))
         .disabled(working)
-        .accessibilityLabel("\(DevicePresentation.name(device))，\(DevicePresentation.summary(snapshot))")
+        .accessibilityLabel("\(displayName)，\(summaryText)")
         .accessibilityHint(canToggle ? L10n.tr("按下切换电源", "Press to toggle power.") : L10n.tr("按下查看设备控制", "Press to open device controls."))
         .overlay(alignment: .topTrailing) {
-            ControlCenterIconButton(title: L10n.tr("\(DevicePresentation.name(device))详细设置", "\(DevicePresentation.name(device)) details"), symbol: "chevron.right", action: open).padding(5)
+            ControlCenterIconButton(title: L10n.tr("\(displayName)详细设置", "\(displayName) details"), symbol: "chevron.right", action: open).padding(5)
         }
         .contextMenu { DeviceContextMenu(model: model, device: device) }
         .alert(L10n.tr("控制未完成", "Control Unsuccessful"), isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
@@ -139,14 +179,17 @@ private struct OfflineDeviceTile: View {
 
     var body: some View {
         let issue = ConnectionIssue(health: snapshot?.health)
+        let displayName = DevicePresentation.name(device)
+        let tileTitle = DevicePresentation.tileName(device)
+        let room = device.roomName.flatMap { $0.isEmpty ? nil : $0 }
         Button(action: action) {
             VStack(alignment: .leading, spacing: 7) {
                 if retrying { ProgressView().controlSize(.mini).frame(width: 18, height: 18) }
                 else { Image(systemName: DevicePresentation.symbol(snapshot)).font(.system(size: 16)).foregroundStyle(.secondary).frame(width: 18, height: 18) }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(DevicePresentation.tileName(device)).font(.system(size: 11, weight: .medium))
+                    Text(tileTitle).font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary).lineLimit(1)
-                    Text(device.roomName.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.tr("未分配房间", "No Room Assigned"))
+                    Text(room ?? L10n.tr("未分配房间", "No Room Assigned"))
                         .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -158,8 +201,8 @@ private struct OfflineDeviceTile: View {
         .overlay(alignment: .topTrailing) {
             if issue.needsAttention { Circle().fill(.orange).frame(width: 6, height: 6).padding(9).allowsHitTesting(false) }
         }
-        .help([device.name, device.roomName, issue.title].compactMap { $0 }.joined(separator: " · "))
-        .accessibilityLabel([DevicePresentation.name(device), device.roomName, issue.title].compactMap { $0 }.joined(separator: "，"))
+        .help([device.name, room, issue.title].compactMap { $0 }.joined(separator: " · "))
+        .accessibilityLabel([displayName, room, issue.title].compactMap { $0 }.joined(separator: "，"))
         .accessibilityHint(selected ? L10n.tr("收起连接详情", "Hide connection details") : L10n.tr("展开连接详情", "Show connection details"))
         .contextMenu { DeviceContextMenu(model: model, device: device) }
     }

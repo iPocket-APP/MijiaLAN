@@ -100,6 +100,7 @@ final class AppModel: ObservableObject {
     }
     nonisolated static let diagnosticsUploadCooldownSeconds: TimeInterval = 60
     @Published private(set) var diagnosticsUpload: DiagnosticsUpload = .idle
+    @Published private(set) var feedbackUpload: DiagnosticsUpload = .idle
     @Published private(set) var diagnosticsUploadCooldownUntil: Date?
 
     let store: HomeStore
@@ -446,7 +447,7 @@ final class AppModel: ObservableObject {
     // MARK: Diagnostics
 
     var isBusyWithDiagnostics: Bool {
-        diagnosticsExport == .collecting || diagnosticsUpload == .sending
+        diagnosticsExport == .collecting || diagnosticsUpload == .sending || feedbackUpload == .sending
     }
 
     func remainingDiagnosticsCooldownSeconds(at now: Date = Date()) -> Int {
@@ -473,6 +474,40 @@ final class AppModel: ObservableObject {
             } catch {
                 self.diagnosticsUpload = .failed(Self.describe(error))
             }
+        }
+    }
+
+    /// Sends a user-described issue together with the zero-privacy diagnostic snapshot, sharing the same
+    /// 60-second rate-limit cooldown as the Settings diagnostic button.
+    func sendIssueFeedback(
+        _ feedback: DiagnosticReport.Feedback,
+        endpoint: URL? = nil,
+        session: URLSession? = nil
+    ) {
+        guard !feedback.isEmpty, !isBusyWithDiagnostics, remainingDiagnosticsCooldownSeconds() == 0 else { return }
+        feedbackUpload = .sending
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let receipt = try await DiagnosticReport.upload(
+                    model: self, feedback: feedback, endpoint: endpoint, session: session
+                )
+                self.feedbackUpload = .sent(receipt)
+                self.armDiagnosticsCooldown(seconds: Self.diagnosticsUploadCooldownSeconds)
+            } catch let error as DiagnosticReport.UploadError {
+                if case .rateLimited(let retryAfter) = error {
+                    self.armDiagnosticsCooldown(seconds: TimeInterval(retryAfter ?? Int(Self.diagnosticsUploadCooldownSeconds)))
+                }
+                self.feedbackUpload = .failed(Self.describe(error))
+            } catch {
+                self.feedbackUpload = .failed(Self.describe(error))
+            }
+        }
+    }
+
+    func clearFeedbackUploadReceipt() {
+        if case .sent = feedbackUpload {
+            feedbackUpload = .idle
         }
     }
 

@@ -19,6 +19,9 @@ struct PanelView: View {
     @State private var heightAnimationToken = 0
     @State private var lastHandledRoute: ControlCenterRoute
     @State private var movesForward = true
+    @State private var hasVisitedHome: Bool
+    @State private var homeCovered: Bool
+    @State private var motionBox = NavigationMotionBox()
     @AppStorage("control_center_appearance") private var appearance = "system"
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
@@ -37,6 +40,8 @@ struct PanelView: View {
         let state = session ?? PanelSession(route: initialRoute)
         _session = StateObject(wrappedValue: state)
         _lastHandledRoute = State(initialValue: state.route)
+        _hasVisitedHome = State(initialValue: state.route == .home)
+        _homeCovered = State(initialValue: state.route != .home)
         let initialHeight = state.layouts[state.route]?.totalHeight
         _panelHeight = State(initialValue: initialHeight)
         _hostHeight = State(initialValue: initialHeight)
@@ -44,17 +49,47 @@ struct PanelView: View {
 
     var body: some View {
         let palette = ControlCenterPalette(scheme: scheme)
+        let isAtHome = route == .home
         let card = ZStack(alignment: .top) {
-            PanelPage(model: model, updater: updater, session: session, route: route, scrolls: scrolls, appearance: $appearance,
-                      cachedLayout: session.layouts[route], fallbackTotalHeight: panelHeight,
-                      navigate: navigate, measured: recordLayout)
-                .frame(width: Self.width, height: scrolls ? panelHeight : nil, alignment: .top)
-                .background(palette.panel)
-                // Separate identities keep native controls from morphing into
-                // controls on the next route while the page layers overlap.
-                .id(route)
-                .transition(pageTransition)
-                .zIndex(pageZIndex(for: route))
+            if scrolls {
+                if hasVisitedHome {
+                    PanelPage(model: model, updater: updater, session: session, route: .home, scrolls: true, appearance: $appearance,
+                              cachedLayout: session.layouts[.home], fallbackTotalHeight: panelHeight,
+                              navigate: navigate, measured: recordLayout)
+                        .frame(width: Self.width, height: panelHeight, alignment: .top)
+                        .background(palette.panel)
+                        .overlay {
+                            Color.black
+                                .opacity(isAtHome || reduceMotion ? 0 : (scheme == .dark ? 0.18 : 0.07))
+                                .allowsHitTesting(false)
+                        }
+                        .offset(x: isAtHome || reduceMotion ? 0 : -14)
+                        .opacity(homeCovered ? 0 : 1)
+                        .allowsHitTesting(isAtHome)
+                        .disabled(!isAtHome)
+                        .accessibilityHidden(!isAtHome)
+                        .environment(\.panelPresented, panelPresented && !homeCovered)
+                        .zIndex(0)
+                }
+                if !isAtHome {
+                    PanelPage(model: model, updater: updater, session: session, route: route, scrolls: true, appearance: $appearance,
+                              cachedLayout: session.layouts[route], fallbackTotalHeight: panelHeight,
+                              navigate: navigate, measured: recordLayout)
+                        .frame(width: Self.width, height: panelHeight, alignment: .top)
+                        .background(palette.panel)
+                        // Separate identities keep native controls from morphing into
+                        // controls on the next route while the page layers overlap.
+                        .id(route)
+                        .transition(pageTransition)
+                        .zIndex(pageZIndex(for: route))
+                }
+            } else {
+                PanelPage(model: model, updater: updater, session: session, route: route, scrolls: false, appearance: $appearance,
+                          cachedLayout: session.layouts[route], fallbackTotalHeight: panelHeight,
+                          navigate: navigate, measured: recordLayout)
+                    .background(palette.panel)
+                    .id(route)
+            }
         }
         .environment(\.navigationMovesForward, movesForward)
         .frame(width: Self.width, height: scrolls ? panelHeight : nil, alignment: .top)
@@ -65,7 +100,7 @@ struct PanelView: View {
         card
             .frame(width: Self.width, height: scrolls ? (hostHeight ?? panelHeight) : nil, alignment: .top)
             .fixedSize(horizontal: false, vertical: true)
-            .panelWindowBackground(palette.panel)
+            .panelWindowBackground(.clear)
             .background(PanelWindowAppearance(preference: appearance).allowsHitTesting(false))
             .tint(.blue)
             .environmentObject(session)
@@ -80,8 +115,16 @@ struct PanelView: View {
             }
             .onValueChange(of: route) { destination in
                 guard scrolls, destination != lastHandledRoute else { return }
-                movesForward = destination.depth >= lastHandledRoute.depth
+                let forward = destination.depth >= lastHandledRoute.depth
+                movesForward = forward
+                motionBox.movesForward = forward
                 lastHandledRoute = destination
+                if destination == .home {
+                    hasVisitedHome = true
+                    homeCovered = false
+                } else if !panelPresented {
+                    homeCovered = true
+                }
                 generation += 1
                 if let known = session.layouts[destination]?.totalHeight {
                     applyTargetHeight(known, animated: panelPresented && panelHeight != nil && !reduceMotion)
@@ -97,11 +140,12 @@ struct PanelView: View {
 
     private var pageTransition: AnyTransition {
         if reduceMotion { return .opacity }
+        let dark = scheme == .dark
         return .asymmetric(
-            insertion: .modifier(active: PanelSlideFadeModifier(progress: 0, isInsertion: true),
-                                 identity: PanelSlideFadeModifier(progress: 1, isInsertion: true)),
-            removal: .modifier(active: PanelSlideFadeModifier(progress: 0, isInsertion: false),
-                               identity: PanelSlideFadeModifier(progress: 1, isInsertion: false))
+            insertion: .modifier(active: PanelSlideFadeModifier(progress: 0, isInsertion: true, motion: motionBox, dark: dark),
+                                 identity: PanelSlideFadeModifier(progress: 1, isInsertion: true, motion: motionBox, dark: dark)),
+            removal: .modifier(active: PanelSlideFadeModifier(progress: 0, isInsertion: false, motion: motionBox, dark: dark),
+                               identity: PanelSlideFadeModifier(progress: 1, isInsertion: false, motion: motionBox, dark: dark))
         )
     }
 
@@ -138,6 +182,11 @@ struct PanelView: View {
 
     private func recordLayout(_ screen: ControlCenterRoute, _ layout: PanelPageLayout) {
         guard scrolls else { return }
+        // Keep the warm home underlay's cached geometry fresh even while covered,
+        // without resizing the window for an active subpage.
+        if screen == .home {
+            session.layouts[.home] = layout
+        }
         // A disappearing page can still report geometry. Its measurement must
         // never resize the window for a newer destination.
         guard screen == route else { return }
@@ -161,23 +210,38 @@ struct PanelView: View {
 
     private func navigate(_ destination: ControlCenterRoute) {
         guard destination != route else { return }
+        if let keyWindow = NSApp.keyWindow, keyWindow.firstResponder !== keyWindow {
+            keyWindow.makeFirstResponder(nil)
+        }
         if route.ownsCloudImport { model.cancelImport() }
         if destination == .setupGuide { session.setupGuideUsesExistingDevices = false }
-        movesForward = destination.depth >= route.depth
+        let forward = destination.depth >= route.depth
+        movesForward = forward
+        motionBox.movesForward = forward
         lastHandledRoute = destination
         generation += 1
         let currentGeneration = generation
         let knownHeight = session.layouts[destination]?.totalHeight
         var immediate = Transaction(animation: nil)
         immediate.disablesAnimations = true
-        if scrolls, let knownHeight, knownHeight > (hostHeight ?? panelHeight ?? 0) {
-            withTransaction(immediate) { hostHeight = knownHeight }
+        if scrolls {
+            withTransaction(immediate) {
+                if destination == .home {
+                    hasVisitedHome = true
+                    homeCovered = false
+                } else if route == .home {
+                    homeCovered = false
+                }
+                if let knownHeight, knownHeight > (hostHeight ?? panelHeight ?? 0) {
+                    hostHeight = knownHeight
+                }
+            }
         }
         heightAnimationToken += 1
         let heightToken = heightAnimationToken
         PanelTransitionDiagnostics.record("navigationBegin", ["from": route.diagnosticName,
             "to": destination.diagnosticName, "generation": generation,
-            "forward": movesForward, "reducedMotion": reduceMotion, "height": panelHeight ?? 0])
+            "forward": forward, "reducedMotion": reduceMotion, "height": panelHeight ?? 0])
         // The cached destination size avoids a temporary default-height page
         // on return. An uncached page measures itself before choosing a height.
         PanelMotion.animate(reducedMotion: reduceMotion) {
@@ -188,6 +252,9 @@ struct PanelView: View {
                 withTransaction(immediate) { hostHeight = panelHeight }
             }
             guard currentGeneration == generation else { return }
+            if scrolls, session.route != .home {
+                withTransaction(immediate) { homeCovered = true }
+            }
             PanelTransitionDiagnostics.record("navigationEnd", ["route": destination.diagnosticName,
                 "generation": currentGeneration, "height": panelHeight ?? 0])
             PanelTransitionDiagnostics.flushSoon()
@@ -280,6 +347,7 @@ private struct PanelPage: View {
                 HStack(spacing: 2) {
                     if model.isRediscovering { ProgressView().controlSize(.small).frame(width: 30, height: 30) }
                     else { ControlCenterIconButton(title: L10n.tr("重新扫描局域网", "Scan the LAN Again"), symbol: "arrow.clockwise") { model.rediscoverNow() } }
+                    ControlCenterIconButton(title: L10n.tr("遇到问题？", "Report an Issue"), symbol: "questionmark.circle") { navigate(.feedback) }
                     ControlCenterIconButton(title: L10n.tr("设置", "Settings"), symbol: "gearshape") { navigate(.settings) }
                         .keyboardShortcut(",", modifiers: .command)
                 }
@@ -289,6 +357,8 @@ private struct PanelPage: View {
             Text(L10n.tr("引导教程", "Setup Guide")).font(.headline)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16).padding(.vertical, 12)
+        case .feedback:
+            detailHeader(title: L10n.tr("遇到问题？", "Report an Issue")) { EmptyView() }
         case .device(let did):
             detailHeader(title: model.config.devices.first(where: { $0.did == did }).map(DevicePresentation.name) ?? L10n.tr("设备", "Devices")) {
                 if let snapshot = devices.snapshots[did] { ControlCenterPower(controller: devices, snapshot: snapshot) }
@@ -334,10 +404,17 @@ private struct PanelPage: View {
                     }
                     .font(.caption).foregroundStyle(.orange).padding(12)
                 }
-                ControlCenterDevices(model: model, session: session, openDevice: { navigate(.device($0)) }, openSetup: { navigate(.setupGuide) })
+                ControlCenterDevices(
+                    model: model,
+                    selectedOffline: Binding(get: { session.selectedOffline }, set: { session.selectedOffline = $0 }),
+                    openDevice: { navigate(.device($0)) },
+                    openSetup: { navigate(.setupGuide) }
+                )
             }
         case .setupGuide:
             SetupGuide(model: model, bridge: model.bridge, session: session, navigate: navigate, onFinish: dismissSetupGuide)
+        case .feedback:
+            ControlCenterFeedback(model: model, draft: session.feedback)
         case .device(let did):
             if let device = model.config.devices.first(where: { $0.did == did }) {
                 ControlCenterDeviceDetail(model: model, device: device).id(did)
@@ -370,7 +447,7 @@ private struct PanelPage: View {
             }
             Spacer()
             TimelineView(PanelTimelineSchedule(interval: 30, isActive: panelPresented)) { context in
-                Text(model.lastRediscoveryAt.map { context.date.timeIntervalSince($0) < 60 ? L10n.tr("上次扫描 刚刚", "Scanned just now") : L10n.tr("扫描 ", "Scanned ") + $0.formatted(.relative(presentation: .named)) } ?? L10n.tr("尚未扫描", "Not Scanned Yet"))
+                Text(ScanRelativeTime.label(lastScan: model.lastRediscoveryAt, now: context.date))
                     .font(.system(size: 11))
             }
         }
@@ -411,15 +488,50 @@ struct PanelTimelineSchedule: TimelineSchedule {
     }
 }
 
+@MainActor
+private enum ScanRelativeTime {
+    private static let formatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.dateTimeStyle = .named
+        return formatter
+    }()
+
+    static func label(lastScan: Date?, now: Date) -> String {
+        guard let lastScan else {
+            return L10n.tr("尚未扫描", "Not Scanned Yet")
+        }
+        if now.timeIntervalSince(lastScan) < 60 {
+            return L10n.tr("上次扫描 刚刚", "Scanned just now")
+        }
+        formatter.locale = Locale(identifier: L10n.isEnglish ? "en_US" : "zh-Hans")
+        return L10n.tr("扫描 ", "Scanned ") + formatter.localizedString(for: lastScan, relativeTo: now)
+    }
+}
+
+@MainActor
+private final class NavigationMotionBox {
+    var movesForward = true
+}
+
 private struct PanelSlideFadeModifier: ViewModifier {
     let progress: CGFloat
     let isInsertion: Bool
-    @Environment(\.navigationMovesForward) private var movesForward
+    let motion: NavigationMotionBox
+    let dark: Bool
 
     func body(content: Content) -> some View {
-        let travel: CGFloat = isInsertion ? (movesForward ? 26 : -26) : (movesForward ? -14 : 14)
-        let opacity: Double = isInsertion ? Double(progress) : Double(0.35 + 0.65 * progress)
+        // Push: incoming child is on top (slides +28 -> 0, fades 0 -> 1); outgoing parent recedes (-14, subtle scrim).
+        // Pop:  outgoing child is on top (slides 0 -> +28, fades 1 -> 0 cleanly); incoming parent settles (-14 -> 0, solid).
+        let isTopLayer = (isInsertion == motion.movesForward)
+        let travel: CGFloat = isTopLayer ? 28 : -14
+        let opacity: Double = isTopLayer ? Double(progress) : 1
+        let scrimOpacity: Double = isTopLayer ? 0 : Double(1 - progress) * (dark ? 0.18 : 0.07)
         content
+            .overlay {
+                if scrimOpacity > 0.001 {
+                    Color.black.opacity(scrimOpacity).allowsHitTesting(false)
+                }
+            }
             .compositingGroup()
             .opacity(opacity)
             .offset(x: (1 - progress) * travel)
