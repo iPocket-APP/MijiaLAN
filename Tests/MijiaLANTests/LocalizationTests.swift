@@ -61,6 +61,9 @@ struct LocalizationTests {
         let config = LocalHomeConfig(skipped: english.skipped)
         L10n.$overrideLanguage.withValue(.en) {
             #expect(CapabilityNames.importReason(reason) == "Bluetooth devices cannot be reached with the LAN protocol.")
+            #expect(!hasChinese(CapabilityNames.importReason("蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）")))
+            #expect(!hasChinese(CapabilityNames.importReason("红外虚拟设备（需通过红外遥控器，不支持局域网直连）")))
+            #expect(!hasChinese(CapabilityNames.importReason("虚拟设备组（不支持局域网直连）")))
             #expect(!hasChinese(CapabilityNames.limitation("规格存在，尚无经过确认的旧 miIO 映射")))
         }
         L10n.$overrideLanguage.withValue(.zhHans) {

@@ -10,6 +10,7 @@ public enum CapabilityNames {
         if name == "on" { return serviceNames[service] ?? L10n.tr("电源", "Power") }
         if name == "temperature", ["switch", "on-off-count"].contains(service) { return L10n.tr("设备温度", "Device Temperature") }
         if name == "mode", service == "indicator-light" { return L10n.tr("指示灯勿扰模式", "Indicator Do Not Disturb") }
+        if name == "speed-level", service == "curtain" { return L10n.tr("开合速度", "Opening Speed") }
         if ["power", "power-ext", "protect-time", "duration", "start-time", "end-time"].contains(name), let prefix = serviceNames[service] {
             let suffix = ["power": L10n.tr("功率阈值", "Power Threshold"), "power-ext": L10n.tr("功率阈值", "Power Threshold"), "protect-time": L10n.tr("保护时长", "Protection Duration"), "duration": L10n.tr("时长", "Duration"), "start-time": L10n.tr("开始时间", "Start Time"), "end-time": L10n.tr("结束时间", "End Time")][name]!
             return L10n.isEnglish ? prefix + " " + suffix : prefix + suffix
@@ -200,6 +201,12 @@ public enum CapabilityNames {
         switch reason {
         case "蓝牙设备，局域网协议够不到":
             L10n.tr("蓝牙设备，局域网协议够不到", "Bluetooth devices cannot be reached with the LAN protocol.")
+        case "蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）":
+            L10n.tr("蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）", "Bluetooth Mesh device (requires a gateway; direct LAN protocol is not supported).")
+        case "红外虚拟设备（需通过红外遥控器，不支持局域网直连）":
+            L10n.tr("红外虚拟设备（需通过红外遥控器，不支持局域网直连）", "Virtual infrared device (requires an IR blaster; direct LAN control is not supported).")
+        case "虚拟设备组（不支持局域网直连）":
+            L10n.tr("虚拟设备组（不支持局域网直连）", "Virtual device group (direct LAN control is not supported).")
         case "云端灯组":
             L10n.tr("云端灯组", "Cloud-based light group.")
         case "网关子设备（Zigbee / 蓝牙 Mesh）":

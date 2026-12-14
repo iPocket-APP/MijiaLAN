@@ -118,6 +118,56 @@ struct CapabilityNamingTests {
         #expect(zh["p:5:4"] == "音频编号")
     }
 
+    @Test("Empty or whitespace spec descriptions fall back to short names and curtain speed-level is not translated as fan speed")
+    func emptyDescriptionFallbackAndCurtainSpeed() throws {
+        let curtainSpec = #"""
+        {"type": "urn:miot-spec-v2:device:curtain:0000A00C:test-ct09:1:0000D031", "services": [
+          {"iid": 1, "type": "urn:miot-spec-v2:service:device-information:00007801:test-ct09:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:manufacturer:00000001:test-ct09:1", "format": "string", "access": ["read"], "gatt-access": []}
+          ]},
+          {"iid": 2, "type": "urn:miot-spec-v2:service:curtain:0000780D:test-ct09:1", "description": "Curtain", "properties": [
+            {"iid": 7, "type": "urn:miot-spec-v2:property:speed-level:00000023:test-ct09:1", "description": "Speed Level", "format": "uint8",
+             "access": ["read", "write", "notify"], "gatt-access": ["read", "write", "notify"],
+             "value-list": [{"value": 0, "description": ""}, {"value": 1, "description": "Medium"}]}
+          ]},
+          {"iid": 3, "type": "urn:test-spec:service:remoter:00007801:test-ct09:1", "description": "", "properties": [
+            {"iid": 1, "type": "urn:test-spec:property:remoter-a:00000001:test-ct09:1", "description": "", "format": "uint8",
+             "access": ["read", "notify"], "gatt-access": ["read", "notify"]},
+            {"iid": 2, "type": "urn:test-spec:property:remoter-b:00000002:test-ct09:1", "description": "  \t ", "comment": "null", "format": "uint8",
+             "access": ["read", "notify"], "gatt-access": ["read", "notify"]}
+          ], "actions": [
+            {"iid": 1, "type": "urn:test-spec:action:reset-remoter:00002801:test-ct09:1", "description": "", "in": [], "out": []}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(curtainSpec.utf8))
+        #expect(schema.isBluetoothGattOnly)
+        for language in [AppLanguage.zhHans, .en] {
+            let caps = L10n.$overrideLanguage.withValue(language) {
+                DeviceCapabilityCatalog.capabilities(schema: schema, model: "test.curtain.ct09")
+            }
+            let byID = Dictionary(uniqueKeysWithValues: caps.map { ($0.id, $0) })
+            #expect(byID["p:2:7"]?.title == (language == .zhHans ? "开合速度" : "Opening Speed"))
+            #expect(byID["p:2:7"]?.options.first?.title == "0")
+            #expect(byID["p:3:1"]?.title == "remoter-a")
+            #expect(byID["p:3:2"]?.title == "remoter-b")
+            #expect(byID["a:3:1"]?.title == "reset-remoter")
+            #expect(caps.allSatisfy { !$0.title.isEmpty })
+        }
+
+        // Fan speed-level (including dmaker's custom service) remains Fan Speed / 风速.
+        let fanSchema = try #require(DeviceSchema.bundled(model: "dmaker.fan.p28"))
+        #expect(!fanSchema.isBluetoothGattOnly)
+        let zhFanSpeed = L10n.$overrideLanguage.withValue(.zhHans) {
+            DeviceCapabilityCatalog.capabilities(schema: fanSchema, model: "dmaker.fan.p28").first { $0.id == "p:8:1" }?.title
+        }
+        let enFanSpeed = L10n.$overrideLanguage.withValue(.en) {
+            DeviceCapabilityCatalog.capabilities(schema: fanSchema, model: "dmaker.fan.p28").first { $0.id == "p:8:1" }?.title
+        }
+        #expect(zhFanSpeed == "风速")
+        #expect(enFanSpeed == "Fan Speed")
+    }
+
     private func capabilities() throws -> [DeviceCapability] {
         let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(Self.spec.utf8))
         return DeviceCapabilityCatalog.capabilities(schema: schema, model: "test.switch.naming")

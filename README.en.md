@@ -1,12 +1,37 @@
 # MijiaLAN
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: macOS 12+](https://img.shields.io/badge/macOS-12%2B%20Universal-black)](https://github.com/iPocket-APP/MijiaLAN/releases/latest)
+[![Swift 6](https://img.shields.io/badge/Swift-6-F05138.svg)](Package.swift)
+[![Latest Release](https://img.shields.io/github/v/release/iPocket-APP/MijiaLAN)](https://github.com/iPocket-APP/MijiaLAN/releases/latest)
+
 [简体中文](README.md) · **English**
 
-Control Mijia Wi-Fi devices from your Mac menu bar and bring them into Apple Home over your local network.
+Local-first, cloud-free **miIO / MIoT LAN protocol library, HomeKit (HAP-IP) bridge, CLI, and native macOS menu bar app** in Swift 6 for controlling Xiaomi / Mijia Wi-Fi smart home devices.
 
-[Download](https://github.com/iPocket-APP/MijiaLAN/releases/latest) · [Setup](#setup) · [Device support](#device-support) · [FAQ](#faq) · [Privacy](#privacy) · [Development](#development)
+[Download](https://github.com/iPocket-APP/MijiaLAN/releases/latest) · [Architecture](#architecture) · [Setup](#setup) · [Device support](#device-support) · [FAQ](#faq) · [Privacy](#privacy) · [Development](#development)
 
-MijiaLAN talks to devices directly on your LAN using miIO / MIoT. You import credentials once: scan a QR code with Xiaomi Home to fetch them from Xiaomi, or enter a token you already have. Daily control then stays on the LAN. Your Mac also acts as a HomeKit bridge, so iPhone, Apple Watch, HomePod and Siri can control the same devices.
+MijiaLAN talks to devices directly on your LAN over encrypted UDP `54321` (miIO / MIoT) with zero runtime cloud dependency. Credentials are imported once—via Xiaomi Home QR login or manual token entry—and stored locally in macOS Keychain. Your Mac also runs an in-process HomeKit (HAP-IP) bridge, so iPhone, Apple Watch, HomePod and Siri can control the same devices locally.
+
+## Architecture
+
+- [`MijiaLAN`](Sources/MijiaLAN) — UDP miIO transport, AES-128-CBC packet codec, LAN broadcast discovery, schema-driven MIoT capability catalog, legacy miIO mapping tables, and the shared `DeviceController` state machine.
+- [`MijiaHomeKitBridge`](Sources/MijiaHomeKitBridge) — Spec-to-HAP accessory mapper, persistent AID/IID allocator, and Bonjour / HAP-IP bridge server.
+- [`MijiaLANApp`](Sources/MijiaLANApp) & [`mijia-lan`](Sources/mijia-lan) — Native SwiftUI / AppKit menu bar client and command-line control & diagnostics tool.
+
+```mermaid
+flowchart LR
+  Devices["Xiaomi / Mijia Wi-Fi Devices (UDP 54321)"]
+  Core["MijiaLAN (miIO / MIoT · Discovery · DeviceController)"]
+  Bridge["MijiaHomeKitBridge (HAP-IP · Bonjour)"]
+  UI["MijiaLANApp & mijia-lan CLI"]
+  Home["Apple Home / Siri"]
+
+  Devices <--> Core
+  Core <--> UI
+  Core <--> Bridge
+  Bridge <--> Home
+```
 
 ## Features
 
@@ -67,9 +92,9 @@ Built-in models:
 | Air fryer | `careli.fryer.maf07c` |
 | Rice cooker | `chunmi.cooker.cmwy3` |
 
-How generated controls appear in Apple Home: lights, fans and air purifiers use their native services. Humidifiers, dehumidifiers, heaters, air conditioners and curtains use native services too, and robot vacuums appear as a switch; these six follow [homebridge-miot](https://github.com/merdok/homebridge-miot). Other devices with a power switch appear as outlets, and readings such as temperature and humidity appear as sensors. The Mac panel builds switches, choices, numbers and readings from the specification. Properties without a clear parameter definition are not written, and services such as device information and self-check are hidden.
+How generated controls appear in Apple Home: lights, fans, air purifiers and wall switches use their native services. Humidifiers, dehumidifiers, heaters, air conditioners and curtains use native services too, and robot vacuums appear as a switch; these six follow [homebridge-miot](https://github.com/merdok/homebridge-miot). Other devices with a power switch appear as outlets, and readings such as temperature and humidity appear as sensors. Categories unsupported by bridged HAP accessories—such as smart speakers, televisions and set-top boxes—are automatically excluded from Home. The Mac panel builds switches, choices, numbers and readings from the specification. Properties without a clear parameter definition are not written, and services such as device information and self-check are hidden.
 
-**Not supported yet**: Bluetooth devices, Zigbee / Bluetooth Mesh gateway subdevices, cloud light groups, and older miIO models that report state through commands rather than properties. The exceptions are the Mi Robot Vacuum (`rockrobo.vacuum.v1`) and Roborock `roborock.vacuum.c1`, `e2` and `s5`, which are controlled through `get_status` and `app_start` / `app_stop` / `app_charge`; this project has not verified that mapping on hardware.
+**Not supported yet**: Bluetooth devices, Zigbee / Bluetooth Mesh gateway subdevices, virtual IR remotes, cloud light groups and virtual device groups (automatically skipped with explanations during cloud import), and older miIO models that report state through commands rather than properties. The exceptions are the Mi Robot Vacuum (`rockrobo.vacuum.v1`) and Roborock `roborock.vacuum.c1`, `e2` and `s5`, which are controlled through `get_status` and `app_start` / `app_stop` / `app_charge`; this project has not verified that mapping on hardware.
 
 **Verification limits**: specifications, protocol mappings and automated tests do not establish hardware acceptance for every firmware, and this project has not verified the last two levels on hardware. A property marked writable in a specification may still be rejected over the LAN by some firmware.
 
@@ -100,9 +125,9 @@ IP changes are picked up automatically. Reconfiguring a device's Wi-Fi may chang
 
 ## Privacy
 
-MijiaLAN has no project operated cloud backend, advertising or analytics SDK. Importing from Xiaomi Home connects to Xiaomi services. When a configured device needs a specification, the app fetches it from `miot-spec.org` after import, on launch or during retries. Device control uses UDP 54321, and Apple Home accesses the LAN HAP bridge.
+MijiaLAN has no background telemetry, advertising or analytics SDK, and operates no cloud relay for device control. Importing from Xiaomi Home connects to Xiaomi services; when a configured device needs a specification, the app fetches it from `miot-spec.org` after import, on launch or during retries. Device control uses local UDP 54321, and Apple Home accesses the LAN HAP bridge. Only when you explicitly click send in **Report an Issue** or **Settings → Diagnostics** does the app post a single auto-redacted, privacy-minimized technical metadata snapshot to `diagnostics.ipocket.xyz` over a cookie-free session (never custom device/room names, live readings, tokens, IPs or pairing keys).
 
-Source tokens and preview data are fixtures. Real device registries, Keychain data, pairing codes, diagnostic output and local screenshots are excluded from publication. Diagnostic exports omit tokens and pairing keys but can still contain device names, IDs, readings and timestamps. Review them before sharing.
+Source tokens and preview data are fixtures. Real device registries, Keychain data, pairing codes, diagnostic output and local screenshots are excluded from publication. Locally exported diagnostic files omit tokens and pairing keys but can still contain device names, IDs, readings and timestamps; review them before sharing.
 
 See the [privacy notes](PRIVACY.en.md) for data flows, CLI precautions and the publication audit scope.
 
@@ -170,7 +195,9 @@ The script parses the upstream file without running it and writes `Sources/Mijia
 | `Sources/MijiaHomeKitBridge` | HomeKit mapping, bridge and pairing state |
 | `Sources/MijiaLANApp` | SwiftUI / AppKit menu bar interface |
 | `Sources/mijia-lan` | Command line tool |
+| `Packages/MijiaSupport` | Shared concurrency primitives (`LockedState`, `MonotonicClock`) |
 | `Tests` | Protocol, capability, security boundary, HomeKit and localization tests |
+| `server/diagnostics` | Optional user-triggered diagnostics ingestion service (Cloudflare Worker, redacted technical metadata only) |
 | `Vendor/MenuBarMijia` | Locally maintained MijiaCore sources, resources, tests and original MIT license |
 | `Vendor/hap-swift` | HAP implementation and local fixes, under its original license |
 | `Vendor/hass-xiaomi-miot` | Upstream license and conversion notes for the mapping tables |

@@ -57,6 +57,36 @@ public enum CloudTokenImport {
         return CloudImportResult(devices: [], skipped: [], region: session.region)
     }
 
+    /// Reasons that identify a protocol or virtual device that can never speak direct LAN miIO,
+    /// distinct from a Wi-Fi device that is merely offline or missing a token right now.
+    public static let unsupportedLANReasons: Set<String> = [
+        "蓝牙设备，局域网协议够不到",
+        "蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）",
+        "红外虚拟设备（需通过红外遥控器，不支持局域网直连）",
+        "虚拟设备组（不支持局域网直连）",
+        "云端灯组",
+        "网关子设备（Zigbee / 蓝牙 Mesh）",
+    ]
+
+    public static func isUnsupportedLANReason(_ reason: String) -> Bool {
+        unsupportedLANReasons.contains(reason)
+    }
+
+    /// Maps a persisted human-readable skip reason to a stable zero-privacy enum token for diagnostic aggregation.
+    public static func diagnosticReasonCode(for reason: String) -> String {
+        switch reason {
+        case "蓝牙设备，局域网协议够不到": "bluetooth"
+        case "蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）": "bluetoothMesh"
+        case "红外虚拟设备（需通过红外遥控器，不支持局域网直连）": "infraredVirtual"
+        case "虚拟设备组（不支持局域网直连）": "virtualGroup"
+        case "云端灯组": "cloudGroup"
+        case "网关子设备（Zigbee / 蓝牙 Mesh）": "gatewaySubdevice"
+        case "云端没有给出局域网 token": "missingToken"
+        case "云端没有局域网 IP（设备可能离线）": "missingLocalIP"
+        default: "other"
+        }
+    }
+
     public static func parse(_ result: JSONValue, rooms: [MiRoom], region: String) -> CloudImportResult {
         var roomByDid: [String: String] = [:]
         for room in rooms where !room.name.isEmpty {
@@ -70,13 +100,20 @@ public enum CloudTokenImport {
             let token = item["token"]?.stringValue ?? ""
             let host = item["localip"]?.stringValue ?? ""
             let parent = item["parent_id"]?.idString ?? ""
+            let pid = item["pid"]?.idString.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
 
             let reason: String?
-            if did.hasPrefix("blt.") {
+            if did.hasPrefix("blt.") || pid == 6 {
                 reason = "蓝牙设备，局域网协议够不到"
             } else if did.hasPrefix("group.") {
                 reason = "云端灯组"
-            } else if !parent.isEmpty {
+            } else if pid == 16 {
+                reason = "蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）"
+            } else if pid == 15 {
+                reason = "红外虚拟设备（需通过红外遥控器，不支持局域网直连）"
+            } else if pid == 17 {
+                reason = "虚拟设备组（不支持局域网直连）"
+            } else if !parent.isEmpty || pid == 3 {
                 reason = "网关子设备（Zigbee / 蓝牙 Mesh）"
             } else if !MiioToken.isValid(token) {
                 reason = "云端没有给出局域网 token"
@@ -94,7 +131,9 @@ public enum CloudTokenImport {
                 token: token.lowercased(),
                 mac: item["mac"]?.stringValue,
                 specType: item["spec_type"]?.stringValue,
-                roomName: roomByDid[did]
+                roomName: roomByDid[did],
+                cloudPid: pid,
+                addedVia: "cloud"
             ))
         }
         return CloudImportResult(devices: devices, skipped: skipped, region: region)
@@ -133,7 +172,8 @@ public enum ManualDeviceProbe {
             host: host,
             token: MiioToken.hex(tokenData),
             mac: info.mac,
-            specType: spec?.type
+            specType: spec?.type,
+            addedVia: "manual"
         )
     }
 }

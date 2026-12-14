@@ -472,6 +472,236 @@ struct DiagnosticReportTests {
         let badRow = try #require(readings.first { $0["id"] as? String == "p:5:33" })
         #expect(badRow["validationReason"] as? String == "aboveMaximum")
     }
+
+    @Test("Previously imported all-GATT Bluetooth Mesh devices show an explicit UI issue and emit bluetoothMeshUnsupported in diagnostics")
+    func bluetoothMeshDiagnosticsAndConnectionIssue() throws {
+        let meshSpec = #"""
+        {"type": "urn:miot-spec-v2:device:switch:0000A003:scc-bln24:1:0000D010", "services": [
+          {"iid": 1, "type": "urn:miot-spec-v2:service:device-information:00007801:scc-bln24:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:manufacturer:00000001:scc-bln24:1", "format": "string", "access": ["read"], "gatt-access": []}
+          ]},
+          {"iid": 2, "type": "urn:miot-spec-v2:service:switch:0000780C:scc-bln24:1", "description": "First Switch Service", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:scc-bln24:1", "format": "bool",
+             "access": ["read", "write", "notify"], "gatt-access": ["read", "write", "notify"]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(meshSpec.utf8))
+        let device = LocalDevice(did: "8801", name: "四键开关", model: "scc.switch.bln24",
+                                 host: "192.0.2.88", token: String(repeating: "a", count: 32), specType: schema.type)
+        var snapshot = DeviceSnapshot(
+            device: device, schema: schema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: device.model),
+            health: LANDeviceHealth(state: .offline, lastError: "timeout")
+        )
+        #expect(snapshot.isUnsupportedBluetoothMesh)
+
+        let zhIssue = L10n.$overrideLanguage.withValue(.zhHans) { ConnectionIssue(snapshot: snapshot) }
+        #expect(zhIssue.title == "蓝牙 Mesh")
+        #expect(zhIssue.needsAttention)
+        #expect(zhIssue.message.contains("蓝牙网关"))
+
+        let enIssue = L10n.$overrideLanguage.withValue(.en) { ConnectionIssue(snapshot: snapshot) }
+        #expect(enIssue.title == "Bluetooth Mesh")
+        #expect(enIssue.needsAttention)
+
+        let localData = try #require(DiagnosticReport.json(
+            snapshots: [snapshot], retryStates: [:], hidden: [], failures: [],
+            bridge: .init(status: "running", paired: true, accessories: 1, keepsMacAwake: true),
+            revisions: (structure: 1, values: 1)
+        ))
+        let localJson = try #require(JSONSerialization.jsonObject(with: localData) as? [String: Any])
+        let localFindings = try #require(localJson["findings"] as? [[String: Any]])
+        #expect(localFindings.contains { $0["kind"] as? String == "bluetoothMeshUnsupported" && $0["did"] as? String == "8801" })
+        let localRow = try #require((localJson["devices"] as? [[String: Any]])?.first)
+        #expect(localRow["bluetoothGattOnly"] as? Bool == true)
+
+        let uploadData = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [snapshot], retryStates: [:], hidden: [], failures: [],
+            bridge: .init(status: "running", paired: true, accessories: 1, keepsMacAwake: true)
+        ))
+        let uploadJson = try #require(JSONSerialization.jsonObject(with: uploadData) as? [String: Any])
+        let uploadFindings = try #require(uploadJson["findings"] as? [String])
+        #expect(uploadFindings.contains("bluetoothMeshUnsupported"))
+        let uploadRow = try #require((uploadJson["devices"] as? [[String: Any]])?.first)
+        #expect(uploadRow["bluetoothGattOnly"] == nil)
+
+        // If a device actually comes online over LAN, is still probing (.unknown), replied with tokenRejected,
+        // or was added via manual LAN handshake / explicit Wi-Fi pid, it is never misclassified as Bluetooth Mesh.
+        snapshot.health = LANDeviceHealth(state: .online, lastSeen: Date())
+        #expect(!snapshot.isUnsupportedBluetoothMesh)
+
+        snapshot.health = LANDeviceHealth(state: .unknown)
+        #expect(!snapshot.isUnsupportedBluetoothMesh)
+
+        snapshot.health = LANDeviceHealth(state: .tokenRejected, lastError: "checksum")
+        #expect(!snapshot.isUnsupportedBluetoothMesh)
+
+        var manualMeshLike = snapshot
+        manualMeshLike.health = LANDeviceHealth(state: .offline, lastError: "timeout")
+        manualMeshLike.device.addedVia = "manual"
+        #expect(!manualMeshLike.isUnsupportedBluetoothMesh)
+
+        var comboWifi = snapshot
+        comboWifi.health = LANDeviceHealth(state: .offline, lastError: "timeout")
+        comboWifi.device.cloudPid = 8
+        #expect(!comboWifi.isUnsupportedBluetoothMesh)
+    }
+
+    @Test("Upload payload folds unread offline slots and -70402 noise, emits zero-privacy subnet/VPN/protocol/skipped summaries, and supports up to 256 KiB")
+    func zeroPrivacyNetworkProtocolFoldingAnd256KiBLimit() async throws {
+        #expect(DiagnosticReport.maxUploadBytes == 256 * 1024)
+
+        let fanSchema = try #require(DeviceSchema.bundled(model: "dmaker.fan.p28"))
+        let token = "00112233445566778899aabbccddeeff"
+        let offlineCrossSubnet = LocalDevice(
+            did: "550011", name: "次卧风扇", model: "dmaker.fan.p28",
+            host: "10.0.99.25", token: token, specType: fanSchema.type,
+            cloudPid: 8, addedVia: "cloud"
+        )
+        let offlineDupHost = LocalDevice(
+            did: "550012", name: "书房无规格插座", model: "cuco.plug.v3",
+            host: "192.168.31.88", token: token, cloudPid: 0, addedVia: "manual"
+        )
+        let onlineSameSubnet = LocalDevice(
+            did: "550013", name: "客厅风扇", model: "dmaker.fan.p28",
+            host: "192.168.31.88", token: token, specType: fanSchema.type,
+            cloudPid: 0, addedVia: "cloud"
+        )
+
+        let offlineSnapshot = DeviceSnapshot(
+            device: offlineCrossSubnet, schema: fanSchema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: fanSchema, model: offlineCrossSubnet.model),
+            health: LANDeviceHealth(state: .offline, lastError: "timeout")
+        )
+        var onlineSnapshot = DeviceSnapshot(
+            device: onlineSameSubnet, schema: fanSchema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: fanSchema, model: onlineSameSubnet.model),
+            health: LANDeviceHealth(state: .online, lastSeen: Date())
+        )
+        onlineSnapshot.readings["p:2:1"] = DeviceReading(value: .bool(true), code: 0)
+
+        let failures: [HomeKitBridgeController.ReadFailure] = [
+            // Offline device -70402 entries should fold into offlineReadFailureCount
+            .init(deviceID: "550011", service: "B7", characteristic: "B0", source: "p:2:1 active", status: -70402),
+            .init(deviceID: "550011", service: "49", characteristic: "25", source: "p:2:4 direct", status: -70402),
+            // Online device -70402 entry is a genuine warning and must stay expanded
+            .init(deviceID: "550013", service: "49", characteristic: "25", source: "p:2:5 direct", status: -70402),
+        ]
+
+        let skipped: [SkippedDevice] = [
+            .init(did: "7701", name: "私密主卧四键开关", model: "scc.switch.bln24", reason: "蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）"),
+            .init(did: "7702", name: "私密儿童房四键开关", model: "scc.switch.bln24", reason: "蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）"),
+            .init(did: "7703", name: "私密红外空调", model: "miir.aircondition.ir01", reason: "红外虚拟设备（需通过红外遥控器，不支持局域网直连）"),
+        ]
+
+        let interfaces: [DiagnosticReport.LocalIPv4Interface] = [
+            .init(
+                name: "en0",
+                address: try #require(DiagnosticReport.parseIPv4Address("192.168.31.10")),
+                netmask: try #require(DiagnosticReport.parseIPv4Address("255.255.255.0")),
+                isTunnel: false
+            ),
+            .init(
+                name: "utun4",
+                address: try #require(DiagnosticReport.parseIPv4Address("198.18.0.1")),
+                netmask: try #require(DiagnosticReport.parseIPv4Address("255.254.0.0")),
+                isTunnel: true
+            ),
+        ]
+
+        let data = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [offlineSnapshot, onlineSnapshot],
+            retryStates: [:],
+            hidden: [],
+            failures: failures,
+            bridge: .init(status: "running", paired: true, accessories: 2, keepsMacAwake: true),
+            withoutSpecs: [offlineDupHost],
+            skipped: skipped,
+            discovery: .init(at: Date(), outcome: "completed", respondingDevices: 4, matchingDeviceIDs: ["550013"], addressChangedDeviceIDs: []),
+            interfaces: interfaces
+        ))
+
+        let rawText = String(decoding: data, as: UTF8.self)
+        for secret in [
+            "192.168.31.10", "192.168.31.88", "10.0.99.25", "198.18.0.1",
+            "en0", "utun4", "私密主卧四键开关", "私密儿童房四键开关", "私密红外空调",
+            "550011", "550012", "550013", "7701", "7702", "7703",
+        ] {
+            #expect(!rawText.contains(secret), "Leaked private value: \(secret)")
+        }
+
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let net = try #require(json["network"] as? [String: Any])
+        #expect(net["ipv4Interfaces"] as? Int == 1)
+        #expect(net["utunActive"] as? Bool == true)
+        #expect(net["multipleDeviceSubnets"] as? Bool == true)
+        #expect(net["duplicateHostCount"] as? Int == 1)
+
+        let disc = try #require(json["lanDiscovery"] as? [String: Any])
+        #expect(disc["outcome"] as? String == "completed")
+        #expect(disc["respondingCount"] as? Int == 4)
+        #expect(disc["matchedCount"] as? Int == 1)
+
+        let topFindings = try #require(json["findings"] as? [String])
+        #expect(topFindings.contains("deviceOnDifferentSubnet"))
+        #expect(topFindings.contains("vpnTunnelActive"))
+
+        let skippedRows = try #require(json["skippedDevices"] as? [[String: Any]])
+        #expect(skippedRows.count == 2)
+        let meshSkip = try #require(skippedRows.first { $0["model"] as? String == "scc.switch.bln24" })
+        #expect(meshSkip["reason"] as? String == "bluetoothMesh")
+        #expect(meshSkip["count"] as? Int == 2)
+
+        let devices = try #require(json["devices"] as? [[String: Any]])
+        let offlineRow = try #require(devices.first { $0["health"] as? String == "offline" })
+        #expect((offlineRow["readings"] as? [[String: Any]])?.isEmpty == true)
+        #expect((offlineRow["readableCount"] as? Int ?? 0) > 5)
+        #expect(offlineRow["unreadCount"] as? Int == offlineRow["readableCount"] as? Int)
+        #expect(offlineRow["offlineReadFailureCount"] as? Int == 2)
+        #expect((offlineRow["homeKitReadFailures"] as? [[String: Any]])?.isEmpty == true)
+        #expect((offlineRow["lan"] as? [String: Any])?["subnetRelation"] as? String == "differentSubnet")
+        #expect((offlineRow["findings"] as? [String])?.contains("deviceOnDifferentSubnet") == true)
+        let proto = try #require(offlineRow["protocol"] as? [String: Any])
+        #expect(proto["specAccess"] as? String == "miot")
+        #expect(proto["cloudPid"] as? Int == 8)
+        #expect(proto["addedVia"] as? String == "cloud")
+
+        let onlineRow = try #require(devices.first { $0["health"] as? String == "online" })
+        #expect((onlineRow["homeKitReadFailures"] as? [[String: Any]])?.count == 1)
+        #expect(onlineRow["offlineReadFailureCount"] == nil)
+        #expect((onlineRow["lan"] as? [String: Any])?["subnetRelation"] as? String == "sameSubnet")
+
+        // Verify > 64 KiB payload succeeds locally while > 256 KiB throws payloadTooLarge
+        let endpoint = try #require(URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics?case=size256"))
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [StubDiagnosticsURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+        defer { session.finishTasksAndInvalidate() }
+        StubDiagnosticsURLProtocol.setHandler(for: endpoint) { _ in
+            let response = try #require(HTTPURLResponse(url: endpoint, statusCode: 201, httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
+            return (response, Data(#"{"code":"MJ-256K-TEST","expiresAt":"2027-01-12T00:00:00Z","retentionDays":30}"#.utf8))
+        }
+        defer { StubDiagnosticsURLProtocol.removeHandler(for: endpoint) }
+
+        let payload100K = Data(repeating: UInt8(ascii: " "), count: 100 * 1024)
+        let receipt = try await DiagnosticReport.sendUploadPayload(payload100K, to: endpoint, session: session)
+        #expect(receipt.code == "MJ-256K-TEST")
+
+        let payload260K = Data(repeating: UInt8(ascii: " "), count: 260 * 1024)
+        await #expect(throws: DiagnosticReport.UploadError.payloadTooLarge) {
+            _ = try await DiagnosticReport.sendUploadPayload(payload260K, to: endpoint, session: session)
+        }
+
+        // Category-specific feedback placeholders cover every category in both languages
+        for category in [nil] + DiagnosticReport.FeedbackCategory.allCases.map(Optional.some) {
+            let zh = L10n.$overrideLanguage.withValue(.zhHans) { ControlCenterFeedback.placeholder(for: category) }
+            let en = L10n.$overrideLanguage.withValue(.en) { ControlCenterFeedback.placeholder(for: category) }
+            #expect(!zh.isEmpty)
+            #expect(!en.isEmpty)
+            #expect(zh != en)
+        }
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

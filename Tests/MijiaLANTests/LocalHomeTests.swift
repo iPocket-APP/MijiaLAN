@@ -226,6 +226,49 @@ struct DeviceImportTests {
         #expect(result.skipped[3].reason.contains("token"))
     }
 
+    @Test("Cloud import filters non-LAN pids (BLE, BLE Mesh, IR, virtual group, Zigbee) while keeping Wi-Fi and combo devices")
+    func parseFiltersNonLANPids() {
+        let list: JSONValue = .object(["list": .array([
+            .object(["did": .string("1001"), "name": .string("Wi-Fi 灯"), "model": .string("yeelink.light.lamp4"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.10"), "pid": .string("0")]),
+            .object(["did": .string("1002"), "name": .string("双模插座"), "model": .string("cuco.plug.v3"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.11"), "pid": .number(8)]),
+            .object(["did": .string("1003"), "name": .string("有线网关"), "model": .string("xiaomi.gateway.hub1"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.12"), "pid": .string("12")]),
+            .object(["did": .string("1004"), "name": .string("双模新设备"), "model": .string("xiaomi.light.new1"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.13"), "pid": .number(23)]),
+            .object(["did": .string("2001"), "name": .string("蓝牙 Mesh 开关"), "model": .string("scc.switch.bln24"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.20"), "parent_id": .string(""), "pid": .string("16")]),
+            .object(["did": .number(2002), "name": .string("蓝牙 Mesh 窗帘"), "model": .string("scc.curtain.ct09"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.21"), "pid": .number(16)]),
+            .object(["did": .string("2003"), "name": .string("纯蓝牙设备"), "model": .string("vendor.ble.1"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.22"), "pid": .string("6")]),
+            .object(["did": .string("2004"), "name": .string("红外空调"), "model": .string("miir.aircondition.ir01"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.23"), "pid": .number(15)]),
+            .object(["did": .string("2005"), "name": .string("虚拟灯组"), "model": .string("xiaomi.group.light"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.24"), "pid": .string("17")]),
+            .object(["did": .string("2006"), "name": .string("Zigbee 开关"), "model": .string("lumi.switch.b2lacn02"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.25"), "pid": .number(3)]),
+        ])])
+        let result = CloudTokenImport.parse(list, rooms: [], region: "cn")
+        #expect(result.devices.map(\.did) == ["1001", "1002", "1003", "1004"])
+        #expect(result.devices.map(\.cloudPid) == [0, 8, 12, 23])
+        #expect(result.devices.allSatisfy { $0.addedVia == "cloud" })
+        #expect(result.skipped.map(\.did) == ["2001", "2002", "2003", "2004", "2005", "2006"])
+        #expect(result.skipped.map { CloudTokenImport.diagnosticReasonCode(for: $0.reason) } == [
+            "bluetoothMesh", "bluetoothMesh", "bluetooth", "infraredVirtual", "virtualGroup", "gatewaySubdevice",
+        ])
+        #expect(result.skipped[0].reason.contains("蓝牙 Mesh"))
+        #expect(result.skipped[1].reason.contains("蓝牙 Mesh"))
+        #expect(result.skipped[2].reason.contains("蓝牙"))
+        #expect(result.skipped[3].reason.contains("红外"))
+        #expect(result.skipped[4].reason.contains("虚拟设备组"))
+        #expect(result.skipped[5].reason.contains("网关"))
+        #expect(result.skipped.allSatisfy { CloudTokenImport.isUnsupportedLANReason($0.reason) })
+        #expect(!CloudTokenImport.isUnsupportedLANReason("云端没有局域网 IP（设备可能离线）"))
+        #expect(!CloudTokenImport.isUnsupportedLANReason("云端没有给出局域网 token"))
+    }
+
     @Test("An empty device list on one region moves on to the next")
     func regionFallback() async throws {
         let transport = StubCloudTransport { request in

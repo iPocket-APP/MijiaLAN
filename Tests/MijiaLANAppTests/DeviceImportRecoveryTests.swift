@@ -164,6 +164,33 @@ struct DeviceImportRecoveryTests {
         #expect(app.devices.snapshots[unknown.did]?.primaryPower != nil)
     }
 
+    @Test("Re-importing removes previously imported BLE Mesh devices while preserving temporarily offline Wi-Fi devices")
+    func reimportPrunesUnsupportedBluetoothMeshOnly() async throws {
+        let fixture = Fixture()
+        let meshDevice = LocalDevice(did: "9001", name: "四键开关", model: "scc.switch.bln24",
+                                     host: "192.0.2.20", token: oldDevice.token)
+        let offlineWifi = LocalDevice(did: "9002", name: "离线插座", model: "cuco.plug.v3",
+                                      host: "192.0.2.21", token: oldDevice.token)
+        let original = LocalHomeConfig(devices: [oldDevice, meshDevice, offlineWifi])
+        try #require(fixture.vault.set(original.encoded(), for: AppModel.configAccount))
+
+        let cloud = ImportTransport(devices: [
+            .object(["did": .string(oldDevice.did), "name": .string(oldDevice.name), "model": .string(oldDevice.model),
+                     "localip": .string(oldDevice.host), "token": .string(oldDevice.token), "pid": .string("0")]),
+            .object(["did": .string(meshDevice.did), "name": .string(meshDevice.name), "model": .string(meshDevice.model),
+                     "localip": .string(meshDevice.host), "token": .string(meshDevice.token), "pid": .string("16")]),
+            .object(["did": .string(offlineWifi.did), "name": .string(offlineWifi.name), "model": .string(offlineWifi.model),
+                     "localip": .string(""), "token": .string(offlineWifi.token), "pid": .string("0")]),
+        ])
+        let app = fixture.app(cloud: cloud)
+        defer { app.devices.shutdown() }
+        await app.startCloudImport().value
+
+        #expect(app.config.devices.map(\.did) == [oldDevice.did, offlineWifi.did])
+        #expect(app.config.skipped.map(\.did) == [meshDevice.did])
+        #expect(app.config.skipped.first?.reason.contains("蓝牙 Mesh") == true)
+    }
+
     private func waitForRetry(_ app: AppModel) async throws {
         for _ in 0..<500 where !app.retryingDeviceIDs.isEmpty { try await MonotonicClock.sleep(for: .milliseconds(5)) }
         try #require(app.retryingDeviceIDs.isEmpty)

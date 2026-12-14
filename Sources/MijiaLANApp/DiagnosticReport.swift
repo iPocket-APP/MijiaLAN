@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import MijiaSupport
 import Foundation
 import MijiaCore
@@ -96,8 +97,29 @@ enum DiagnosticReport {
         }
     }
 
+    struct LocalIPv4Interface: Equatable, Sendable {
+        var name: String
+        var address: UInt32
+        var netmask: UInt32
+        var isTunnel: Bool
+    }
+
+    enum SubnetRelation: String, Equatable, Sendable {
+        case sameSubnet
+        case differentSubnet
+        case noIPv4Interface
+    }
+
+    struct NetworkEnvironmentSummary: Equatable, Sendable {
+        var ipv4Interfaces: Int
+        var utunActive: Bool
+        var multipleDeviceSubnets: Bool
+        var duplicateHostCount: Int
+        var subnetByDeviceID: [String: SubnetRelation]
+    }
+
     nonisolated static let uploadSchemaVersion = 2
-    nonisolated static let maxUploadBytes = 64 * 1024
+    nonisolated static let maxUploadBytes = 256 * 1024
     nonisolated static let endpointEnvKey = "MIJIALAN_DIAGNOSTICS_ENDPOINT"
     nonisolated static let endpointInfoPlistKey = "MijiaLANDiagnosticsEndpoint"
     nonisolated static let defaultUploadEndpoint = URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics")!
@@ -182,7 +204,8 @@ enum DiagnosticReport {
                     home: Dictionary(uniqueKeysWithValues: snapshots.compactMap { s in model.bridge.publishedServices(for: s.id).map { (s.id, $0) } }),
                     excludedServices: model.bridge.excludedServices, pairing: pairing,
                     discovery: model.rediscoveryEvidence, exportDiscovery: exportDiscovery,
-                    configuredDevices: model.config.devices)
+                    configuredDevices: model.config.devices,
+                    interfaces: model.usesPreviewDevices ? nil : activeIPv4Interfaces())
     }
 
     static func json(snapshots: [DeviceSnapshot], retryStates: [String: ProbeRetryState], hidden: Set<String>,
@@ -194,10 +217,13 @@ enum DiagnosticReport {
                      pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
                      discovery: AppModel.RediscoveryEvidence? = nil,
                      exportDiscovery: AppModel.RediscoveryEvidence? = nil,
-                     configuredDevices: [LocalDevice] = []) -> Data? {
+                     configuredDevices: [LocalDevice] = [],
+                     interfaces: [LocalIPv4Interface]? = nil) -> Data? {
         let failuresByDevice = Dictionary(grouping: failures, by: \.deviceID)
         let exportMatches = exportDiscovery?.matchingDeviceIDs.map { Set($0) }
         let addressChanges = Set(exportDiscovery?.addressChangedDeviceIDs ?? [])
+        let allDevices = configuredDevices.isEmpty ? snapshots.map(\.device) : configuredDevices
+        let localNet = interfaces.map { evaluateNetworkEnvironment(devices: allDevices, interfaces: $0) }
         let rows: [[String: Any]] = snapshots.sorted { $0.id < $1.id }.map { s in
             var row: [String: Any] = [
                 "did": s.id, "model": s.device.model, "name": s.device.name, "health": String(describing: s.health.state),
@@ -221,6 +247,9 @@ enum DiagnosticReport {
             ]
             // The spec's public identifier, enough to reproduce the Home mapping for this model.
             row["specType"] = s.schema.type
+            if s.schema.isBluetoothGattOnly {
+                row["bluetoothGattOnly"] = true
+            }
             row["lastError"] = s.health.lastError
             row["lastSeen"] = s.health.lastSeen?.ISO8601Format()
             if let retry = retryStates[s.id] {
@@ -261,7 +290,8 @@ enum DiagnosticReport {
             "structureRevision": revisions.structure, "valuesRevision": revisions.values,
             "findings": (pairing.map { homeKitFindings($0, paired: bridge.paired) } ?? [])
                 + findings(snapshots: snapshots, failures: failuresByDevice, commands: commands, lan: lan, home: home,
-                           discoveryMatched: exportMatches, addressesChanged: addressChanges),
+                           discoveryMatched: exportMatches, addressesChanged: addressChanges,
+                           subnetByDeviceID: localNet?.subnetByDeviceID ?? [:]),
             "devices": rows,
             "configuredDevicesWithoutSnapshot": withoutSnapshot,
         ]
@@ -275,6 +305,8 @@ enum DiagnosticReport {
         model: AppModel,
         lan: [String: LANDeviceDiagnostics] = [:],
         pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
+        discovery: AppModel.RediscoveryEvidence? = nil,
+        interfaces: [LocalIPv4Interface]? = nil,
         feedback: Feedback? = nil
     ) -> Data? {
         let bridgeLabel: String = switch model.bridge.status {
@@ -293,21 +325,150 @@ enum DiagnosticReport {
         let omitted = Dictionary(uniqueKeysWithValues: model.bridge.serviceLimitWarnings.map {
             ($0.id, $0.omittedServiceCount)
         })
+        let activeInterfaces = interfaces ?? (model.usesPreviewDevices ? nil : activeIPv4Interfaces())
         return uploadJSON(
             snapshots: snapshots, retryStates: model.devices.retryStates,
             hidden: model.store.hiddenDeviceIds, failures: model.bridge.readFailures,
             bridge: Bridge(status: bridgeLabel, paired: model.bridge.isPaired,
                            accessories: model.bridge.exposedDeviceCount, keepsMacAwake: model.bridge.keepsMacAwake),
             withoutSpecs: missing,
+            skipped: model.config.skipped,
             commands: model.devices.commandLog,
             lan: lan,
             home: home,
             excludedServices: model.bridge.excludedServices,
             omittedServiceCounts: omitted,
             pairing: pairing,
-            discovery: model.rediscoveryEvidence,
+            discovery: discovery ?? model.rediscoveryEvidence,
+            interfaces: activeInterfaces,
             feedback: feedback
         )
+    }
+
+    nonisolated static func parseIPv4Address(_ host: String) -> UInt32? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var value: UInt32 = 0
+        for part in parts {
+            guard let octet = UInt8(part) else { return nil }
+            value = (value << 8) | UInt32(octet)
+        }
+        return value == 0 ? nil : value
+    }
+
+    nonisolated private static func isRoutableLocalIPv4(_ address: UInt32) -> Bool {
+        if address == 0 { return false }
+        // Exclude 127.0.0.0/8 loopback and 169.254.0.0/16 IPv4 link-local self-assigned addresses.
+        if (address & 0xFF00_0000) == 0x7F00_0000 { return false }
+        if (address & 0xFFFF_0000) == 0xA9FE_0000 { return false }
+        return true
+    }
+
+    /// Reads active local IPv4 interface masks in memory to compute zero-privacy subnet relationships.
+    /// Raw IP addresses and interface names are never serialized.
+    nonisolated static func activeIPv4Interfaces() -> [LocalIPv4Interface] {
+        var pointer: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&pointer) == 0, let first = pointer else { return [] }
+        defer { freeifaddrs(first) }
+
+        var result: [LocalIPv4Interface] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0,
+                  (flags & IFF_RUNNING) != 0,
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addrPtr = current.pointee.ifa_addr,
+                  addrPtr.pointee.sa_family == sa_family_t(AF_INET) else {
+                continue
+            }
+            let addrIn = addrPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let ip = UInt32(bigEndian: addrIn.sin_addr.s_addr)
+            guard isRoutableLocalIPv4(ip) else { continue }
+
+            let mask: UInt32
+            if let maskPtr = current.pointee.ifa_netmask, maskPtr.pointee.sa_family == sa_family_t(AF_INET) {
+                let maskIn = maskPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let rawMask = UInt32(bigEndian: maskIn.sin_addr.s_addr)
+                mask = rawMask == 0 ? 0xFFFF_FF00 : rawMask
+            } else {
+                mask = 0xFFFF_FF00
+            }
+
+            let name = String(cString: current.pointee.ifa_name)
+            let lower = name.lowercased()
+            let isTunnel = lower.hasPrefix("utun")
+                || lower.hasPrefix("ppp")
+                || lower.hasPrefix("ipsec")
+                || lower.hasPrefix("tun")
+                || lower.hasPrefix("tap")
+                || (flags & IFF_POINTOPOINT) != 0
+            result.append(LocalIPv4Interface(name: name, address: ip, netmask: mask, isTunnel: isTunnel))
+        }
+        return result
+    }
+
+    nonisolated static func evaluateNetworkEnvironment(
+        devices: [LocalDevice],
+        interfaces: [LocalIPv4Interface]
+    ) -> NetworkEnvironmentSummary {
+        let lanInterfaces = interfaces.filter { !$0.isTunnel }
+        let utunActive = interfaces.contains { $0.isTunnel }
+        var validHosts: [UInt32] = []
+        var subnetByDeviceID: [String: SubnetRelation] = [:]
+
+        for device in devices {
+            guard let ip = parseIPv4Address(device.host) else { continue }
+            validHosts.append(ip)
+            if lanInterfaces.isEmpty {
+                subnetByDeviceID[device.did] = .noIPv4Interface
+            } else if lanInterfaces.contains(where: { (ip & $0.netmask) == ($0.address & $0.netmask) }) {
+                subnetByDeviceID[device.did] = .sameSubnet
+            } else {
+                subnetByDeviceID[device.did] = .differentSubnet
+            }
+        }
+
+        let slash24Prefixes = Set(validHosts.map { $0 & 0xFFFF_FF00 })
+        let duplicateHostCount = max(0, validHosts.count - Set(validHosts).count)
+        return NetworkEnvironmentSummary(
+            ipv4Interfaces: Set(lanInterfaces.map(\.name)).count,
+            utunActive: utunActive,
+            multipleDeviceSubnets: slash24Prefixes.count > 1,
+            duplicateHostCount: duplicateHostCount,
+            subnetByDeviceID: subnetByDeviceID
+        )
+    }
+
+    nonisolated private static func isSafeModelToken(_ text: String) -> Bool {
+        guard !text.isEmpty, text.count <= 96 else { return false }
+        return text.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 48...57, 65...90, 97...122, 45, 46, 95: true
+            default: false
+            }
+        }
+    }
+
+    nonisolated private static func sanitizeModelIdentifier(_ raw: String) -> String {
+        let scrubbed = redactSensitiveText(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        var cleaned = ""
+        cleaned.reserveCapacity(min(96, scrubbed.count))
+        for scalar in scrubbed.unicodeScalars {
+            switch scalar.value {
+            case 48...57, 65...90, 97...122, 45, 46, 95:
+                cleaned.unicodeScalars.append(scalar)
+            default:
+                cleaned.append("_")
+            }
+            if cleaned.count >= 96 { break }
+        }
+        if cleaned.isEmpty || containsUnredactedSecret(cleaned) {
+            return "unknown_model"
+        }
+        return cleaned
     }
 
     nonisolated private static func sanitizeBridgeStatus(_ raw: String) -> String {
@@ -339,16 +500,15 @@ enum DiagnosticReport {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    private static let genericFindingKinds: Set<String> = ["deviceNotOnline", "homeReadFailures", "readFailures"]
+
     private static func uploadFindingCodes(
-        snapshots: [DeviceSnapshot],
-        failuresByDevice: [String: [HomeKitBridgeController.ReadFailure]],
-        commands: [String: [DeviceCommandRecord]],
-        lan: [String: LANDeviceDiagnostics],
-        home: [String: [HomeKitBridgeController.PublishedService]],
+        rawFindings: [[String: Any]],
         pairing: HomeKitBridgeController.PairingDiagnostics?,
         paired: Bool,
-        discoveryMatched: Set<String>?,
-        addressesChanged: Set<String>
+        networkSummary: NetworkEnvironmentSummary?,
+        hasOfflineOrMissingDevices: Bool,
+        hasAnyConfiguredDevices: Bool
     ) -> [String] {
         var codes: [String] = []
         var seen: Set<String> = []
@@ -372,12 +532,17 @@ enum DiagnosticReport {
             }
         }
 
-        let genericKinds: Set<String> = ["deviceNotOnline", "homeReadFailures", "readFailures"]
-        for item in findings(
-            snapshots: snapshots, failures: failuresByDevice, commands: commands, lan: lan, home: home,
-            discoveryMatched: discoveryMatched, addressesChanged: addressesChanged
-        ) {
-            guard let kind = item["kind"] as? String, !genericKinds.contains(kind) else { continue }
+        if let networkSummary {
+            if networkSummary.ipv4Interfaces == 0, hasAnyConfiguredDevices {
+                appendCode("noLocalIPv4Interface")
+            }
+            if networkSummary.utunActive, hasOfflineOrMissingDevices {
+                appendCode("vpnTunnelActive")
+            }
+        }
+
+        for item in rawFindings {
+            guard let kind = item["kind"] as? String, !genericFindingKinds.contains(kind) else { continue }
             appendCode(kind)
         }
         return Array(codes.prefix(32))
@@ -400,12 +565,18 @@ enum DiagnosticReport {
         }
     }
 
+    nonisolated private static func isUnreadBlankReading(_ reading: DeviceReading?) -> Bool {
+        guard let reading else { return true }
+        return reading.value == nil && reading.code == nil && reading.error == nil && reading.validation == nil
+    }
+
     /// Zero-privacy network upload payload: strips custom device/room names, live sensor/state values,
     /// activity timestamps, local port numbers, OS build/language fingerprints, and cloud device IDs (`did`).
     static func uploadJSON(
         snapshots: [DeviceSnapshot], retryStates: [String: ProbeRetryState], hidden: Set<String>,
         failures: [HomeKitBridgeController.ReadFailure], bridge: Bridge,
         withoutSpecs: [LocalDevice] = [],
+        skipped: [SkippedDevice] = [],
         commands: [String: [DeviceCommandRecord]] = [:],
         lan: [String: LANDeviceDiagnostics] = [:],
         home: [String: [HomeKitBridgeController.PublishedService]] = [:],
@@ -413,6 +584,7 @@ enum DiagnosticReport {
         omittedServiceCounts: [String: Int] = [:],
         pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
         discovery: AppModel.RediscoveryEvidence? = nil,
+        interfaces: [LocalIPv4Interface]? = nil,
         feedback: Feedback? = nil
     ) -> Data? {
         let sortedSnapshots = snapshots.sorted {
@@ -428,20 +600,51 @@ enum DiagnosticReport {
             nextOrdinal += 1
         }
 
+        let allConfiguredDevices = sortedSnapshots.map(\.device) + sortedMissing
+        let networkSummary = interfaces.map { evaluateNetworkEnvironment(devices: allConfiguredDevices, interfaces: $0) }
+
         let failuresByDevice = Dictionary(grouping: failures, by: \.deviceID)
         let discoveryMatches = discovery?.matchingDeviceIDs.map(Set.init)
         let addressChanges = Set(discovery?.addressChangedDeviceIDs ?? [])
+        let rawFindings = findings(
+            snapshots: sortedSnapshots, failures: failuresByDevice, commands: commands,
+            lan: lan, home: home, discoveryMatched: discoveryMatches, addressesChanged: addressChanges,
+            subnetByDeviceID: networkSummary?.subnetByDeviceID ?? [:]
+        )
+        let findingsByDid = Dictionary(grouping: rawFindings) { $0["did"] as? String ?? "" }
+
         let rows: [[String: Any]] = sortedSnapshots.map { s in
+            let readableCaps = s.capabilities.filter(\.readable)
+            let unreadCount = readableCaps.filter { isUnreadBlankReading(s.readings[$0.id]) }.count
+            // Offline devices often carry dozens of unread `valueKind: "none"` slots; fold blank slots while
+            // preserving any property that ever returned a value, error code, or validation failure.
+            let reportedCaps = s.isOnline
+                ? Array(readableCaps.prefix(120))
+                : Array(readableCaps.filter { !isUnreadBlankReading(s.readings[$0.id]) }.prefix(120))
+
+            let deviceFailures = failuresByDevice[s.id] ?? []
+            let reportedFailures: [HomeKitBridgeController.ReadFailure]
+            let foldedOfflineFailureCount: Int
+            if s.isOnline {
+                reportedFailures = Array(deviceFailures.prefix(60))
+                foldedOfflineFailureCount = 0
+            } else {
+                foldedOfflineFailureCount = deviceFailures.filter { $0.status == -70402 }.count
+                reportedFailures = Array(deviceFailures.filter { $0.status != -70402 }.prefix(60))
+            }
+
             var row: [String: Any] = [
                 "id": anonymousIDs[s.id] ?? "device-0",
-                "model": s.device.model,
+                "model": sanitizeModelIdentifier(s.device.model),
                 "health": redactSensitiveText(String(describing: s.health.state)),
                 "homeIncluded": !hidden.contains(s.id),
                 "homeKitSupported": CapabilityHomeKitMapper.mapsToHome(s),
-                "readings": s.capabilities.filter(\.readable).prefix(120).map { c -> [String: Any] in
+                "readableCount": min(1000, readableCaps.count),
+                "unreadCount": min(1000, unreadCount),
+                "readings": reportedCaps.map { c -> [String: Any] in
                     let reading = s.readings[c.id]
                     var entry: [String: Any] = [
-                        "id": c.id,
+                        "id": String(redactSensitiveText(c.id).prefix(64)),
                         "name": String(redactSensitiveText(c.title).prefix(128)),
                         "valueKind": readingValueKind(reading?.value),
                     ]
@@ -456,16 +659,46 @@ enum DiagnosticReport {
                     }
                     return entry
                 },
-                "homeKitReadFailures": (failuresByDevice[s.id] ?? []).prefix(60).map {
+                "homeKitReadFailures": reportedFailures.map {
                     [
-                        "service": $0.service,
-                        "characteristic": $0.characteristic,
+                        "service": String(redactSensitiveText($0.service).prefix(64)),
+                        "characteristic": String(redactSensitiveText($0.characteristic).prefix(64)),
                         "source": String(redactSensitiveText($0.source).prefix(128)),
                         "status": $0.status,
                     ]
                 },
             ]
-            row["specType"] = s.schema.type
+            if foldedOfflineFailureCount > 0 {
+                row["offlineReadFailureCount"] = min(1000, foldedOfflineFailureCount)
+            }
+            row["specType"] = String(redactSensitiveText(s.schema.type).prefix(200))
+
+            var protoDict: [String: Any] = [
+                "specAccess": s.schema.diagnosticSpecAccess(model: s.device.model),
+            ]
+            if let pid = s.device.cloudPid, (0...65535).contains(pid) {
+                protoDict["cloudPid"] = pid
+            }
+            if let via = s.device.addedVia, ["cloud", "manual"].contains(via) {
+                protoDict["addedVia"] = via
+            }
+            row["protocol"] = protoDict
+
+            var perDeviceSeen: Set<String> = []
+            let perDeviceFindings: [String] = (findingsByDid[s.id] ?? []).compactMap { item in
+                guard let kind = item["kind"] as? String,
+                      !genericFindingKinds.contains(kind),
+                      isSafeEnumToken(kind, allowColon: true),
+                      !containsUnredactedSecret(kind),
+                      perDeviceSeen.insert(kind).inserted else {
+                    return nil
+                }
+                return kind
+            }
+            if !perDeviceFindings.isEmpty {
+                row["findings"] = Array(perDeviceFindings.prefix(16))
+            }
+
             if let lastError = s.health.lastError {
                 row["lastError"] = String(redactSensitiveText(lastError).prefix(512))
             }
@@ -500,6 +733,9 @@ enum DiagnosticReport {
             }
             if let matched = discoveryMatches?.contains(s.id) {
                 lanDict["discoveryMatched"] = matched
+            }
+            if let relation = networkSummary?.subnetByDeviceID[s.id] {
+                lanDict["subnetRelation"] = relation.rawValue
             }
             if !lanDict.isEmpty {
                 row["lan"] = lanDict
@@ -567,9 +803,17 @@ enum DiagnosticReport {
             "devicesWithoutSpecs": sortedMissing.prefix(200).map { d -> [String: Any] in
                 var row: [String: Any] = [
                     "id": anonymousIDs[d.did] ?? "device-0",
-                    "model": d.model,
+                    "model": sanitizeModelIdentifier(d.model),
                 ]
-                row["specType"] = d.specType
+                if let rawSpec = d.specType {
+                    row["specType"] = String(redactSensitiveText(rawSpec).prefix(200))
+                }
+                if let pid = d.cloudPid, (0...65535).contains(pid) {
+                    row["cloudPid"] = pid
+                }
+                if let via = d.addedVia, ["cloud", "manual"].contains(via) {
+                    row["addedVia"] = via
+                }
                 if let matched = discoveryMatches?.contains(d.did) {
                     row["discoveryMatched"] = matched
                 }
@@ -577,13 +821,92 @@ enum DiagnosticReport {
                    isSafeEnumToken(probeKind) {
                     row["probeFailure"] = probeKind
                 }
+                if let relation = networkSummary?.subnetByDeviceID[d.did] {
+                    row["subnetRelation"] = relation.rawValue
+                }
                 return row
             },
         ]
+
+        if let networkSummary {
+            output["network"] = [
+                "ipv4Interfaces": min(64, max(0, networkSummary.ipv4Interfaces)),
+                "utunActive": networkSummary.utunActive,
+                "multipleDeviceSubnets": networkSummary.multipleDeviceSubnets,
+                "duplicateHostCount": min(500, max(0, networkSummary.duplicateHostCount)),
+            ]
+        }
+
+        if let discovery, ["completed", "failed", "preview"].contains(discovery.outcome) {
+            var discDict: [String: Any] = ["outcome": discovery.outcome]
+            if let responding = discovery.respondingDevices {
+                discDict["respondingCount"] = min(5000, max(0, responding))
+            }
+            if let matching = discovery.matchingDeviceIDs {
+                discDict["matchedCount"] = min(5000, matching.count)
+            }
+            if let changed = discovery.addressChangedDeviceIDs {
+                discDict["addressChangedCount"] = min(5000, changed.count)
+            }
+            if let failKind = discovery.failure?.kind.rawValue, isSafeEnumToken(failKind) {
+                discDict["failureKind"] = failKind
+            }
+            output["lanDiscovery"] = discDict
+        }
+
+        if let pairing {
+            let failedRequests = pairing.recentConnections.reduce(0) { acc, item in
+                acc + item.transport.requests.values.filter { req in
+                    req.sendError != nil || (req.status ?? 0) >= 400 || req.characteristicFailures != nil
+                }.count
+            }
+            var hkDict: [String: Any] = [
+                "recentTCPConnections": min(10_000, max(0, pairing.recentConnections.count)),
+                "failedRequests": min(10_000, max(0, failedRequests)),
+            ]
+            if let obs = pairing.localBonjourObservation {
+                hkDict["bonjourSelfVisible"] = (obs.browserState == "ready" && obs.matchingInstances > 0)
+            }
+            if let controllers = pairing.pairedControllerCount {
+                hkDict["controllerCount"] = min(200, max(0, controllers))
+            }
+            output["homeKit"] = hkDict
+        }
+
+        if !skipped.isEmpty {
+            struct SkippedKey: Hashable {
+                let model: String
+                let reason: String
+            }
+            var grouped: [SkippedKey: Int] = [:]
+            for entry in skipped {
+                let cleanModel = entry.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                let code = CloudTokenImport.diagnosticReasonCode(for: entry.reason)
+                guard isSafeModelToken(cleanModel), !containsUnredactedSecret(cleanModel), isSafeEnumToken(code) else {
+                    continue
+                }
+                grouped[SkippedKey(model: cleanModel, reason: code), default: 0] += 1
+            }
+            let skippedRows: [[String: Any]] = grouped.keys
+                .sorted { ($0.model, $0.reason) < ($1.model, $1.reason) }
+                .prefix(100)
+                .map { key in
+                    [
+                        "model": key.model,
+                        "reason": key.reason,
+                        "count": min(5000, max(1, grouped[key] ?? 1)),
+                    ]
+                }
+            if !skippedRows.isEmpty {
+                output["skippedDevices"] = skippedRows
+            }
+        }
+
+        let hasOfflineOrMissing = sortedSnapshots.contains { !$0.isOnline } || !sortedMissing.isEmpty
         let findingCodes = uploadFindingCodes(
-            snapshots: sortedSnapshots, failuresByDevice: failuresByDevice, commands: commands,
-            lan: lan, home: home, pairing: pairing, paired: bridge.paired,
-            discoveryMatched: discoveryMatches, addressesChanged: addressChanges
+            rawFindings: rawFindings, pairing: pairing, paired: bridge.paired,
+            networkSummary: networkSummary, hasOfflineOrMissingDevices: hasOfflineOrMissing,
+            hasAnyConfiguredDevices: !allConfiguredDevices.isEmpty
         )
         if !findingCodes.isEmpty {
             output["findings"] = findingCodes
@@ -633,7 +956,8 @@ enum DiagnosticReport {
         throw UploadError.insecureEndpoint
     }
 
-    /// Refreshes device readings once and posts the zero-privacy technical snapshot when the user clicks Send.
+    /// Refreshes device readings, samples live LAN discovery & Bonjour/HAP transport state concurrently,
+    /// and posts the zero-privacy technical snapshot when the user clicks Send.
     static func upload(
         model: AppModel,
         feedback: Feedback? = nil,
@@ -645,12 +969,33 @@ enum DiagnosticReport {
             return $0
         } ?? resolvedUploadEndpoint()
 
+        let hasConfiguredDevices = !model.usesPreviewDevices && !model.config.devices.isEmpty
+        let shouldProbeOffline = hasConfiguredDevices && (
+            feedback?.category == .offline
+                || model.config.devices.contains { model.devices.snapshots[$0.did]?.isOnline != true }
+        )
+        let shouldRunLiveDiscovery = hasConfiguredDevices && (shouldProbeOffline || model.rediscoveryEvidence == nil)
+        let shouldBrowseBonjour = !model.usesPreviewDevices
+            && (!model.bridge.isPaired || feedback?.category == .pairing)
+
+        async let livePairing = model.bridge.pairingDiagnostics(browseLocalBonjour: shouldBrowseBonjour)
+        async let liveDiscovery: AppModel.RediscoveryEvidence? = shouldRunLiveDiscovery
+            ? await model.diagnosticDiscovery()
+            : nil
         await model.devices.refreshForDiagnostics()
-        try? await MonotonicClock.sleep(for: .milliseconds(300))
-        let lan = await model.devices.lan.diagnostics(probeOffline: false)
-        let pairing: HomeKitBridgeController.PairingDiagnostics? =
-            (!model.bridge.isPaired || feedback?.category == .pairing) ? await model.bridge.pairingDiagnostics() : nil
-        guard let payload = uploadJSON(model: model, lan: lan, pairing: pairing, feedback: feedback) else {
+        if !model.usesPreviewDevices {
+            try? await MonotonicClock.sleep(for: .milliseconds(250))
+        }
+        let lan = await model.devices.lan.diagnostics(probeOffline: shouldProbeOffline)
+        let discovery = await liveDiscovery ?? model.rediscoveryEvidence
+        let pairing = await livePairing
+        guard let payload = uploadJSON(
+            model: model,
+            lan: lan,
+            pairing: pairing,
+            discovery: discovery,
+            feedback: feedback
+        ) else {
             throw UploadError.invalidPayload
         }
         return try await sendUploadPayload(payload, to: targetURL, session: session)
@@ -775,10 +1120,18 @@ enum DiagnosticReport {
     static func findings(snapshots: [DeviceSnapshot], failures: [String: [HomeKitBridgeController.ReadFailure]],
                          commands: [String: [DeviceCommandRecord]], lan: [String: LANDeviceDiagnostics],
                          home: [String: [HomeKitBridgeController.PublishedService]],
-                         discoveryMatched: Set<String>? = nil, addressesChanged: Set<String> = []) -> [[String: Any]] {
+                         discoveryMatched: Set<String>? = nil, addressesChanged: Set<String> = [],
+                         subnetByDeviceID: [String: SubnetRelation] = [:]) -> [[String: Any]] {
         var found: [[String: Any]] = []
         for s in snapshots.sorted(by: { $0.id < $1.id }) {
             let base: [String: Any] = ["did": s.id, "model": s.device.model]
+            if s.isUnsupportedBluetoothMesh {
+                found.append(base.merging(["kind": "bluetoothMeshUnsupported",
+                                           "specType": s.schema.type]) { $1 })
+            }
+            if !s.isOnline, subnetByDeviceID[s.id] == .differentSubnet {
+                found.append(base.merging(["kind": "deviceOnDifferentSubnet"]) { $1 })
+            }
             if s.health.state != .online {
                 var entry = base.merging(["kind": "deviceNotOnline", "health": String(describing: s.health.state),
                                           "detail": s.health.lastError ?? ""]) { $1 }

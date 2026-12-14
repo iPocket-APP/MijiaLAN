@@ -178,7 +178,7 @@ private struct OfflineDeviceTile: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let issue = ConnectionIssue(health: snapshot?.health)
+        let issue = ConnectionIssue(snapshot: snapshot)
         let displayName = DevicePresentation.name(device)
         let tileTitle = DevicePresentation.tileName(device)
         let room = device.roomName.flatMap { $0.isEmpty ? nil : $0 }
@@ -218,7 +218,7 @@ struct OfflineDeviceCard: View {
     var body: some View {
         let snapshot = devices.snapshots[device.did]
         let health = snapshot?.health ?? LANDeviceHealth()
-        let issue = ConnectionIssue(health: snapshot?.health)
+        let issue = ConnectionIssue(snapshot: snapshot)
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text(DevicePresentation.name(device)).font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary).lineLimit(2)

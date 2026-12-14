@@ -215,9 +215,80 @@ struct CategoryMappingTests {
 
     @Test("Each key of a wall switch has its own name in Home, and so does each key's mode")
     func wallSwitchNames() throws {
-        let names = try L10n.$overrideLanguage.withValue(.zhHans) { switchNames(try plan(try snapshot("xiaomi-2b2", model: "test.switch.2b2"))) }
-        #expect(Set(names) == ["左键模式·有线和无线开关", "左键模式·无线开关", "右键模式·有线和无线开关", "右键模式·无线开关", "防闪烁模式", "右键"])
+        let (plan, names) = try L10n.$overrideLanguage.withValue(.zhHans) {
+            let plan = try plan(try snapshot("xiaomi-2b2", model: "test.switch.2b2"))
+            return (plan, switchNames(plan))
+        }
+        let primary = try #require(plan.services.first { $0.isPrimary })
+        #expect(primary.type == .switch)
+        #expect(!plan.services.contains { $0.type == .outlet })
+        #expect(Set(names) == ["左键", "左键模式·有线和无线开关", "左键模式·无线开关", "右键模式·有线和无线开关", "右键模式·无线开关", "防闪烁模式", "右键"])
         #expect(Set(names).count == names.count)
+    }
+
+    @Test("A 4-gang wall switch maps as Switches and keeps all four physical keys ahead of per-key mode switches")
+    func fourGangWallSwitch() throws {
+        let spec = #"""
+        {"type": "urn:miot-spec-v2:device:switch:0000A003:test-bln24:1", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:switch:0000780C:test-bln24:1", "description": "First Switch Service", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:test-bln24:1", "format": "bool", "access": ["read", "write", "notify"]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:mode:00000008:test-bln24:1", "format": "uint8", "access": ["read", "write", "notify"],
+             "value-list": [{"value": 0, "description": "Wired And Wireless", "comment": "有线和无线开关"}, {"value": 1, "description": "Wireless", "comment": "无线开关"}]}
+          ]},
+          {"iid": 3, "type": "urn:miot-spec-v2:service:switch:0000780C:test-bln24:1", "description": "Second Switch Service", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:test-bln24:1", "format": "bool", "access": ["read", "write", "notify"]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:mode:00000008:test-bln24:1", "format": "uint8", "access": ["read", "write", "notify"],
+             "value-list": [{"value": 0, "description": "Wired And Wireless", "comment": "有线和无线开关"}, {"value": 1, "description": "Wireless", "comment": "无线开关"}]}
+          ]},
+          {"iid": 4, "type": "urn:miot-spec-v2:service:switch:0000780C:test-bln24:1", "description": "Third Switch Service", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:test-bln24:1", "format": "bool", "access": ["read", "write", "notify"]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:mode:00000008:test-bln24:1", "format": "uint8", "access": ["read", "write", "notify"],
+             "value-list": [{"value": 0, "description": "Wired And Wireless", "comment": "有线和无线开关"}, {"value": 1, "description": "Wireless", "comment": "无线开关"}]}
+          ]},
+          {"iid": 5, "type": "urn:miot-spec-v2:service:switch:0000780C:test-bln24:1", "description": "Fourth Switch Service", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:test-bln24:1", "format": "bool", "access": ["read", "write", "notify"]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:mode:00000008:test-bln24:1", "format": "uint8", "access": ["read", "write", "notify"],
+             "value-list": [{"value": 0, "description": "Wired And Wireless", "comment": "有线和无线开关"}, {"value": 1, "description": "Wireless", "comment": "无线开关"}]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(spec.utf8))
+        let (plan, names) = try L10n.$overrideLanguage.withValue(.zhHans) {
+            let s = DeviceSnapshot(device: LocalDevice(did: "9", name: "客厅四键开关", model: "test.switch.bln24", host: "test", token: ""),
+                                   schema: schema, capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "test.switch.bln24"))
+            let plan = try plan(s)
+            return (plan, switchNames(plan))
+        }
+        let primary = try #require(plan.services.first { $0.isPrimary })
+        #expect(primary.type == .switch)
+        #expect(!primary.characteristics.contains { $0.type == .outletInUse })
+        #expect(!plan.services.contains { $0.type == .outlet })
+        let directBindings = plan.bindings.values.compactMap { binding -> String? in
+            if case .property(let id, .direct) = binding { id } else { nil }
+        }
+        #expect(Set(directBindings) == ["p:2:1", "p:3:1", "p:4:1", "p:5:1"])
+        #expect(names.prefix(4) == ["一键", "二键", "三键", "四键"])
+    }
+
+    @Test("A single-gang wall switch maps as a primary Switch without overwriting the accessory name")
+    func singleGangWallSwitch() throws {
+        let spec = #"""
+        {"type": "urn:miot-spec-v2:device:switch:0000A003:test-single:1", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:switch:0000780C:test-single:1", "description": "Switch", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:test-single:1", "format": "bool", "access": ["read", "write", "notify"]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(spec.utf8))
+        let s = DeviceSnapshot(device: LocalDevice(did: "9", name: "玄关灯开关", model: "test.switch.single", host: "test", token: ""),
+                               schema: schema, capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "test.switch.single"))
+        let p = try plan(s)
+        let primary = try #require(p.services.first)
+        #expect(primary.isPrimary && primary.type == .switch)
+        #expect(primary.characteristics.map(\.type) == [.on])
+        let listed = CapabilityHomeKitMapper.services(snapshot: s, legacyDevice: nil, names: [:])
+        #expect(listed.first?.name == "玄关灯开关")
+        #expect(listed.first?.kind == .switch)
     }
 
     @Test("An airer's light is named for the light, and a repeated Pause option is one switch")
@@ -706,6 +777,35 @@ struct CategoryMappingTests {
                                schema: schema, capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "xiaomi.wifispeaker.lx06"))
         #expect(!CapabilityHomeKitMapper.mapsToHome(s))
         #expect(try plan(s).services.isEmpty)
+    }
+
+    @Test("Televisions and set-top boxes are excluded from Apple Home instead of publishing headless input switches",
+          arguments: ["television", "stb", "tv-box", "split-tv"])
+    func televisionExcludedFromHome(category: String) throws {
+        let spec = #"""
+        {"type": "urn:miot-spec-v2:device:\#(category):0000A010:xiaomi-v1:2", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:television:0000781B:xiaomi-v1:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:input-control:0000003E:xiaomi-v1:1", "format": "uint8",
+             "access": ["read", "write"], "value-list": [
+               {"value": 1, "description": "HDMI 1"}, {"value": 2, "description": "HDMI 2"}, {"value": 3, "description": "AV"}
+             ]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(spec.utf8))
+        let s = DeviceSnapshot(device: LocalDevice(did: "7", name: "客厅电视", model: "xiaomi.tv.v1", host: "test", token: ""),
+                               schema: schema, capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "xiaomi.tv.v1"))
+        #expect(!CapabilityHomeKitMapper.mapsToHome(s))
+        #expect(try plan(s).services.isEmpty)
+    }
+
+    @Test("Diagnostic binding source formatting omits Swift Optional(...) reflection wrappers and user-facing labels")
+    func cleanBindingSourceDescriptions() throws {
+        let curtainPlan = try plan(try snapshot("dooya-m2", model: "dooya.curtain.m2"))
+        let sources = curtainPlan.bindings.values.map(HomeKitBridgeController.source(of:))
+        #expect(sources.allSatisfy { !$0.contains("Optional(") })
+        #expect(sources.contains("p:2:4 position(opening: 2, closing: 0)"))
+        #expect(HomeKitBridgeController.source(of: .name("control:p:2:1", "主卧敏感名称")) == "name(control:p:2:1)")
     }
 
     private func snapshot(_ file: String, model: String) throws -> DeviceSnapshot {

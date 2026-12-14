@@ -13,11 +13,16 @@ public struct LocalDevice: Codable, Equatable, Sendable, Identifiable {
     /// The MIoT spec URN; stored so a restart never needs to look the model up online.
     public var specType: String?
     public var roomName: String?
+    /// Xiaomi cloud `pid` protocol/platform code (e.g. 0 Wi-Fi, 8 Wi-Fi+BLE, 16 BLE Mesh), when imported from cloud.
+    public var cloudPid: Int?
+    /// How this entry entered the configuration (`"cloud"` or `"manual"`).
+    public var addedVia: String?
 
     public var id: String { did }
 
     public init(did: String, name: String, model: String, host: String, token: String,
-                mac: String? = nil, specType: String? = nil, roomName: String? = nil) {
+                mac: String? = nil, specType: String? = nil, roomName: String? = nil,
+                cloudPid: Int? = nil, addedVia: String? = nil) {
         self.did = did
         self.name = name
         self.model = model
@@ -26,6 +31,8 @@ public struct LocalDevice: Codable, Equatable, Sendable, Identifiable {
         self.mac = mac
         self.specType = specType
         self.roomName = roomName
+        self.cloudPid = cloudPid
+        self.addedVia = addedVia
     }
 }
 
@@ -62,6 +69,8 @@ public struct LocalHomeConfig: Codable, Equatable, Sendable {
         for var device in incoming {
             if let index = devices.firstIndex(where: { $0.did == device.did }) {
                 device.roomName = device.roomName ?? devices[index].roomName
+                device.cloudPid = device.cloudPid ?? devices[index].cloudPid
+                device.addedVia = device.addedVia ?? devices[index].addedVia
                 if device.model == devices[index].model {
                     device.specType = device.specType ?? devices[index].specType
                 }

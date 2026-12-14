@@ -77,7 +77,7 @@ enum DevicePresentation {
 
     static func summary(_ snapshot: DeviceSnapshot?) -> String {
         guard let s = snapshot else { return L10n.tr("等待设备信息", "Waiting for Device Information") }
-        guard s.isOnline else { return ConnectionIssue(health: s.health).title }
+        guard s.isOnline else { return ConnectionIssue(snapshot: s).title }
         let on = s.primaryPower.flatMap { s.value($0.id)?.boolValue }
         if on == false {
             return L10n.tr("已关闭", "Off")
@@ -106,6 +106,27 @@ struct ConnectionIssue {
     let title: String
     let message: String
     let needsAttention: Bool
+
+    init(title: String, message: String, needsAttention: Bool) {
+        self.title = title
+        self.message = message
+        self.needsAttention = needsAttention
+    }
+
+    init(snapshot: DeviceSnapshot?) {
+        if snapshot?.isUnsupportedBluetoothMesh == true {
+            self.init(
+                title: L10n.tr("蓝牙 Mesh", "Bluetooth Mesh"),
+                message: L10n.tr(
+                    "这是蓝牙 Mesh 设备，需通过蓝牙网关接入，当前局域网直连协议不支持。可从设备清单移除，或在设置中重新导入以自动跳过。",
+                    "This is a Bluetooth Mesh device that connects through a gateway and is not supported over direct LAN miIO. Remove it from the list or re-import in Settings to skip it."
+                ),
+                needsAttention: true
+            )
+            return
+        }
+        self.init(health: snapshot?.health)
+    }
 
     init(health: LANDeviceHealth?) {
         guard let health else {

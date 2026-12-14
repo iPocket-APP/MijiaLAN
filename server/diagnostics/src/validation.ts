@@ -19,11 +19,54 @@ export type ValidationFailureReason =
 
 export type DiagnosticReadMethod = "get_properties" | "legacyMiio";
 
+export type DiagnosticSubnetRelation = "sameSubnet" | "differentSubnet" | "noIPv4Interface";
+
+export type DiagnosticSpecAccess = "miot" | "miotAndGatt" | "gattOnly" | "legacyMiio";
+
+export type DiagnosticAddedVia = "cloud" | "manual";
+
+export type DiagnosticDiscoveryOutcome = "completed" | "failed" | "preview";
+
+export interface DiagnosticDeviceProtocol {
+	specAccess: DiagnosticSpecAccess;
+	cloudPid?: number;
+	addedVia?: DiagnosticAddedVia;
+}
+
+export interface DiagnosticNetworkSummary {
+	ipv4Interfaces: number;
+	utunActive: boolean;
+	multipleDeviceSubnets: boolean;
+	duplicateHostCount: number;
+}
+
+export interface DiagnosticLanDiscovery {
+	outcome: DiagnosticDiscoveryOutcome;
+	respondingCount?: number;
+	matchedCount?: number;
+	addressChangedCount?: number;
+	failureKind?: string;
+}
+
+export interface DiagnosticHomeKitSummary {
+	bonjourSelfVisible?: boolean;
+	controllerCount?: number;
+	recentTCPConnections: number;
+	failedRequests: number;
+}
+
+export interface DiagnosticSkippedDeviceGroup {
+	model: string;
+	reason: string;
+	count: number;
+}
+
 export interface DiagnosticDeviceLan {
 	readMethod?: DiagnosticReadMethod;
 	firmware?: string;
 	probeFailure?: string;
 	discoveryMatched?: boolean;
+	subnetRelation?: DiagnosticSubnetRelation;
 	reads?: number;
 	failures?: number;
 	timeouts?: number;
@@ -77,6 +120,11 @@ export interface DiagnosticDevice {
 	homeIncluded: boolean;
 	homeKitSupported: boolean;
 	specType?: string;
+	protocol?: DiagnosticDeviceProtocol;
+	findings?: string[];
+	readableCount?: number;
+	unreadCount?: number;
+	offlineReadFailureCount?: number;
 	lastError?: string;
 	retryFailures?: number;
 	isProbing?: boolean;
@@ -91,8 +139,11 @@ export interface DiagnosticMissingSpecDevice {
 	id: string;
 	model: string;
 	specType?: string;
+	cloudPid?: number;
+	addedVia?: DiagnosticAddedVia;
 	discoveryMatched?: boolean;
 	probeFailure?: string;
+	subnetRelation?: DiagnosticSubnetRelation;
 }
 
 export type ClientPlatform = "macos" | "windows" | "linux" | "nas";
@@ -109,6 +160,10 @@ export interface DiagnosticReportPayload {
 	platform?: ClientPlatform;
 	feedback?: DiagnosticFeedback;
 	findings?: string[];
+	network?: DiagnosticNetworkSummary;
+	lanDiscovery?: DiagnosticLanDiscovery;
+	homeKit?: DiagnosticHomeKitSummary;
+	skippedDevices?: DiagnosticSkippedDeviceGroup[];
 	app: {
 		version: string;
 		build: string;
@@ -141,7 +196,7 @@ export interface ValidatedDiagnosticReport {
 	canonicalJson: string;
 }
 
-export const MAX_DIAGNOSTIC_BODY_BYTES = 64 * 1024;
+export const MAX_DIAGNOSTIC_BODY_BYTES = 256 * 1024;
 export const MAX_FEEDBACK_MESSAGE_CHARS = 500;
 
 const MODEL_RE = /^[A-Za-z0-9._-]{1,96}$/;
@@ -166,6 +221,23 @@ const ALLOWED_VALIDATION_REASONS = new Set<ValidationFailureReason>([
 	"unsupportedFormat",
 ]);
 const ALLOWED_READ_METHODS = new Set<DiagnosticReadMethod>(["get_properties", "legacyMiio"]);
+const ALLOWED_SUBNET_RELATIONS = new Set<DiagnosticSubnetRelation>([
+	"sameSubnet",
+	"differentSubnet",
+	"noIPv4Interface",
+]);
+const ALLOWED_SPEC_ACCESS = new Set<DiagnosticSpecAccess>([
+	"miot",
+	"miotAndGatt",
+	"gattOnly",
+	"legacyMiio",
+]);
+const ALLOWED_ADDED_VIA = new Set<DiagnosticAddedVia>(["cloud", "manual"]);
+const ALLOWED_DISCOVERY_OUTCOMES = new Set<DiagnosticDiscoveryOutcome>([
+	"completed",
+	"failed",
+	"preview",
+]);
 const ALLOWED_COMMAND_SOURCES = new Set<DiagnosticCommandSource>(["mac", "appleHome"]);
 const ALLOWED_COMMAND_OUTCOMES = new Set<DiagnosticCommandOutcome>([
 	"prepared",
@@ -385,6 +457,10 @@ const TOP_KEYS = new Set([
 	"platform",
 	"feedback",
 	"findings",
+	"network",
+	"lanDiscovery",
+	"homeKit",
+	"skippedDevices",
 	"app",
 	"macOS",
 	"bridge",
@@ -394,6 +470,32 @@ const TOP_KEYS = new Set([
 	"devices",
 	"devicesWithoutSpecs",
 ]);
+
+const NETWORK_KEYS = new Set([
+	"ipv4Interfaces",
+	"utunActive",
+	"multipleDeviceSubnets",
+	"duplicateHostCount",
+]);
+
+const LAN_DISCOVERY_KEYS = new Set([
+	"outcome",
+	"respondingCount",
+	"matchedCount",
+	"addressChangedCount",
+	"failureKind",
+]);
+
+const HOMEKIT_SUMMARY_KEYS = new Set([
+	"bonjourSelfVisible",
+	"controllerCount",
+	"recentTCPConnections",
+	"failedRequests",
+]);
+
+const SKIPPED_DEVICE_KEYS = new Set(["model", "reason", "count"]);
+
+const PROTOCOL_KEYS = new Set(["specAccess", "cloudPid", "addedVia"]);
 
 const FEEDBACK_KEYS = new Set(["category", "message"]);
 
@@ -417,6 +519,11 @@ const DEVICE_KEYS = new Set([
 	"homeIncluded",
 	"homeKitSupported",
 	"specType",
+	"protocol",
+	"findings",
+	"readableCount",
+	"unreadCount",
+	"offlineReadFailureCount",
 	"lastError",
 	"retryFailures",
 	"isProbing",
@@ -432,6 +539,7 @@ const LAN_KEYS = new Set([
 	"firmware",
 	"probeFailure",
 	"discoveryMatched",
+	"subnetRelation",
 	"reads",
 	"failures",
 	"timeouts",
@@ -452,7 +560,157 @@ const READING_KEYS = new Set(["id", "name", "valueKind", "code", "error", "valid
 
 const FAILURE_KEYS = new Set(["service", "characteristic", "source", "status"]);
 
-const MISSING_SPEC_KEYS = new Set(["id", "model", "specType", "discoveryMatched", "probeFailure"]);
+const MISSING_SPEC_KEYS = new Set([
+	"id",
+	"model",
+	"specType",
+	"cloudPid",
+	"addedVia",
+	"discoveryMatched",
+	"probeFailure",
+	"subnetRelation",
+]);
+
+function expectOptionalSubnetRelation(
+	value: unknown,
+	path: string,
+): DiagnosticSubnetRelation | undefined {
+	if (value === undefined || value === null) return undefined;
+	const candidate = expectString(value, path, 32) as DiagnosticSubnetRelation;
+	if (!ALLOWED_SUBNET_RELATIONS.has(candidate)) {
+		throw new HttpError(400, `${path} is invalid`);
+	}
+	return candidate;
+}
+
+function expectOptionalAddedVia(value: unknown, path: string): DiagnosticAddedVia | undefined {
+	if (value === undefined || value === null) return undefined;
+	const candidate = expectString(value, path, 16) as DiagnosticAddedVia;
+	if (!ALLOWED_ADDED_VIA.has(candidate)) {
+		throw new HttpError(400, `${path} is invalid`);
+	}
+	return candidate;
+}
+
+function validateDeviceProtocol(raw: unknown, path: string): DiagnosticDeviceProtocol | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const obj = asRecord(raw, path);
+	assertAllowedKeys(obj, PROTOCOL_KEYS, path);
+	const specAccess = expectString(obj.specAccess, `${path}.specAccess`, 32) as DiagnosticSpecAccess;
+	if (!ALLOWED_SPEC_ACCESS.has(specAccess)) {
+		throw new HttpError(400, `${path}.specAccess is invalid`);
+	}
+	const cloudPid = expectOptionalInt(obj.cloudPid, `${path}.cloudPid`, 0, 65535);
+	const addedVia = expectOptionalAddedVia(obj.addedVia, `${path}.addedVia`);
+	return {
+		specAccess,
+		...(cloudPid !== undefined ? { cloudPid } : {}),
+		...(addedVia !== undefined ? { addedVia } : {}),
+	};
+}
+
+function validateNetworkSummary(raw: unknown, path: string): DiagnosticNetworkSummary | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const obj = asRecord(raw, path);
+	assertAllowedKeys(obj, NETWORK_KEYS, path);
+	return {
+		ipv4Interfaces: expectInt(obj.ipv4Interfaces, `${path}.ipv4Interfaces`, 0, 64),
+		utunActive: expectBoolean(obj.utunActive, `${path}.utunActive`),
+		multipleDeviceSubnets: expectBoolean(
+			obj.multipleDeviceSubnets,
+			`${path}.multipleDeviceSubnets`,
+		),
+		duplicateHostCount: expectInt(obj.duplicateHostCount, `${path}.duplicateHostCount`, 0, 500),
+	};
+}
+
+function validateLanDiscovery(raw: unknown, path: string): DiagnosticLanDiscovery | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const obj = asRecord(raw, path);
+	assertAllowedKeys(obj, LAN_DISCOVERY_KEYS, path);
+	const outcome = expectString(obj.outcome, `${path}.outcome`, 24) as DiagnosticDiscoveryOutcome;
+	if (!ALLOWED_DISCOVERY_OUTCOMES.has(outcome)) {
+		throw new HttpError(400, `${path}.outcome is invalid`);
+	}
+	const respondingCount = expectOptionalInt(
+		obj.respondingCount,
+		`${path}.respondingCount`,
+		0,
+		5000,
+	);
+	const matchedCount = expectOptionalInt(obj.matchedCount, `${path}.matchedCount`, 0, 5000);
+	const addressChangedCount = expectOptionalInt(
+		obj.addressChangedCount,
+		`${path}.addressChangedCount`,
+		0,
+		5000,
+	);
+	let failureKind: string | undefined;
+	if (obj.failureKind !== undefined && obj.failureKind !== null) {
+		const candidate = expectString(obj.failureKind, `${path}.failureKind`, 48);
+		if (!ENUM_TOKEN_RE.test(candidate)) {
+			throw new HttpError(400, `${path}.failureKind must be an enum identifier`);
+		}
+		failureKind = candidate;
+	}
+	return {
+		outcome,
+		...(respondingCount !== undefined ? { respondingCount } : {}),
+		...(matchedCount !== undefined ? { matchedCount } : {}),
+		...(addressChangedCount !== undefined ? { addressChangedCount } : {}),
+		...(failureKind !== undefined ? { failureKind } : {}),
+	};
+}
+
+function validateHomeKitSummary(raw: unknown, path: string): DiagnosticHomeKitSummary | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const obj = asRecord(raw, path);
+	assertAllowedKeys(obj, HOMEKIT_SUMMARY_KEYS, path);
+	const bonjourSelfVisible = expectOptionalBoolean(
+		obj.bonjourSelfVisible,
+		`${path}.bonjourSelfVisible`,
+	);
+	const controllerCount = expectOptionalInt(obj.controllerCount, `${path}.controllerCount`, 0, 200);
+	const recentTCPConnections = expectInt(
+		obj.recentTCPConnections,
+		`${path}.recentTCPConnections`,
+		0,
+		10_000,
+	);
+	const failedRequests = expectInt(obj.failedRequests, `${path}.failedRequests`, 0, 10_000);
+	return {
+		...(bonjourSelfVisible !== undefined ? { bonjourSelfVisible } : {}),
+		...(controllerCount !== undefined ? { controllerCount } : {}),
+		recentTCPConnections,
+		failedRequests,
+	};
+}
+
+function validateSkippedDevices(
+	raw: unknown,
+	path: string,
+): DiagnosticSkippedDeviceGroup[] | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (!Array.isArray(raw) || raw.length > 100) {
+		throw new HttpError(400, `${path} must be an array of at most 100 items`);
+	}
+	const rows = raw.map((item, idx) => {
+		const itemPath = `${path}[${idx}]`;
+		const obj = asRecord(item, itemPath);
+		assertAllowedKeys(obj, SKIPPED_DEVICE_KEYS, itemPath);
+		const model = expectString(obj.model, `${itemPath}.model`, 96);
+		if (!MODEL_RE.test(model)) {
+			throw new HttpError(400, `${itemPath}.model has invalid format`);
+		}
+		const reason = expectString(obj.reason, `${itemPath}.reason`, 48);
+		if (!ENUM_TOKEN_RE.test(reason)) {
+			throw new HttpError(400, `${itemPath}.reason must be an enum identifier`);
+		}
+		const count = expectInt(obj.count, `${itemPath}.count`, 1, 5000);
+		return { model, reason, count };
+	});
+	return rows.length > 0 ? rows : undefined;
+}
 
 function validateDeviceLan(raw: unknown, path: string): DiagnosticDeviceLan | undefined {
 	if (raw === undefined || raw === null) return undefined;
@@ -481,6 +739,7 @@ function validateDeviceLan(raw: unknown, path: string): DiagnosticDeviceLan | un
 		probeFailure = candidate;
 	}
 	const discoveryMatched = expectOptionalBoolean(obj.discoveryMatched, `${path}.discoveryMatched`);
+	const subnetRelation = expectOptionalSubnetRelation(obj.subnetRelation, `${path}.subnetRelation`);
 	const reads = expectOptionalInt(obj.reads, `${path}.reads`, 0, 10_000_000);
 	const failures = expectOptionalInt(obj.failures, `${path}.failures`, 0, 10_000_000);
 	const timeouts = expectOptionalInt(obj.timeouts, `${path}.timeouts`, 0, 10_000_000);
@@ -498,6 +757,7 @@ function validateDeviceLan(raw: unknown, path: string): DiagnosticDeviceLan | un
 		...(firmware !== undefined && firmware !== "" ? { firmware } : {}),
 		...(probeFailure !== undefined ? { probeFailure } : {}),
 		...(discoveryMatched !== undefined ? { discoveryMatched } : {}),
+		...(subnetRelation !== undefined ? { subnetRelation } : {}),
 		...(reads !== undefined ? { reads } : {}),
 		...(failures !== undefined ? { failures } : {}),
 		...(timeouts !== undefined ? { timeouts } : {}),
@@ -634,6 +894,11 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		}
 	}
 
+	const network = validateNetworkSummary(root.network, "network");
+	const lanDiscovery = validateLanDiscovery(root.lanDiscovery, "lanDiscovery");
+	const homeKit = validateHomeKitSummary(root.homeKit, "homeKit");
+	const skippedDevices = validateSkippedDevices(root.skippedDevices, "skippedDevices");
+
 	const appObj = asRecord(root.app, "app");
 	assertAllowedKeys(appObj, APP_KEYS, "app");
 	const appVersion = expectString(appObj.version, "app.version", 32, true);
@@ -682,6 +947,31 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		const homeIncluded = expectBoolean(obj.homeIncluded, `${path}.homeIncluded`);
 		const homeKitSupported = expectBoolean(obj.homeKitSupported, `${path}.homeKitSupported`);
 		const specType = expectOptionalString(obj.specType, `${path}.specType`, 200);
+		const deviceProtocol = validateDeviceProtocol(obj.protocol, `${path}.protocol`);
+		let deviceFindings: string[] | undefined;
+		if (obj.findings !== undefined && obj.findings !== null) {
+			if (!Array.isArray(obj.findings) || obj.findings.length > 16) {
+				throw new HttpError(400, `${path}.findings must be an array of at most 16 items`);
+			}
+			const normalized = obj.findings.map((f, fIdx) => {
+				const code = expectString(f, `${path}.findings[${fIdx}]`, 80);
+				if (!FINDING_CODE_RE.test(code)) {
+					throw new HttpError(400, `${path}.findings[${fIdx}] must be a diagnostic enum code`);
+				}
+				return code;
+			});
+			if (normalized.length > 0) {
+				deviceFindings = normalized;
+			}
+		}
+		const readableCount = expectOptionalInt(obj.readableCount, `${path}.readableCount`, 0, 1000);
+		const unreadCount = expectOptionalInt(obj.unreadCount, `${path}.unreadCount`, 0, 1000);
+		const offlineReadFailureCount = expectOptionalInt(
+			obj.offlineReadFailureCount,
+			`${path}.offlineReadFailureCount`,
+			0,
+			1000,
+		);
 		const lastError = expectOptionalString(obj.lastError, `${path}.lastError`, 512);
 		const retryFailures = expectOptionalInt(
 			obj.retryFailures,
@@ -748,7 +1038,7 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 				status: expectInt(fObj.status, `${fPath}.status`, -1_000_000, 1_000_000),
 			};
 		});
-		failureCount += homeKitReadFailures.length;
+		failureCount += homeKitReadFailures.length + (offlineReadFailureCount ?? 0);
 
 		return {
 			id,
@@ -757,6 +1047,13 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 			homeIncluded,
 			homeKitSupported,
 			...(specType !== undefined ? { specType } : {}),
+			...(deviceProtocol !== undefined ? { protocol: deviceProtocol } : {}),
+			...(deviceFindings !== undefined ? { findings: deviceFindings } : {}),
+			...(readableCount !== undefined ? { readableCount } : {}),
+			...(unreadCount !== undefined ? { unreadCount } : {}),
+			...(offlineReadFailureCount !== undefined && offlineReadFailureCount > 0
+				? { offlineReadFailureCount }
+				: {}),
 			...(lastError !== undefined ? { lastError } : {}),
 			...(retryFailures !== undefined ? { retryFailures } : {}),
 			...(isProbing !== undefined ? { isProbing } : {}),
@@ -782,6 +1079,8 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 				throw new HttpError(400, `${path}.model has invalid format`);
 			}
 			const specType = expectOptionalString(obj.specType, `${path}.specType`, 200);
+			const cloudPid = expectOptionalInt(obj.cloudPid, `${path}.cloudPid`, 0, 65535);
+			const addedVia = expectOptionalAddedVia(obj.addedVia, `${path}.addedVia`);
 			const discoveryMatched = expectOptionalBoolean(
 				obj.discoveryMatched,
 				`${path}.discoveryMatched`,
@@ -794,13 +1093,20 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 				}
 				probeFailure = candidate;
 			}
+			const subnetRelation = expectOptionalSubnetRelation(
+				obj.subnetRelation,
+				`${path}.subnetRelation`,
+			);
 			modelCounts.set(model, (modelCounts.get(model) ?? 0) + 1);
 			return {
 				id,
 				model,
 				...(specType !== undefined ? { specType } : {}),
+				...(cloudPid !== undefined ? { cloudPid } : {}),
+				...(addedVia !== undefined ? { addedVia } : {}),
 				...(discoveryMatched !== undefined ? { discoveryMatched } : {}),
 				...(probeFailure !== undefined ? { probeFailure } : {}),
+				...(subnetRelation !== undefined ? { subnetRelation } : {}),
 			};
 		},
 	);
@@ -810,6 +1116,10 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		...(platform !== "macos" ? { platform } : {}),
 		...(feedbackPayload !== undefined ? { feedback: feedbackPayload } : {}),
 		...(findings !== undefined ? { findings } : {}),
+		...(network !== undefined ? { network } : {}),
+		...(lanDiscovery !== undefined ? { lanDiscovery } : {}),
+		...(homeKit !== undefined ? { homeKit } : {}),
+		...(skippedDevices !== undefined ? { skippedDevices } : {}),
 		app: { version: appVersion, build },
 		macOS,
 		bridge: bridgeStatus,

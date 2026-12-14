@@ -16,7 +16,10 @@ public struct DeviceSchema: Codable, Equatable, Sendable {
         public var id: Int { value }
         public var title: String { title(isMenuChoice: false) }
         func title(isMenuChoice: Bool) -> String {
-            let label = L10n.isEnglish ? description : (CapabilityNames.firstLine(comment) ?? description)
+            let cleanDescription = CapabilityNames.firstLine(description)
+            let label = L10n.isEnglish
+                ? (cleanDescription ?? String(value))
+                : (CapabilityNames.firstLine(comment) ?? cleanDescription ?? String(value))
             return CapabilityNames.option(label, isMenuChoice: isMenuChoice)
         }
     }
@@ -27,11 +30,13 @@ public struct DeviceSchema: Codable, Equatable, Sendable {
         public var comment: String?
         public var format: String
         public var access: [String]
+        public var gattAccess: [String]?
         public var unit: String?
         public var valueRange: [Double]?
         public var valueList: [Option]?
         enum CodingKeys: String, CodingKey {
             case iid, type, description, comment, format, access, unit
+            case gattAccess = "gatt-access"
             case valueRange = "value-range", valueList = "value-list"
         }
         public var name: String { DeviceSchema.shortName(type) }
@@ -68,6 +73,26 @@ public struct DeviceSchema: Codable, Equatable, Sendable {
     }
     public var category: String { Self.shortName(type) }
     public var isCooking: Bool { ["cooker", "health-pot", "juicer", "air-fryer"].contains(category) }
+    /// True when every readable property outside `device-information` declares non-empty Bluetooth GATT access
+    /// (`gatt-access`), indicating a BLE / BLE Mesh device that relies on a gateway rather than direct LAN miIO.
+    public var isBluetoothGattOnly: Bool {
+        let readable = services
+            .filter { $0.name != "device-information" }
+            .flatMap(\.properties)
+            .filter { $0.access.contains("read") }
+        guard !readable.isEmpty else { return false }
+        return readable.allSatisfy { !($0.gattAccess ?? []).isEmpty }
+    }
+    /// Zero-privacy classification of how the MIoT specification declares property transport access.
+    public func diagnosticSpecAccess(model: String) -> String {
+        if LegacyMiioProfile.forModel(model) != nil { return "legacyMiio" }
+        if isBluetoothGattOnly { return "gattOnly" }
+        let hasAnyGatt = services
+            .filter { $0.name != "device-information" }
+            .flatMap(\.properties)
+            .contains { !($0.gattAccess ?? []).isEmpty }
+        return hasAnyGatt ? "miotAndGatt" : "miot"
+    }
     public static func shortName(_ urn: String) -> String {
         let pieces = urn.split(separator: ":")
         return pieces.count > 3 ? String(pieces[3]) : urn
@@ -337,6 +362,15 @@ public struct DeviceSnapshot: Equatable, Sendable, Identifiable {
     }
     public var id: String { device.did }
     public var isOnline: Bool { health.state == .online }
+    /// True when a previously imported device has finished probing as unreachable (`offline`), has never answered
+    /// over LAN miIO, was not verified via manual LAN handshake or explicit Wi-Fi `pid`, and has a purely GATT-backed spec.
+    public var isUnsupportedBluetoothMesh: Bool {
+        health.state == .offline
+            && health.lastSeen == nil
+            && device.addedVia != "manual"
+            && ![0, 8].contains(device.cloudPid)
+            && schema.isBluetoothGattOnly
+    }
     public var controls: [DeviceCapability] { capabilities.filter { $0.control != .unsupported && $0.control != .reading } }
     public var primaryPower: DeviceCapability? {
         capability(schema.category, "on") ?? (schema.category == "outlet" ? capability("switch", "on") : nil)
@@ -534,8 +568,9 @@ public enum DeviceCapabilityCatalog {
                 let short = options.map { CapabilityNames.comment($0.comment) }
                 for i in options.indices where short[i] == nil || short.filter({ $0 == short[i] }).count == 1 { options[i].comment = short[i] }
                 var unit = p.unit
+                let description = CapabilityNames.firstLine(p.description)
                 let comment = L10n.isEnglish ? p.description.flatMap(CapabilityNames.comment) : CapabilityNames.comment(p.comment)
-                var title = CapabilityNames.property(service: service.name, name: p.name, fallback: comment ?? p.description ?? p.name)
+                var title = CapabilityNames.property(service: service.name, name: p.name, fallback: comment ?? description ?? p.name)
                 specific[DeviceCapability.propertyID(service.iid, p.iid)] = comment
                 // A further power switch belongs to a part of the device, such as a bath heater's light.
                 let main = service.name == schema.category || schema.category == "outlet" && service.name == "switch"
@@ -573,6 +608,7 @@ public enum DeviceCapabilityCatalog {
             }
             for a in service.actions {
                 guard seen.insert(DeviceCapability.actionID(service.iid, a.iid)).inserted else { continue }
+                let description = CapabilityNames.firstLine(a.description)
                 let comment = L10n.isEnglish ? a.description.flatMap(CapabilityNames.comment) : CapabilityNames.comment(a.comment)
                 specific[DeviceCapability.actionID(service.iid, a.iid)] = comment
                 // A legacy device runs only the actions its profile maps to methods.
@@ -582,7 +618,7 @@ public enum DeviceCapabilityCatalog {
                 result.append(DeviceCapability(
                     id: DeviceCapability.actionID(service.iid, a.iid), model: model, specification: schema.type, kind: .action, siid: service.iid, iid: a.iid,
                     service: service.name, name: a.name,
-                    title: CapabilityNames.action(a.name, fallback: comment ?? a.description ?? a.name),
+                    title: CapabilityNames.action(a.name, fallback: comment ?? description ?? a.name),
                     format: "action", readable: false, writable: supported, unit: nil, range: nil, options: [],
                     inputs: a.inputs, outputs: a.outputs, control: supported ? .button : .unsupported, prepared: false,
                     limitation: supported ? nil : reachable ? "维护操作或厂商复合参数，不作为日常控制" : "规格存在，尚无经过确认的旧 miIO 映射", lowFrequency: false,

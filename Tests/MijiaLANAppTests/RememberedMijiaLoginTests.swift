@@ -149,6 +149,7 @@ struct RememberedMijiaLoginTests {
         #expect(SecretVault(storage: storage).lookup(AppModel.rememberedSessionAccount) == (usedQR ? .missing : .value(saved)))
         var refreshed = purifier
         refreshed.token = freshToken
+        refreshed.addedVia = "cloud"
         #expect(model.config.devices == [refreshed, plug])
         #expect(model.devices.snapshots[purifier.did]?.device.token == freshToken)
         guard case .value(let data) = SecretVault(storage: storage).lookup(AppModel.configAccount) else {

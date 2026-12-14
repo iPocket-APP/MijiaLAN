@@ -124,7 +124,7 @@ final class AppModel: ObservableObject {
     private var homeKitSupport: (revision: UInt64, devices: [String: Bool]) = (0, [:])
     private var homeKitLegacyDevices: (revision: UInt64, devices: [String: SmartDevice]) = (0, [:])
     private var homeKitServiceLists: (revision: UInt64, names: Int, devices: [String: [CapabilityHomeKitService]]) = (0, 0, [:])
-    private let usesPreviewDevices: Bool
+    let usesPreviewDevices: Bool
     private let logger = Logger(subsystem: "com.mijialan.MijiaLAN", category: "App")
 
     /// `MIJIALAN_EPHEMERAL=1` (development): secrets in memory and separate defaults, so a test run never touches
@@ -407,6 +407,13 @@ final class AppModel: ObservableObject {
         try Task.checkCancellation()
         try updateConfiguration { next in
             next.merge(result.devices)
+            // Previously imported BLE / BLE Mesh / IR / virtual entries can never work over LAN miIO;
+            // remove them when a fresh cloud import explicitly classifies them as unsupported, while
+            // keeping Wi-Fi devices that only lacked a LAN IP or token during this fetch.
+            let unsupported = Set(result.skipped.filter { CloudTokenImport.isUnsupportedLANReason($0.reason) }.map(\.did))
+            if !unsupported.isEmpty {
+                next.devices.removeAll { unsupported.contains($0.did) }
+            }
             let imported = Set(next.devices.map(\.did))
             next.skipped = result.skipped.filter { !imported.contains($0.did) }
             next.importedAt = Date()

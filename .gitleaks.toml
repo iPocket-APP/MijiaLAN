@@ -12,7 +12,7 @@ id = "generic-api-key"
 description = "Exact synthetic miIO test tokens in named protocol tests"
 condition = "AND"
 regexTarget = "secret"
-paths = ['''(?:^|/)Tests/MijiaLANTests/(?:LegacyMiioTests|MiioProtocolTests|LocalHomeTests|DeviceCapabilityTests)\.swift$''']
+paths = ['''(?:^|/)(?:Tests/MijiaLANTests/(?:LegacyMiioTests|MiioProtocolTests|LocalHomeTests|DeviceCapabilityTests)\.swift|Tests/MijiaLANAppTests/DiagnosticReportTests\.swift|server/diagnostics/test/index\.test\.ts)$''']
 regexes = ['''^(?:00112233445566778899aabbccddeeff|ffeeddccbbaa99887766554433221100)$''']
 
 [[rules.allowlists]]

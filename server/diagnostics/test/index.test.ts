@@ -223,10 +223,33 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 			).status,
 		).toBe(415);
 
-		// > 64 KiB body rejected with 413
+		// 120 KiB body is now accepted within the raised 256 KiB cap
+		const mediumLarge = validReportPayload({
+			devices: Array.from({ length: 85 }, (_, i) => ({
+				id: `device-${i + 1}`,
+				model: `yeelink.light.color${(i % 9) + 1}`,
+				health: "online",
+				homeIncluded: true,
+				homeKitSupported: true,
+				specType: `urn:miot-spec-v2:device:light:0000A001:yeelink-color${(i % 9) + 1}:1`,
+				readings: Array.from({ length: 18 }, (__, r) => ({
+					id: `p:2:${r + 1}`,
+					name: `Property Label Number ${r + 1}`,
+					valueKind: "number",
+					code: 0,
+				})),
+				homeKitReadFailures: [],
+			})),
+		});
+		const mediumJson = JSON.stringify(mediumLarge);
+		expect(mediumJson.length).toBeGreaterThan(64 * 1024);
+		expect(mediumJson.length).toBeLessThan(256 * 1024);
+		expect((await postReport(mediumJson, "198.51.100.68")).status).toBe(201);
+
+		// > 256 KiB body rejected with 413
 		const huge = JSON.stringify({
 			...validReportPayload(),
-			bridge: "x".repeat(70 * 1024),
+			bridge: "x".repeat(265 * 1024),
 		});
 		expect((await postReport(huge, "198.51.100.7")).status).toBe(413);
 	});
@@ -439,5 +462,103 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		const withBadFinding = structuredClone(enriched);
 		withBadFinding.findings = ["not a valid enum code!"];
 		expect((await postReport(withBadFinding, "198.51.100.93")).status).toBe(400);
+	});
+
+	it("accepts 0.5.3 network/protocol/discovery/homeKit summaries and folded offline metrics while blocking private fields", async () => {
+		const base = validReportPayload();
+		const v053 = {
+			...base,
+			findings: ["bluetoothMeshUnsupported", "deviceOnDifferentSubnet", "vpnTunnelActive"],
+			network: {
+				ipv4Interfaces: 1,
+				utunActive: true,
+				multipleDeviceSubnets: true,
+				duplicateHostCount: 2,
+			},
+			lanDiscovery: {
+				outcome: "completed",
+				respondingCount: 3,
+				matchedCount: 1,
+				addressChangedCount: 0,
+			},
+			homeKit: {
+				bonjourSelfVisible: true,
+				controllerCount: 2,
+				recentTCPConnections: 5,
+				failedRequests: 0,
+			},
+			skippedDevices: [
+				{ model: "scc.switch.bln24", reason: "bluetoothMesh", count: 3 },
+				{ model: "xiaomi.ir.v1", reason: "infraredVirtual", count: 1 },
+			],
+			devices: [
+				{
+					...base.devices[0]!,
+					model: "scc.curtain.ct09",
+					health: "offline",
+					protocol: {
+						specAccess: "gattOnly",
+						cloudPid: 16,
+						addedVia: "cloud",
+					},
+					findings: ["bluetoothMeshUnsupported", "deviceOnDifferentSubnet"],
+					readableCount: 33,
+					unreadCount: 33,
+					offlineReadFailureCount: 12,
+					lan: {
+						readMethod: "get_properties",
+						probeFailure: "timeout",
+						discoveryMatched: false,
+						subnetRelation: "differentSubnet",
+					},
+					readings: [],
+					homeKitReadFailures: [],
+				},
+			],
+			devicesWithoutSpecs: [
+				{
+					id: "device-2",
+					model: "vendor.plug.v2",
+					cloudPid: 0,
+					addedVia: "manual",
+					discoveryMatched: false,
+					probeFailure: "hostUnreachable",
+					subnetRelation: "sameSubnet",
+				},
+			],
+		};
+
+		const res = await postReport(v053, "198.51.100.120");
+		expect(res.status).toBe(201);
+		const { code } = (await res.json()) as { code: string };
+
+		const htmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		expect(htmlRes.status).toBe(200);
+		const html = await htmlRes.text();
+		expect(html).toContain("TUN/VPN 开启");
+		expect(html).toContain("跨子网");
+		expect(html).toContain("spec:gattOnly");
+		expect(html).toContain("pid:16");
+		expect(html).toContain("bluetoothMesh");
+		expect(html).toContain("离线折叠 12 项 -70402");
+		expect(html).toContain("未读空项 33");
+
+		// Reject leaked custom name or DID in skippedDevices
+		const leakedSkip = structuredClone(v053);
+		(leakedSkip.skippedDevices[0] as Record<string, unknown>).name = "主卧四键开关";
+		expect((await postReport(leakedSkip, "198.51.100.121")).status).toBe(400);
+
+		// Reject leaked interface IP inside network summary
+		const leakedNet = structuredClone(v053);
+		(leakedNet.network as Record<string, unknown>).ip = "192.168.31.10";
+		expect((await postReport(leakedNet, "198.51.100.122")).status).toBe(400);
+
+		// Reject invalid subnetRelation enum
+		const badSubnet = structuredClone(v053);
+		(badSubnet.devices[0]!.lan as Record<string, unknown>).subnetRelation = "192.168.31.0/24";
+		expect((await postReport(badSubnet, "198.51.100.123")).status).toBe(400);
 	});
 });

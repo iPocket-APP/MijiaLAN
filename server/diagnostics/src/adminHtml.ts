@@ -388,6 +388,80 @@ export function renderReportDetailPage(
 			</div>`
 			: "";
 
+	const envItems: string[] = [];
+	if (payload.network) {
+		const net = payload.network;
+		envItems.push(
+			`<div><div class="kv-label">本地 IPv4 / 代理隧道</div><div class="kv-val">${net.ipv4Interfaces} 个网卡 · ${
+				net.utunActive
+					? `<span class="badge badge-warn">TUN/VPN 开启</span>`
+					: `<span class="badge badge-ok">无 VPN 隧道</span>`
+			}${net.multipleDeviceSubnets ? ` · <span class="badge badge-warn">多网段设备</span>` : ""}${
+				net.duplicateHostCount > 0
+					? ` · <span class="badge badge-warn">重复 IP ×${net.duplicateHostCount}</span>`
+					: ""
+			}</div></div>`,
+		);
+	}
+	if (payload.lanDiscovery) {
+		const disc = payload.lanDiscovery;
+		const discDetail =
+			disc.outcome === "completed"
+				? `回应 ${disc.respondingCount ?? 0} 台 · 匹配 ${disc.matchedCount ?? 0} 台${
+						disc.addressChangedCount ? ` · 换 IP ${disc.addressChangedCount} 台` : ""
+					}`
+				: `${escapeHtml(disc.outcome)}${disc.failureKind ? ` (${escapeHtml(disc.failureKind)})` : ""}`;
+		envItems.push(
+			`<div><div class="kv-label">局域网 UDP 广播采样</div><div class="kv-val">${discDetail}</div></div>`,
+		);
+	}
+	if (payload.homeKit) {
+		const hk = payload.homeKit;
+		const bonjourBadge =
+			hk.bonjourSelfVisible === undefined
+				? "未检测"
+				: hk.bonjourSelfVisible
+					? `<span class="badge badge-ok">Bonjour 可见</span>`
+					: `<span class="badge badge-err">Bonjour 未见</span>`;
+		envItems.push(
+			`<div><div class="kv-label">HAP 传输与控制器</div><div class="kv-val">${bonjourBadge}${
+				hk.controllerCount !== undefined ? ` · 控制器 ${hk.controllerCount}` : ""
+			} · TCP ${hk.recentTCPConnections}${
+				hk.failedRequests > 0 ? `（失败 ${hk.failedRequests}）` : ""
+			}</div></div>`,
+		);
+	}
+	const runtimeEnvSection =
+		envItems.length > 0
+			? `<div class="card">
+				<h2>链路与网络环境摘要（零隐私）</h2>
+				<div class="grid">${envItems.join("\n")}</div>
+			</div>`
+			: "";
+
+	const skippedSection =
+		payload.skippedDevices && payload.skippedDevices.length > 0
+			? `<div class="card">
+				<h2>云端导入已跳过的非局域网设备（${payload.skippedDevices.reduce((sum, s) => sum + s.count, 0)} 台）</h2>
+				<table>
+					<thead>
+						<tr><th>型号</th><th>跳过原因</th><th>数量</th></tr>
+					</thead>
+					<tbody>
+						${payload.skippedDevices
+							.map(
+								(s) => `<tr>
+									<td class="mono"><strong>${escapeHtml(s.model)}</strong></td>
+									<td class="mono"><span class="badge badge-info">${escapeHtml(s.reason)}</span></td>
+									<td class="mono">${s.count}</td>
+								</tr>`,
+							)
+							.join("\n")}
+					</tbody>
+				</table>
+			</div>`
+			: "";
+
 	const devicesHtml =
 		payload.devices.length === 0
 			? `<div class="card muted">报告中没有已加载规格的设备快照。</div>`
@@ -426,12 +500,35 @@ export function renderReportDetailPage(
 							d.homeKitReadFailures.length > 0 || readingErrorCount > 0 || failedCommandCount > 0;
 
 						const lanBadges: string[] = [];
+						if (d.protocol) {
+							const accessClass = d.protocol.specAccess === "gattOnly" ? "badge-warn" : "";
+							lanBadges.push(
+								`<span class="badge ${accessClass} mono">spec:${escapeHtml(d.protocol.specAccess)}</span>`,
+							);
+							if (d.protocol.cloudPid !== undefined) {
+								lanBadges.push(`<span class="badge mono">pid:${d.protocol.cloudPid}</span>`);
+							}
+							if (d.protocol.addedVia) {
+								lanBadges.push(
+									`<span class="badge mono">via:${escapeHtml(d.protocol.addedVia)}</span>`,
+								);
+							}
+						}
 						if (d.lan) {
 							if (d.lan.readMethod) {
 								lanBadges.push(`<span class="badge mono">${escapeHtml(d.lan.readMethod)}</span>`);
 							}
 							if (d.lan.firmware) {
 								lanBadges.push(`<span class="badge mono">fw ${escapeHtml(d.lan.firmware)}</span>`);
+							}
+							if (d.lan.subnetRelation) {
+								const subBadge =
+									d.lan.subnetRelation === "sameSubnet"
+										? `<span class="badge badge-ok">同子网</span>`
+										: d.lan.subnetRelation === "differentSubnet"
+											? `<span class="badge badge-err">跨子网</span>`
+											: `<span class="badge badge-err">无本地 IPv4</span>`;
+								lanBadges.push(subBadge);
 							}
 							if (d.lan.discoveryMatched !== undefined) {
 								lanBadges.push(
@@ -524,6 +621,19 @@ export function renderReportDetailPage(
 								</details>`
 								: "";
 
+						const deviceFindingsHtml =
+							d.findings && d.findings.length > 0
+								? `<div class="toolbar" style="margin-bottom:8px;">${d.findings
+										.map((f) => `<span class="badge badge-warn mono">${escapeHtml(f)}</span>`)
+										.join(" ")}</div>`
+								: "";
+						const foldedReadingNote =
+							d.readableCount !== undefined
+								? `已展开 ${d.readings.length} / 共 ${d.readableCount} 项可读${
+										d.unreadCount ? ` · 未读空项 ${d.unreadCount}` : ""
+									}`
+								: `${d.readings.length} 项`;
+
 						return `<div class="card">
 							<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:8px;">
 								<div>
@@ -533,18 +643,20 @@ export function renderReportDetailPage(
 								<div class="toolbar">
 									<span class="badge ${healthClass}">${escapeHtml(d.health)}</span>
 									<span class="badge">${d.homeKitSupported ? (d.homeIncluded ? "已加入家庭" : "家庭已隐藏") : "无家庭映射"}</span>
+									${d.offlineReadFailureCount ? `<span class="badge badge-warn">离线折叠 ${d.offlineReadFailureCount} 项 -70402</span>` : ""}
 									${failedCommandCount > 0 ? `<span class="badge badge-err">${failedCommandCount} 条控制失败</span>` : ""}
 									${readingErrorCount > 0 ? `<span class="badge badge-err">${readingErrorCount} 项属性异常</span>` : ""}
 									${d.retryFailures ? `<span class="badge badge-warn">重试失败 ${d.retryFailures} 次</span>` : ""}
 								</div>
 							</div>
 							<div class="muted mono" style="margin-bottom:6px;">Spec: ${escapeHtml(d.specType ?? "—")}</div>
+							${deviceFindingsHtml}
 							${lanHtml}
 							${d.lastError ? `<div class="badge badge-err" style="margin-bottom:8px;">最近错误：${escapeHtml(d.lastError)}</div>` : ""}
 							${commandsHtml}
 							${homeHtml}
 							<details${shouldOpen ? " open" : ""}>
-								<summary class="muted" style="cursor:pointer;">查看属性读取状态（${d.readings.length} 项 · 不采集具体数值）</summary>
+								<summary class="muted" style="cursor:pointer;">查看属性读取状态（${foldedReadingNote} · 不采集具体数值）</summary>
 								<table style="margin-top:6px;">
 									<thead><tr><th>ID</th><th>Spec 属性</th><th>读取类型</th><th>状态码</th><th>错误说明</th></tr></thead>
 									<tbody>${readingsRows}</tbody>
@@ -601,7 +713,9 @@ export function renderReportDetailPage(
 			</div>
 		</div>
 
+		${runtimeEnvSection}
 		${findingsSection}
+		${skippedSection}
 		${failuresSection}
 		${missingSpecsSection}
 		${devicesHtml}

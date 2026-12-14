@@ -1,6 +1,38 @@
 # MijiaLAN · 米家局域网桥
 
-**简体中文** · [English](README.en.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: macOS 12+](https://img.shields.io/badge/macOS-12%2B%20Universal-black)](https://github.com/iPocket-APP/MijiaLAN/releases/latest)
+[![Swift 6](https://img.shields.io/badge/Swift-6-F05138.svg)](Package.swift)
+[![Latest Release](https://img.shields.io/github/v/release/iPocket-APP/MijiaLAN)](https://github.com/iPocket-APP/MijiaLAN/releases/latest)
+
+**简体中文** · [Full English README](README.en.md)
+
+> **English Summary**
+>
+> **MijiaLAN** is an open-source, local-first **miIO / MIoT LAN protocol library, HomeKit (HAP-IP) bridge, CLI, and native macOS menu bar client** written in Swift 6 for controlling Xiaomi / Mijia Wi-Fi smart home devices **without runtime cloud dependency**.
+>
+> - **Cloud-Free Daily Control**: Speaks encrypted UDP `54321` miIO / MIoT directly to Wi-Fi devices on your LAN. Credentials are imported once via QR login or entered manually, stored locally in macOS Keychain, and never routed through a relay backend.
+> - **Schema-Driven Capability Engine**: Generates strongly validated controls, readings, and Apple Home services directly from MIoT specifications (`miot-spec.org`), supplemented by converted `get_prop` / `set_*` tables for ~160 legacy miIO models.
+> - **Modular SwiftPM Architecture**:
+>   - [`MijiaLAN`](Sources/MijiaLAN) — UDP miIO transport, AES-128-CBC packet codec, LAN broadcast discovery, MIoT capability catalog, and shared `DeviceController` state machine.
+>   - [`MijiaHomeKitBridge`](Sources/MijiaHomeKitBridge) — Spec-to-HAP accessory mapper, persistent AID/IID allocator, and Bonjour / HAP-IP bridge server for Apple Home & Siri.
+>   - [`MijiaLANApp`](Sources/MijiaLANApp) & [`mijia-lan`](Sources/mijia-lan) — Native SwiftUI / AppKit menu bar app and command-line control & diagnostics tool.
+>
+> ```mermaid
+> flowchart LR
+>   Devices["Xiaomi / Mijia Wi-Fi Devices (UDP 54321)"]
+>   Core["MijiaLAN (miIO / MIoT · Discovery · DeviceController)"]
+>   Bridge["MijiaHomeKitBridge (HAP-IP · Bonjour)"]
+>   UI["MijiaLANApp & mijia-lan CLI"]
+>   Home["Apple Home / Siri"]
+>
+>   Devices <--> Core
+>   Core <--> UI
+>   Core <--> Bridge
+>   Bridge <--> Home
+> ```
+
+---
 
 在 Mac 菜单栏控制米家 Wi-Fi 设备，并通过局域网把它们接入 Apple「家庭」。
 
@@ -67,9 +99,9 @@ MijiaLAN 控制能在局域网里直接访问的 Wi-Fi 设备，按适配程度�
 | 空气炸锅 | `careli.fryer.maf07c` |
 | 电饭煲 | `chunmi.cooker.cmwy3` |
 
-通用控件在「家庭」里的样子：灯、风扇和空气净化器使用对应的原生服务；加湿器、除湿机、取暖器、空调和窗帘也使用原生服务，扫地机显示为一个开关，这六类的规则参照 [homebridge-miot](https://github.com/merdok/homebridge-miot)。其他带电源开关的设备显示为插座，温度、湿度等读数显示为传感器。Mac 面板按规格生成开关、选项、数值和读数；参数定义不清的属性暂不写入，设备信息、自检等服务不显示。
+通用控件在「家庭」里的样子：灯、风扇、空气净化器和墙壁开关使用对应的原生服务；加湿器、除湿机、取暖器、空调和窗帘也使用原生服务，扫地机显示为一个开关，这六类的规则参照 [homebridge-miot](https://github.com/merdok/homebridge-miot)。其他带电源开关的设备显示为插座，温度、湿度等读数显示为传感器；智能音箱、电视和机顶盒等 HAP 桥接不支持的品类自动排除出「家庭」。Mac 面板按规格生成开关、选项、数值和读数；参数定义不清的属性暂不写入，设备信息、自检等服务不显示。
 
-**暂不支持**：蓝牙设备、Zigbee / 蓝牙 Mesh 网关子设备、云端灯组，以及靠命令而不是属性汇报状态的早期 miIO 型号。例外是米家扫地机器人（`rockrobo.vacuum.v1`）和石头 `roborock.vacuum.c1`、`e2`、`s5`：它们通过 `get_status` 和 `app_start` / `app_stop` / `app_charge` 控制，映射未经本项目实机验证。
+**暂不支持**：蓝牙设备、Zigbee / 蓝牙 Mesh 网关子设备、红外虚拟设备、云端灯组与虚拟设备组（云端导入时会自动跳过并说明原因），以及靠命令而不是属性汇报状态的早期 miIO 型号。例外是米家扫地机器人（`rockrobo.vacuum.v1`）和石头 `roborock.vacuum.c1`、`e2`、`s5`：它们通过 `get_status` 和 `app_start` / `app_stop` / `app_charge` 控制，映射未经本项目实机验证。
 
 **验证边界**：规格、协议映射和自动化测试不代表每个固件都完成了实机验收，后两类设备没有经过本项目实机验证。规格里标为可写的属性，固件也不一定接受局域网写入。
 
@@ -100,9 +132,9 @@ IP 变化会自动找回。设备重新配网后 token 可能改变，需要重�
 
 ## 隐私
 
-MijiaLAN 没有自建云服务，也没有广告或分析 SDK。从米家导入设备会连接小米服务。已添加设备缺少规格时，App 会在导入后、启动或重试时从 `miot-spec.org` 获取公开规格。设备控制使用 UDP 54321，Apple「家庭」通过局域网 HAP 桥访问设备。
+MijiaLAN 没有后台遥测、广告或分析 SDK，也没有用于设备控制的自建云中继。从米家导入设备会连接小米服务；已添加设备缺少规格时，App 会在导入后、启动或重试时从 `miot-spec.org` 获取公开规格。设备控制走本地 UDP 54321，Apple「家庭」通过局域网 HAP 桥访问设备。仅在用户主动点击面板「遇到问题？」或「设置 → 诊断」中的发送按钮时，才会通过无 Cookie 会话向 `diagnostics.ipocket.xyz` 发送一次自动脱敏后的零隐私技术元数据快照（不含设备名称、房间、实时读数、token、IP 或配对密钥）。
 
-源码中的测试 token 和预览数据都是示例。真实设备清单、钥匙串数据、配对码、诊断记录和本机截图不属于仓库发布内容。诊断导出不包含 token 或配对密钥，但仍可能含设备名称、ID、状态和时间，分享前请检查。
+源码中的测试 token 和预览数据都是示例。真实设备清单、钥匙串数据、配对码、诊断记录和本机截图不属于仓库发布内容。本机导出的诊断文件不包含 token 或配对密钥，但仍可能含设备名称、ID、状态和时间，分享前请检查。
 
 完整数据流、命令行注意事项和开源检查范围见[隐私说明](PRIVACY.md)。
 
@@ -170,7 +202,9 @@ python3 -I scripts/import_hass_xiaomi_miot.py <path>/miio2miot_specs.py <commit>
 | `Sources/MijiaHomeKitBridge` | HomeKit 配件映射、桥接和配对状态 |
 | `Sources/MijiaLANApp` | SwiftUI / AppKit 菜单栏界面 |
 | `Sources/mijia-lan` | 命令行工具 |
+| `Packages/MijiaSupport` | 共享锁状态与单调时钟等并发基础设施 |
 | `Tests` | 协议、能力、安全边界、HomeKit 和本地化测试 |
+| `server/diagnostics` | 可选的一键诊断上报服务端（Cloudflare Worker，仅处理脱敏技术元数据） |
 | `Vendor/MenuBarMijia` | 自行维护的 MijiaCore 源码、资源、测试和原始 MIT 许可证 |
 | `Vendor/hap-swift` | 保留原许可证的 HAP 实现及本地修复 |
 | `Vendor/hass-xiaomi-miot` | 映射表的上游许可证和转换说明 |

@@ -143,6 +143,7 @@ public enum CapabilityHomeKitMapper {
             case "fan": .fanV2
             case "air-purifier": HAPServiceType(rawValue: "BB")
             case "light": .lightbulb
+            case "switch": .switch
             default: .outlet
             }
             let key = type.rawValue
@@ -168,8 +169,15 @@ public enum CapabilityHomeKitMapper {
                 }
             } else if category == "light" {
                 addLightCharacteristics(s, siid: power.siid, fallbackToFirstLight: true, key: key, into: &builder, consumed: &consumed)
-            } else {
+            } else if type == .outlet {
                 builder.add(key, type: .outletInUse, format: .bool, binding: .property(power.id, .direct))
+            } else if category == "switch" {
+                let switchKeys = s.capabilities.filter {
+                    $0.kind == .property && $0.service == "switch" && $0.name == "on" && $0.writable && !$0.vendorDefined
+                }
+                if switchKeys.count > 1 {
+                    builder.names(key, title: power.title)
+                }
             }
             if active { childLock(s, key: key, into: &builder, consumed: &consumed) }
         }
@@ -319,8 +327,9 @@ public enum CapabilityHomeKitMapper {
     /// Fan modes that let the device choose its own speed, such as dmaker's Smart.
     static let autoModes: Set<String> = ["auto", "automatic", "smart", "smartwind"]
 
-    /// Categories Apple Home has no HAP bridge service for (smart speakers also reject LAN MIoT property reads).
-    static let unsupportedHomeCategories: Set<String> = ["speaker"]
+    /// Categories Apple Home has no HAP bridge service for (smart speakers also reject LAN MIoT property reads,
+    /// and HAP restricts Television services to standalone accessories rather than bridged devices).
+    static let unsupportedHomeCategories: Set<String> = ["speaker", "television", "stb", "tv-box", "split-tv"]
 
     /// The percentage speed, wherever the vendor put it: dmaker fans keep it in their own service, and some
     /// Xiaomi fans name it fan-level beside the gear list.
@@ -507,15 +516,17 @@ public enum CapabilityHomeKitMapper {
     static let settingWords = ["position", "direction", "angle", "sensitivity", "distance", "effect", "linkage", "power-on-state",
                                "flex-switch", "screen", "volume", "language", "alarm", "indicator", "reset", "display-unit", "room-size"]
 
-    /// An unreviewed model's switch candidates, most useful first: actions, the device's own mode, swing, the rest of
-    /// its main service, then other services. Settings stay on the Mac.
+    /// An unreviewed model's switch candidates, most useful first: additional physical power switches of the device's
+    /// main category (such as keys 2–4 of a wall switch or extra sockets of a power strip), actions, the device's own
+    /// mode, swing, the rest of its main service, then other services. Settings stay on the Mac.
     static func dailyControls(_ s: DeviceSnapshot) -> [DeviceCapability] {
         let category = s.schema.category
         func rank(_ c: DeviceCapability) -> Int {
-            if c.control == .button { return 0 }
-            if c.service == category && c.name == "mode" { return 1 }
-            if c.name.contains("swing") { return 2 }
-            return c.service == category ? 3 : 4
+            if (c.service == category || (category == "outlet" && c.service == "switch")) && c.name == "on" { return 0 }
+            if c.control == .button { return 1 }
+            if c.service == category && c.name == "mode" { return 2 }
+            if c.name.contains("swing") { return 3 }
+            return c.service == category ? 4 : 5
         }
         let daily = s.controls.filter { c in
             !settingServices.contains(c.service) && !c.service.hasSuffix("-dev-mode") && !settingWords.contains { c.name.contains($0) }

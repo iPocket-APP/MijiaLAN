@@ -386,11 +386,13 @@ public final class HomeKitBridgeController: ObservableObject {
         case vaultUnavailable, storedIdentityUnreadable, storedIdentityMissing, identityWriteFailed, listenerFailed, bonjourFailed
     }
 
-    public func pairingDiagnostics() async -> PairingDiagnostics {
+    public func pairingDiagnostics(browseLocalBonjour: Bool = true) async -> PairingDiagnostics {
         var running = service
-        var observed = await running?.observeBonjour(previousDeviceID: previousResetBridgeID)
+        var observed: AppleHAPService.BonjourObservation? = browseLocalBonjour
+            ? await running?.observeBonjour(previousDeviceID: previousResetBridgeID)
+            : nil
         let changed = running !== service
-        if changed {
+        if changed, browseLocalBonjour {
             running = service
             observed = await running?.observeBonjour(previousDeviceID: previousResetBridgeID)
         }
@@ -852,12 +854,48 @@ public final class HomeKitBridgeController: ObservableObject {
         }.sorted { ($0.deviceID, $0.service, $0.characteristic, $0.source) < ($1.deviceID, $1.service, $1.characteristic, $1.source) }
     }
 
-    private static func source(of binding: CapabilityHAPBinding) -> String {
+    nonisolated private static func conversionSource(_ conversion: CapabilityHAPBinding.Conversion) -> String {
+        switch conversion {
+        case .direct: "direct"
+        case .active: "active"
+        case .running: "running"
+        case .mired: "mired"
+        case .fanSpeed: "fanSpeed"
+        case .rotationDirection: "rotationDirection"
+        case .purifierMode: "purifierMode"
+        case .filterChange: "filterChange"
+        case .airQuality: "airQuality"
+        case .percent: "percent"
+        case .working(let state): "working(\(state))"
+        case .climateCurrent(let mode, let heat, let cool):
+            "climateCurrent(mode: \(mode), heat: \(heat.map(String.init) ?? "nil"), cool: \(cool.map(String.init) ?? "nil"))"
+        case .climateTarget(let auto, let heat, let cool):
+            "climateTarget(auto: \(auto.map(String.init) ?? "nil"), heat: \(heat.map(String.init) ?? "nil"), cool: \(cool.map(String.init) ?? "nil"))"
+        case .position(let opening, let closing):
+            "position(opening: \(opening.map(String.init) ?? "nil"), closing: \(closing.map(String.init) ?? "nil"))"
+        case .fanLevel(let levels, let mode):
+            "fanLevel(\(levels)\(mode.map { ", mode: \($0.id)=\($0.value)" } ?? ""))"
+        case .gear(let levels, let auto):
+            "gear(\(levels), auto: \(auto.map(String.init) ?? "nil"))"
+        case .fanAuto(let auto, let manual):
+            "fanAuto(auto: \(auto), manual: \(manual))"
+        case .toggle(let off, let on):
+            "toggle(off: \(off), on: \(on))"
+        case .mode(let m, let state, let off):
+            "mode(\(m), state: \(state), off: \(off))"
+        }
+    }
+
+    nonisolated static func source(of binding: CapabilityHAPBinding) -> String {
         switch binding {
-        case .property(let id, let conversion): "\(id) \(conversion)"
+        case .property(let id, let conversion): "\(id) \(conversionSource(conversion))"
         case .option(let id, let value): "\(id)=\(value.compactJSONString)"
+        case .action(let id): "action(\(id))"
+        case .cleaning(let start, let dock, let status): "cleaning(start: \(start), dock: \(dock), status: \(status))"
+        case .kettleMenu(let start, let stop, let mode, let menu): "kettleMenu(start: \(start), stop: \(stop), mode: \(mode), menu: \(menu))"
+        case .name(let key, _): "name(\(key))"
         case .legacy(let role): role.rawValue
-        default: "\(binding)"
+        case .constant(let value): "constant(\(Self.json(value)?.compactJSONString ?? "?"))"
         }
     }
 
@@ -909,7 +947,7 @@ public final class HomeKitBridgeController: ObservableObject {
         }
     }
 
-    private static func json(_ value: HAPCharacteristicValue) -> JSONValue? {
+    nonisolated private static func json(_ value: HAPCharacteristicValue) -> JSONValue? {
         switch value {
         case .bool(let b): .bool(b)
         case .uint8(let n): .number(Double(n))

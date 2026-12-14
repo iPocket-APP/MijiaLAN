@@ -85,10 +85,7 @@ struct ControlCenterFeedback: View {
                     .frame(height: 104)
 
                     if draft.message.isEmpty {
-                        Text(L10n.tr(
-                            "例如：哪台设备在「家庭」里显示感叹号，或扫码配对时提示什么。\n请勿填写密码、手机号等个人信息。",
-                            "e.g. Which accessory shows an alert in Home, or what message appeared during pairing.\nPlease do not include passwords, phone numbers, or personal info."
-                        ))
+                        Text(Self.placeholder(for: draft.category))
                         .font(.system(size: 12.5))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 11)
@@ -153,6 +150,41 @@ struct ControlCenterFeedback: View {
             draft.category = nil
         } else {
             draft.category = category
+        }
+    }
+
+    static func placeholder(for category: DiagnosticReport.FeedbackCategory?) -> String {
+        switch category {
+        case .pairing:
+            L10n.tr(
+                "可选：iPhone「家庭」扫码后提示什么（如找不到配件/无法添加）？家里有 HomePod 或 Apple TV 吗？\n请勿填写密码、手机号等个人信息。",
+                "Optional: What did Home show after scanning (e.g. accessory not found / unable to add)? Do you have a HomePod or Apple TV?\nDo not include passwords, phone numbers, or personal info."
+            )
+        case .offline:
+            L10n.tr(
+                "可选：哪类设备显示离线？它在手机「米家」里能正常控制吗？Mac 和设备连在同一个路由器下吗？\n请勿填写密码、手机号等个人信息。",
+                "Optional: Which device is offline? Does it work in the Xiaomi Home app, and is your Mac on the same router?\nDo not include passwords, phone numbers, or personal info."
+            )
+        case .control:
+            L10n.tr(
+                "可选：在 Mac 面板还是苹果「家庭」里操作哪个开关/滑块没有反应？\n请勿填写密码、手机号等个人信息。",
+                "Optional: Which control failed to respond, and was it in the Mac panel or Apple Home?\nDo not include passwords, phone numbers, or personal info."
+            )
+        case .status:
+            L10n.tr(
+                "可选：哪项状态或挡位与设备实际情况不一致（例如已关闭仍显示开启、在「家庭」显示感叹号）？\n请勿填写密码、手机号等个人信息。",
+                "Optional: Which state or reading differs from the real device (e.g. shows On while off, or has an alert in Home)?\nDo not include passwords, phone numbers, or personal info."
+            )
+        case .other:
+            L10n.tr(
+                "可选：请简要描述遇到的问题或复现步骤。\n请勿填写密码、手机号等个人信息。",
+                "Optional: Briefly describe the issue or steps to reproduce.\nDo not include passwords, phone numbers, or personal info."
+            )
+        case nil:
+            L10n.tr(
+                "例如：哪台设备在「家庭」里显示感叹号，或扫码配对时提示什么。\n请勿填写密码、手机号等个人信息。",
+                "e.g. Which accessory shows an alert in Home, or what message appeared during pairing.\nPlease do not include passwords, phone numbers, or personal info."
+            )
         }
     }
 
