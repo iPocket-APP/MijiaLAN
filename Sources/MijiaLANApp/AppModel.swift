@@ -98,15 +98,28 @@ final class AppModel: ObservableObject {
         case sent(DiagnosticReport.UploadReceipt)
         case failed(String)
     }
+
+    enum DiagnosticFollowUpActivity: Equatable {
+        case idle
+        case verifyingLocalFix
+        case verified(DiagnosticReport.LocalVerification)
+        case confirmedResolved(code: String)
+        case failed(String)
+    }
+
     nonisolated static let diagnosticsUploadCooldownSeconds: TimeInterval = 60
     @Published private(set) var diagnosticsUpload: DiagnosticsUpload = .idle
     @Published private(set) var feedbackUpload: DiagnosticsUpload = .idle
     @Published private(set) var diagnosticsUploadCooldownUntil: Date?
+    @Published private(set) var savedDiagnosticRecord: DiagnosticReport.SavedRecord?
+    @Published private(set) var diagnosticFollowUpActivity: DiagnosticFollowUpActivity = .idle
+    var appVersionOverride: (version: String, build: String)?
 
     let store: HomeStore
     let bridge: HomeKitBridgeController
     let setupGuideProgress: SetupGuideProgress
     let opensSetupGuideOnLaunch: Bool
+    private let appDefaults: UserDefaults
     private let vault: SecretVault
     private let cloudTransport: (any MiHTTPTransport)?
     private let lanTransport: any MiioTransport
@@ -135,7 +148,9 @@ final class AppModel: ObservableObject {
         cloudTransport: (any MiHTTPTransport)? = nil,
         specs: DeviceSpecArchive = .standard,
         specTransport: (any MiHTTPTransport)? = nil,
-        ephemeralDefaultsSuite: String = "com.mijialan.MijiaLAN.dev"
+        ephemeralDefaultsSuite: String = "com.mijialan.MijiaLAN.dev",
+        diagnosticsDefaults: UserDefaults? = nil,
+        appVersionOverride: (version: String, build: String)? = nil
     ) {
         #if DEBUG
         let preview = environment["MIJIALAN_UI_PREVIEW"] == "1"
@@ -154,6 +169,12 @@ final class AppModel: ObservableObject {
         let defaultsSuite = ephemeral ? ephemeralDefaultsSuite : "com.mijialan.MijiaLAN.home"
         if ephemeral { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
         let bridgeDefaults = ephemeral ? (UserDefaults(suiteName: defaultsSuite) ?? .standard) : .standard
+        let resolvedDiagnosticsDefaults = diagnosticsDefaults ?? bridgeDefaults
+        self.appDefaults = resolvedDiagnosticsDefaults
+        self.appVersionOverride = appVersionOverride
+        if !preview {
+            self.savedDiagnosticRecord = DiagnosticReport.loadSavedRecord(from: resolvedDiagnosticsDefaults)
+        }
         self.vault = vault
         self.cloudTransport = cloudTransport
         self.specTransport = specTransport
@@ -453,8 +474,43 @@ final class AppModel: ObservableObject {
 
     // MARK: Diagnostics
 
+    var currentAppVersionPair: (version: String, build: String) {
+        if let appVersionOverride { return appVersionOverride }
+        let info = Bundle.main.infoDictionary
+        return (
+            info?["CFBundleShortVersionString"] as? String ?? "",
+            info?["CFBundleVersion"] as? String ?? ""
+        )
+    }
+
+    var formattedCurrentAppVersion: String {
+        let current = currentAppVersionPair
+        switch (current.version.isEmpty, current.build.isEmpty) {
+        case (false, false): return "\(current.version) (\(current.build))"
+        case (false, true): return current.version
+        case (true, false): return current.build
+        case (true, true): return "—"
+        }
+    }
+
+    var hasUpdatedSinceSavedDiagnostic: Bool {
+        guard let record = savedDiagnosticRecord else { return false }
+        let current = currentAppVersionPair
+        guard !(current.version.isEmpty && current.build.isEmpty),
+              !(record.appVersion.isEmpty && record.appBuild.isEmpty) else {
+            return false
+        }
+        return DiagnosticReport.compareVersions(
+            current: current,
+            recorded: (record.appVersion, record.appBuild)
+        ) == .orderedDescending
+    }
+
     var isBusyWithDiagnostics: Bool {
-        diagnosticsExport == .collecting || diagnosticsUpload == .sending || feedbackUpload == .sending
+        if case .verifyingLocalFix = diagnosticFollowUpActivity {
+            return true
+        }
+        return diagnosticsExport == .collecting || diagnosticsUpload == .sending || feedbackUpload == .sending
     }
 
     func remainingDiagnosticsCooldownSeconds(at now: Date = Date()) -> Int {
@@ -462,15 +518,117 @@ final class AppModel: ObservableObject {
         return max(0, Int(ceil(until.timeIntervalSince(now))))
     }
 
+    private func makeFollowUpContext(
+        parentCode rawParentCode: String?,
+        outcome: DiagnosticReport.FollowUpOutcome = .stillReproducing
+    ) throws -> DiagnosticReport.FollowUpContext? {
+        guard let trimmed = rawParentCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        guard let normalized = DiagnosticReport.normalizeReportCode(trimmed) else {
+            throw DiagnosticReport.UploadError.invalidParentCode
+        }
+        if let record = savedDiagnosticRecord, record.code == normalized {
+            var resolvedList: [String] = []
+            if case .verified(let check) = diagnosticFollowUpActivity {
+                resolvedList = check.resolvedFindings
+            }
+            return DiagnosticReport.FollowUpContext(
+                parentCode: normalized,
+                outcome: outcome,
+                previousAppVersion: record.appVersion.isEmpty ? nil : record.appVersion,
+                previousFindings: record.baseline.findingCodes,
+                resolvedFindings: resolvedList
+            )
+        }
+        return DiagnosticReport.FollowUpContext(
+            parentCode: normalized,
+            outcome: outcome
+        )
+    }
+
+    private func persistUploadedDiagnostic(
+        receipt: DiagnosticReport.UploadReceipt,
+        baseline: DiagnosticReport.BaselineSnapshot,
+        category: DiagnosticReport.FeedbackCategory?
+    ) {
+        let ver = currentAppVersionPair
+        let record = DiagnosticReport.SavedRecord(
+            code: receipt.code,
+            submittedAt: Date(),
+            expiresAt: receipt.expiresAt,
+            appVersion: ver.version,
+            appBuild: ver.build,
+            categoryRawValue: category?.rawValue,
+            baseline: baseline
+        )
+        savedDiagnosticRecord = record
+        diagnosticFollowUpActivity = .idle
+        if !usesPreviewDevices {
+            DiagnosticReport.saveRecord(record, to: appDefaults)
+        }
+    }
+
+    /// Runs a purely local live LAN & Bonjour diagnostic sample and diffs it against the stored baseline—zero HTTP calls.
+    func verifySavedDiagnosticFix() {
+        guard let record = savedDiagnosticRecord, !isBusyWithDiagnostics else { return }
+        diagnosticFollowUpActivity = .verifyingLocalFix
+        Task { [weak self] in
+            guard let self else { return }
+            let sampled = await DiagnosticReport.sampleLiveTelemetry(model: self, category: record.category)
+            let verification = DiagnosticReport.evaluateLocalFix(
+                against: record.baseline,
+                category: record.category,
+                current: sampled.baseline
+            )
+            self.diagnosticFollowUpActivity = .verified(verification)
+        }
+    }
+
+    /// Marks the saved report as resolved locally and clears the stored baseline—zero HTTP calls.
+    func confirmSavedDiagnosticResolved() {
+        guard let record = savedDiagnosticRecord, !isBusyWithDiagnostics else { return }
+        let clearedCode = record.code
+        savedDiagnosticRecord = nil
+        if !usesPreviewDevices {
+            DiagnosticReport.saveRecord(nil, to: appDefaults)
+        }
+        diagnosticFollowUpActivity = .confirmedResolved(code: clearedCode)
+    }
+
+    func dismissSavedDiagnosticRecord() {
+        savedDiagnosticRecord = nil
+        diagnosticFollowUpActivity = .idle
+        if !usesPreviewDevices {
+            DiagnosticReport.saveRecord(nil, to: appDefaults)
+        }
+    }
+
     /// Sends the zero-privacy report to our diagnostics Worker only when the user explicitly clicks the button,
     /// capped at once per 60 seconds matching the Worker edge rate limit.
-    func sendDiagnostics(endpoint: URL? = nil, session: URLSession? = nil) {
+    func sendDiagnostics(
+        followUpParentCode: String? = nil,
+        followUpOutcome: DiagnosticReport.FollowUpOutcome = .stillReproducing,
+        endpoint: URL? = nil,
+        session: URLSession? = nil
+    ) {
         guard !isBusyWithDiagnostics, remainingDiagnosticsCooldownSeconds() == 0 else { return }
+        let followUp: DiagnosticReport.FollowUpContext?
+        do {
+            followUp = try makeFollowUpContext(parentCode: followUpParentCode, outcome: followUpOutcome)
+        } catch {
+            diagnosticsUpload = .failed(Self.describe(error))
+            return
+        }
         diagnosticsUpload = .sending
         Task { [weak self] in
             guard let self else { return }
             do {
-                let receipt = try await DiagnosticReport.upload(model: self, endpoint: endpoint, session: session)
+                let (receipt, baseline) = try await DiagnosticReport.uploadCapturingBaseline(
+                    model: self, followUp: followUp, endpoint: endpoint, session: session
+                )
+                self.persistUploadedDiagnostic(receipt: receipt, baseline: baseline, category: nil)
                 self.diagnosticsUpload = .sent(receipt)
                 self.armDiagnosticsCooldown(seconds: Self.diagnosticsUploadCooldownSeconds)
             } catch let error as DiagnosticReport.UploadError {
@@ -488,16 +646,42 @@ final class AppModel: ObservableObject {
     /// 60-second rate-limit cooldown as the Settings diagnostic button.
     func sendIssueFeedback(
         _ feedback: DiagnosticReport.Feedback,
+        followUpParentCode: String? = nil,
+        followUpOutcome: DiagnosticReport.FollowUpOutcome = .stillReproducing,
         endpoint: URL? = nil,
         session: URLSession? = nil
     ) {
-        guard !feedback.isEmpty, !isBusyWithDiagnostics, remainingDiagnosticsCooldownSeconds() == 0 else { return }
+        guard !isBusyWithDiagnostics, remainingDiagnosticsCooldownSeconds() == 0 else { return }
+        let followUp: DiagnosticReport.FollowUpContext?
+        do {
+            followUp = try makeFollowUpContext(parentCode: followUpParentCode, outcome: followUpOutcome)
+        } catch {
+            feedbackUpload = .failed(Self.describe(error))
+            return
+        }
+        var effectiveFeedback = feedback
+        if effectiveFeedback.category == nil,
+           let parentCode = followUp?.parentCode,
+           let saved = savedDiagnosticRecord,
+           saved.code == parentCode {
+            effectiveFeedback.category = saved.category
+        }
+        guard !effectiveFeedback.isEmpty || followUp != nil else { return }
         feedbackUpload = .sending
         Task { [weak self] in
             guard let self else { return }
             do {
-                let receipt = try await DiagnosticReport.upload(
-                    model: self, feedback: feedback, endpoint: endpoint, session: session
+                let (receipt, baseline) = try await DiagnosticReport.uploadCapturingBaseline(
+                    model: self,
+                    feedback: effectiveFeedback.isEmpty ? nil : effectiveFeedback,
+                    followUp: followUp,
+                    endpoint: endpoint,
+                    session: session
+                )
+                self.persistUploadedDiagnostic(
+                    receipt: receipt,
+                    baseline: baseline,
+                    category: effectiveFeedback.category
                 )
                 self.feedbackUpload = .sent(receipt)
                 self.armDiagnosticsCooldown(seconds: Self.diagnosticsUploadCooldownSeconds)

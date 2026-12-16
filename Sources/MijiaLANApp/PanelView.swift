@@ -410,7 +410,13 @@ private struct PanelPage: View {
                 HStack(spacing: 2) {
                     if model.isRediscovering { ProgressView().controlSize(.small).frame(width: 30, height: 30) }
                     else { ControlCenterIconButton(title: L10n.tr("重新扫描局域网", "Scan the LAN Again"), symbol: "arrow.clockwise") { model.rediscoverNow() } }
-                    ControlCenterIconButton(title: L10n.tr("遇到问题？", "Report an Issue"), symbol: "questionmark.circle") { navigate(.feedback) }
+                    ControlCenterIconButton(
+                        title: model.hasUpdatedSinceSavedDiagnostic
+                            ? L10n.tr("遇到问题？（可复检上次诊断）", "Report an Issue (Verify Previous Report)")
+                            : L10n.tr("遇到问题？", "Report an Issue"),
+                        symbol: "questionmark.circle",
+                        showsBadge: model.hasUpdatedSinceSavedDiagnostic
+                    ) { navigate(.feedback) }
                     ControlCenterIconButton(title: L10n.tr("设置", "Settings"), symbol: "gearshape") { navigate(.settings) }
                         .keyboardShortcut(",", modifiers: .command)
                 }
@@ -477,7 +483,11 @@ private struct PanelPage: View {
         case .setupGuide:
             SetupGuide(model: model, bridge: model.bridge, session: session, navigate: navigate, onFinish: dismissSetupGuide)
         case .feedback:
-            ControlCenterFeedback(model: model, draft: session.feedback)
+            ControlCenterFeedback(
+                model: model,
+                draft: session.feedback,
+                openImport: { navigate(.settingsImport) }
+            )
         case .device(let did):
             if let device = model.config.devices.first(where: { $0.did == did }) {
                 ControlCenterDeviceDetail(model: model, device: device).id(did)

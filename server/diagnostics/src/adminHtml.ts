@@ -1,4 +1,8 @@
-import type { DiagnosticReportDetailRow, DiagnosticReportSummaryRow } from "./store.ts";
+import type {
+	DiagnosticReportDetailRow,
+	DiagnosticReportSummaryRow,
+	RelatedDiagnosticReports,
+} from "./store.ts";
 import type { DiagnosticReportPayload } from "./validation.ts";
 
 function formatOsLabel(raw: string): string {
@@ -113,13 +117,19 @@ h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
 .badge-info { background: var(--info-bg); color: var(--info-fg); }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
-input[type="text"], input[type="password"] {
+input[type="text"], input[type="password"], select, textarea {
 	background: var(--bg);
 	color: var(--fg);
 	border: 1px solid var(--border);
 	border-radius: 8px;
 	padding: 7px 11px;
 	font-size: 13px;
+	font-family: inherit;
+}
+textarea {
+	width: 100%;
+	resize: vertical;
+	line-height: 1.45;
 }
 button, .btn {
 	display: inline-flex;
@@ -210,10 +220,11 @@ export function renderLoginPage(errorMessage?: string): string {
 	);
 }
 
-function buildDashboardHref(query: string, onlyFeedback: boolean): string {
+function buildDashboardHref(query: string, onlyFeedback: boolean, onlyFollowUp = false): string {
 	const params = new URLSearchParams();
 	if (query) params.set("q", query);
 	if (onlyFeedback) params.set("feedback", "1");
+	if (onlyFollowUp) params.set("followup", "1");
 	const qs = params.toString();
 	return qs ? `/admin?${qs}` : "/admin";
 }
@@ -222,6 +233,7 @@ export function renderDashboardPage(
 	rows: DiagnosticReportSummaryRow[],
 	query: string,
 	onlyFeedback = false,
+	onlyFollowUp = false,
 ): string {
 	const tableRows =
 		rows.length === 0
@@ -250,8 +262,25 @@ export function renderDashboardPage(
 								${r.feedback_message ? `<div style="margin-top:4px;max-width:280px;word-break:break-word;">${escapeHtml(truncateText(r.feedback_message, 68))}</div>` : ""}
 							</div>`
 							: `<span class="muted">—</span>`;
+						const followUpInfo = r.parent_code
+							? `<div class="muted" style="margin-top:4px;font-size:11.5px;">
+								↪ 关联 <a class="mono" href="/admin/reports/${encodeURIComponent(r.parent_code)}">${escapeHtml(r.parent_code)}</a>
+								${
+									r.follow_up_outcome === "verified_fixed"
+										? `<span class="badge badge-ok">已修复</span>`
+										: r.follow_up_outcome === "still_reproducing"
+											? `<span class="badge badge-warn">仍复现</span>`
+											: ""
+								}
+							</div>`
+							: "";
 						return `<tr>
-							<td class="mono"><a href="/admin/reports/${encodeURIComponent(r.code)}"><strong>${escapeHtml(r.code)}</strong></a></td>
+							<td>
+								<div class="toolbar">
+									<a class="mono" href="/admin/reports/${encodeURIComponent(r.code)}"><strong>${escapeHtml(r.code)}</strong></a>
+								</div>
+								${followUpInfo}
+							</td>
 							<td class="mono muted">${escapeHtml(r.day)}</td>
 							<td>${escapeHtml(r.app_version)} (${escapeHtml(r.build)})<div class="muted">${escapeHtml(formatOsLabel(r.macos))}</div></td>
 							<td>${feedbackCell}</td>
@@ -273,13 +302,15 @@ export function renderDashboardPage(
 				<div class="muted">零隐私模式：不含设备自定义名称、房间、实时读数值、DID 或网络地址 · 到期自动物理删除</div>
 			</div>
 			<div class="toolbar">
-				<a class="btn ${onlyFeedback ? "secondary" : ""}" href="${escapeHtml(buildDashboardHref(query, false))}">全部</a>
-				<a class="btn ${onlyFeedback ? "" : "secondary"}" href="${escapeHtml(buildDashboardHref(query, true))}">💬 仅看问题反馈</a>
+				<a class="btn ${!onlyFeedback && !onlyFollowUp ? "" : "secondary"}" href="${escapeHtml(buildDashboardHref(query, false, false))}">全部</a>
+				<a class="btn ${onlyFeedback ? "" : "secondary"}" href="${escapeHtml(buildDashboardHref(query, true, false))}">💬 仅看问题反馈</a>
+				<a class="btn ${onlyFollowUp ? "" : "secondary"}" href="${escapeHtml(buildDashboardHref(query, false, true))}">🔄 仅看复检跟进</a>
 				<form method="get" action="/admin" class="toolbar">
 					${onlyFeedback ? `<input type="hidden" name="feedback" value="1">` : ""}
+					${onlyFollowUp ? `<input type="hidden" name="followup" value="1">` : ""}
 					<input type="text" name="q" value="${escapeHtml(query)}" placeholder="搜索诊断码、型号或反馈描述" style="min-width:230px;">
 					<button type="submit" class="secondary">查询</button>
-					${query || onlyFeedback ? `<a class="btn secondary" href="/admin">重置</a>` : ""}
+					${query || onlyFeedback || onlyFollowUp ? `<a class="btn secondary" href="/admin">重置</a>` : ""}
 				</form>
 				<form method="post" action="/admin/logout">
 					<button type="submit" class="secondary">退出</button>
@@ -305,9 +336,159 @@ export function renderDashboardPage(
 	);
 }
 
+function renderCountDelta(before: number, after: number, unit = ""): string {
+	if (before === after) {
+		return `<span class="mono">${after}${unit}</span> <span class="muted">（无变化）</span>`;
+	}
+	const improved = after < before;
+	const cls = improved ? "badge-ok" : "badge-err";
+	const sign = after > before ? `+${after - before}` : `${after - before}`;
+	return `<span class="mono">${before}${unit} → <strong>${after}${unit}</strong></span> <span class="badge ${cls} mono">${sign}</span>`;
+}
+
+function renderFollowUpAndDiffSection(
+	row: DiagnosticReportDetailRow,
+	payload: DiagnosticReportPayload,
+	related?: RelatedDiagnosticReports,
+): string {
+	const sections: string[] = [];
+	const followUp = payload.followUp;
+	const parentCode = row.parent_code || followUp?.parentCode || "";
+
+	if (parentCode) {
+		const parent = related?.parent ?? null;
+		let parentPayload: DiagnosticReportPayload | null = null;
+		if (parent) {
+			try {
+				parentPayload = JSON.parse(parent.payload_json) as DiagnosticReportPayload;
+			} catch {
+				parentPayload = null;
+			}
+		}
+
+		const currentFindings = new Set(payload.findings ?? []);
+		const baseFindingsList = parentPayload?.findings ?? followUp?.previousFindings ?? [];
+		const baseFindings = new Set(baseFindingsList);
+
+		const resolvedFindings =
+			baseFindings.size > 0
+				? Array.from(baseFindings).filter((f) => !currentFindings.has(f))
+				: (followUp?.resolvedFindings ?? []);
+		const persistingFindings = Array.from(baseFindings).filter((f) => currentFindings.has(f));
+		const newFindings =
+			baseFindings.size > 0 ? Array.from(currentFindings).filter((f) => !baseFindings.has(f)) : [];
+
+		const outcomeValue = row.follow_up_outcome || followUp?.outcome || "";
+		const outcomeBadge =
+			outcomeValue === "verified_fixed"
+				? `<span class="badge badge-ok">用户反馈：已修复</span>`
+				: outcomeValue === "still_reproducing"
+					? `<span class="badge badge-warn">用户反馈：更新后仍有问题</span>`
+					: "";
+
+		const parentLinkHtml = parent
+			? `<a class="mono" href="/admin/reports/${encodeURIComponent(parent.code)}"><strong>${escapeHtml(parent.code)}</strong></a>`
+			: `<span class="mono"><strong>${escapeHtml(parentCode)}</strong></span> <span class="muted">（原报告已过期或不存在，以下基于脱敏摘要对比）</span>`;
+
+		const beforeVersion = parent
+			? `${parent.app_version} (${parent.build})`
+			: followUp?.previousAppVersion || "未知旧版本";
+		const afterVersion = `${row.app_version} (${row.build})`;
+
+		const metricsHtml = parent
+			? `<div class="grid" style="margin-top:10px;">
+				<div><div class="kv-label">版本演进</div><div class="kv-val mono">${escapeHtml(beforeVersion)} → <strong>${escapeHtml(afterVersion)}</strong></div></div>
+				<div><div class="kv-label">家庭配对变化</div><div class="kv-val">${parent.paired ? "已配对" : "未配对"} → <strong>${row.paired ? "已配对" : "未配对"}</strong></div></div>
+				<div><div class="kv-label">离线设备数变化</div><div class="kv-val">${renderCountDelta(parent.offline_count, row.offline_count, " 台")}</div></div>
+				<div><div class="kv-label">家庭感叹号失败项</div><div class="kv-val">${renderCountDelta(parent.failure_count, row.failure_count, " 项")}</div></div>
+				<div><div class="kv-label">缺规格设备变化</div><div class="kv-val">${renderCountDelta(parent.missing_spec_count, row.missing_spec_count, " 台")}</div></div>
+			</div>`
+			: `<div class="grid" style="margin-top:10px;">
+				<div><div class="kv-label">版本演进</div><div class="kv-val mono">${escapeHtml(beforeVersion)} → <strong>${escapeHtml(afterVersion)}</strong></div></div>
+				<div><div class="kv-label">当前离线 / 感叹号 / 缺规格</div><div class="kv-val">${row.offline_count} 台离线 · ${row.failure_count} 项失败 · ${row.missing_spec_count} 台缺规格</div></div>
+			</div>`;
+
+		const findingsDiffParts: string[] = [];
+		if (resolvedFindings.length > 0) {
+			findingsDiffParts.push(
+				`<div><span class="muted">已消除线索：</span>${resolvedFindings
+					.map((f) => `<span class="badge badge-ok mono">✓ ${escapeHtml(f)}</span>`)
+					.join(" ")}</div>`,
+			);
+		}
+		if (persistingFindings.length > 0) {
+			findingsDiffParts.push(
+				`<div><span class="muted">持续存在线索：</span>${persistingFindings
+					.map((f) => `<span class="badge badge-warn mono">⚠ ${escapeHtml(f)}</span>`)
+					.join(" ")}</div>`,
+			);
+		}
+		if (newFindings.length > 0) {
+			findingsDiffParts.push(
+				`<div><span class="muted">新出现线索：</span>${newFindings
+					.map((f) => `<span class="badge badge-err mono">+ ${escapeHtml(f)}</span>`)
+					.join(" ")}</div>`,
+			);
+		}
+		const findingsDiffHtml =
+			findingsDiffParts.length > 0
+				? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">${findingsDiffParts.join("")}</div>`
+				: `<div class="muted" style="margin-top:10px;">前后两次快照均无异常线索差异。</div>`;
+
+		sections.push(`<div class="card" style="border-color:var(--accent);">
+			<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+				<h2 style="margin:0;">🔄 复检前后对比（关联原诊断码 ${parentLinkHtml}）</h2>
+				<div class="toolbar">${outcomeBadge}</div>
+			</div>
+			${metricsHtml}
+			${findingsDiffHtml}
+		</div>`);
+	}
+
+	const children = related?.children ?? [];
+	if (children.length > 0) {
+		const childRows = children
+			.map((c) => {
+				const outcomeBadge =
+					c.follow_up_outcome === "verified_fixed"
+						? `<span class="badge badge-ok">用户确认已修复</span>`
+						: c.follow_up_outcome === "still_reproducing"
+							? `<span class="badge badge-warn">更新后仍有问题</span>`
+							: `<span class="muted">—</span>`;
+				return `<tr>
+					<td class="mono"><a href="/admin/reports/${encodeURIComponent(c.code)}"><strong>${escapeHtml(c.code)}</strong></a></td>
+					<td class="mono muted">${escapeHtml(c.day)}</td>
+					<td class="mono">${escapeHtml(c.app_version)} (${escapeHtml(c.build)})</td>
+					<td>${outcomeBadge}</td>
+					<td>离线 ${renderCountDelta(row.offline_count, c.offline_count)} · 感叹号 ${renderCountDelta(row.failure_count, c.failure_count)}</td>
+				</tr>`;
+			})
+			.join("\n");
+
+		sections.push(`<div class="card">
+			<h2>🔗 后续复检跟进记录（${children.length} 条）</h2>
+			<table>
+				<thead>
+					<tr>
+						<th>复检诊断码</th>
+						<th>日期 (UTC)</th>
+						<th>复检版本</th>
+						<th>复检结论</th>
+						<th>相对本报告指标变化</th>
+					</tr>
+				</thead>
+				<tbody>${childRows}</tbody>
+			</table>
+		</div>`);
+	}
+
+	return sections.join("\n");
+}
+
 export function renderReportDetailPage(
 	row: DiagnosticReportDetailRow,
 	payload: DiagnosticReportPayload,
+	related?: RelatedDiagnosticReports,
 ): string {
 	const allFailures = payload.devices.flatMap((d) =>
 		d.homeKitReadFailures.map((f) => ({ device: d, failure: f })),
@@ -683,6 +864,7 @@ export function renderReportDetailPage(
 			</div>`
 			: "";
 
+	const followUpSection = renderFollowUpAndDiffSection(row, payload, related);
 	const prettyJson = JSON.stringify(payload, null, 2);
 
 	return layout(
@@ -690,7 +872,9 @@ export function renderReportDetailPage(
 		`<div class="header">
 			<div>
 				<div class="muted"><a href="/admin">← 返回诊断列表</a></div>
-				<h1 class="mono" style="margin-top:4px;">${escapeHtml(row.code)}</h1>
+				<div class="toolbar" style="margin-top:4px;">
+					<h1 class="mono">${escapeHtml(row.code)}</h1>
+				</div>
 			</div>
 			<div class="toolbar">
 				<a class="btn secondary" href="/admin/reports/${encodeURIComponent(row.code)}/raw.json">下载 JSON</a>
@@ -701,6 +885,7 @@ export function renderReportDetailPage(
 		</div>
 
 		${feedbackSection}
+		${followUpSection}
 
 		<div class="card">
 			<div class="grid">

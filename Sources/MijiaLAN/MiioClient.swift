@@ -20,6 +20,7 @@ public actor MiioClient {
     private var nextRequestID = Int.random(in: 1...9_000)
     private var lastHelloAt: Date?
     private var lastAuthenticatedReplyAt: Date?
+    private var lastAuthenticatedAt: MonotonicClock.Instant?
     private var batchLimit = MiioClient.propertiesPerRequest
     private var unanswered: [MiotPropKey: MonotonicClock.Instant] = [:]
     private var propertyRetryAt: MonotonicClock.Instant?
@@ -160,6 +161,7 @@ public actor MiioClient {
             throw MiioError.unexpectedDevice
         }
         lastAuthenticatedReplyAt = Date()
+        lastAuthenticatedAt = .now
         self.clock = (header.stamp, .now)
         guard let json = Self.parseJSON(payload) else { throw MiioError.badResponse(L10n.tr("无法解析 JSON", "Could not parse JSON.")) }
         if let error = json["error"] {
@@ -198,6 +200,17 @@ public actor MiioClient {
         consecutivePropertyBackoffs = 0
         unanswered.removeAll()
         batchLimit = Self.propertiesPerRequest
+    }
+
+    func isBackingOffPropertyReads() -> Bool {
+        guard let propertyRetryAt else { return false }
+        return propertyRetryAt > .now
+    }
+
+    private func schedulePropertyRetryBackoff() {
+        let delayIndex = min(consecutivePropertyBackoffs, Self.propertyRetryDelays.count - 1)
+        consecutivePropertyBackoffs += 1
+        propertyRetryAt = MonotonicClock.now + Self.propertyRetryDelays[delayIndex]
     }
 
     func diagnosticEvidence() -> LANClientEvidence {
@@ -267,6 +280,7 @@ extension MiioClient {
         var fallback: LANPropertyReadFallback?
         var fallbackDeadline: MonotonicClock.Instant?
         var ackError: MiioError?
+        var silentDropError: MiioError?
         var start = 0
         while start < asked.count {
             try Task.checkCancellation()
@@ -276,6 +290,15 @@ extension MiioClient {
                 let batchRetries = consecutivePropertyBackoffs > 0 ? 0 : nil
                 values.merge(try await readChunk(did: did, chunk, retryCount: batchRetries)) { _, new in new }
                 answered = true
+            } catch MiioError.noEncryptedReply {
+                // Firmware such as isa.camera.hlzoom answers hello and miIO.info with the configured token, then
+                // silently drops every get_properties packet instead of returning -9999. Back off when the token was
+                // recently authenticated so health probes and property reads do not ping-pong in a tight loop.
+                if let authAt = lastAuthenticatedAt, MonotonicClock.now - authAt <= Self.clockMaxAge {
+                    silentDropError = .noEncryptedReply
+                    break
+                }
+                throw MiioError.noEncryptedReply
             } catch MiioError.deviceError(let code, let message) where code == Self.userAckTimeoutCode {
                 ackError = .deviceError(code: code, message: message)
                 if fallback == nil {
@@ -324,13 +347,17 @@ extension MiioClient {
             lastReadFallback = fallback
         }
         if answered {
-            consecutivePropertyBackoffs = 0
-            for property in failedSingles { unanswered[property] = MonotonicClock.now + Self.unansweredRetryDelay }
-        } else if let ackError {
-            let delayIndex = min(consecutivePropertyBackoffs, Self.propertyRetryDelays.count - 1)
-            consecutivePropertyBackoffs += 1
-            propertyRetryAt = MonotonicClock.now + Self.propertyRetryDelays[delayIndex]
-            throw ackError
+            if !values.isEmpty, !values.values.contains(where: \.isAvailable) {
+                // Every requested property returned a negative error code (e.g. -4003 / -4004 across the whole spec):
+                // back off background polling instead of hammering an unsupported LAN table every few seconds.
+                schedulePropertyRetryBackoff()
+            } else {
+                consecutivePropertyBackoffs = 0
+                for property in failedSingles { unanswered[property] = MonotonicClock.now + Self.unansweredRetryDelay }
+            }
+        } else if let rejected = ackError ?? silentDropError {
+            schedulePropertyRetryBackoff()
+            throw rejected
         }
         return values
     }

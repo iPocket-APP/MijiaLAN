@@ -799,6 +799,80 @@ struct CategoryMappingTests {
         #expect(try plan(s).services.isEmpty)
     }
 
+    @Test("Fresh-air ventilators map to native Air Purifier service with mode, favorite speed, child lock and PM2.5/filter sensors")
+    func freshAirVentilatorMapsToAirPurifier() throws {
+        let a1Spec = #"""
+        {"type": "urn:miot-spec-v2:device:air-fresh:0000A012:dmaker-a1:3", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:air-fresh:00007822:dmaker-a1:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:dmaker-a1:1", "format": "bool", "access": ["read", "write", "notify"]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:mode:00000008:dmaker-a1:1", "format": "uint8", "access": ["read", "write", "notify"],
+             "value-list": [{"value": 0, "description": "Auto"}, {"value": 1, "description": "Favorite"}, {"value": 2, "description": "Sleep"}]},
+            {"iid": 3, "type": "urn:miot-spec-v2:property:heater:00000026:dmaker-a1:1", "format": "bool", "access": ["read", "write", "notify"]}
+          ]},
+          {"iid": 3, "type": "urn:miot-spec-v2:service:environment:0000780A:dmaker-a1:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:pm2.5-density:00000034:dmaker-a1:1", "format": "float", "access": ["read", "notify"], "value-range": [0, 999, 1]}
+          ]},
+          {"iid": 4, "type": "urn:miot-spec-v2:service:filter:0000780B:dmaker-a1:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:filter-life-level:0000001E:dmaker-a1:1", "format": "uint8", "access": ["read", "notify"], "value-range": [0, 100, 1]}
+          ]},
+          {"iid": 5, "type": "urn:miot-spec-v2:service:physical-controls-locked:00007807:dmaker-a1:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:physical-controls-locked:0000001D:dmaker-a1:1", "format": "bool", "access": ["read", "write", "notify"]}
+          ]},
+          {"iid": 7, "type": "urn:miot-spec-v2:service:air-fresh-favorite:000078B6:dmaker-a1:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:fan-level:00000016:dmaker-a1:1", "format": "uint8", "access": ["read", "write", "notify"],
+             "value-list": [{"value": 0, "description": "60"}, {"value": 6, "description": "180"}, {"value": 12, "description": "300"}]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(a1Spec.utf8))
+        var s = DeviceSnapshot(
+            device: LocalDevice(did: "11", name: "新风机", model: "dmaker.airfresh.a1", host: "test", token: ""),
+            schema: schema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "dmaker.airfresh.a1"),
+            readings: [
+                "p:2:1": DeviceReading(value: .bool(true), code: 0),
+                "p:2:2": DeviceReading(value: .number(0), code: 0),
+                "p:3:1": DeviceReading(value: .number(18), code: 0),
+                "p:4:1": DeviceReading(value: .number(82), code: 0),
+                "p:5:1": DeviceReading(value: .bool(false), code: 0),
+                "p:7:1": DeviceReading(value: .number(12), code: 0),
+            ],
+            health: LANDeviceHealth(state: .online)
+        )
+        let p = try plan(s)
+        let main = try #require(p.services.first { $0.isPrimary })
+        #expect(main.type.rawValue == "BB") // Native Air Purifier, never Outlet ("47")
+        #expect(p.services.contains { $0.type.rawValue == "8D" }) // Air Quality sensor
+        #expect(p.services.contains { $0.type.rawValue == "BA" }) // Filter Maintenance
+
+        // Manual mode on dmaker-a1:3 selects Favorite (1), not 2 (which would be Sleep on A1).
+        #expect(value(p, main, "A8", s) == .uint8(1))
+        #expect(try commands(p, main, "A8", .uint8(0), s) == [.set("p:2:2", .number(1))])
+        #expect(try commands(p, main, "29", .float(100), s) == [.set("p:7:1", .number(12)), .set("p:2:2", .number(1)), .set("p:2:1", .bool(true))])
+        s.readings["p:2:2"] = DeviceReading(value: .number(1), code: 0)
+        #expect(value(p, main, "A8", s) == .uint8(0))
+    }
+
+    @Test("Cameras, video doorbells, multi-mode hubs and locks are excluded from Apple Home",
+          arguments: ["camera", "video-doorbell", "gateway", "lock"])
+    func unsupportedSecurityAndHubCategoriesExcludedFromHome(category: String) throws {
+        let spec = #"""
+        {"type": "urn:miot-spec-v2:device:\#(category):0000A01C:xiaomi-v1:1", "services": [
+          {"iid": 2, "type": "urn:miot-spec-v2:service:\#(category):0000782F:xiaomi-v1:1", "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:access-mode:000001DD:xiaomi-v1:1", "format": "uint8",
+             "access": ["read", "write", "notify"], "value-list": [
+               {"value": 0, "description": "LAN"}, {"value": 1, "description": "Wireless"}
+             ]}
+          ]}
+        ]}
+        """#
+        let schema = try JSONDecoder().decode(DeviceSchema.self, from: Data(spec.utf8))
+        let s = DeviceSnapshot(device: LocalDevice(did: "12", name: "设备", model: "xiaomi.\(category).v1", host: "test", token: ""),
+                               schema: schema, capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: "xiaomi.\(category).v1"))
+        #expect(!CapabilityHomeKitMapper.mapsToHome(s))
+        #expect(try plan(s).services.isEmpty)
+    }
+
     @Test("Diagnostic binding source formatting omits Swift Optional(...) reflection wrappers and user-facing labels")
     func cleanBindingSourceDescriptions() throws {
         let curtainPlan = try plan(try snapshot("dooya-m2", model: "dooya.curtain.m2"))

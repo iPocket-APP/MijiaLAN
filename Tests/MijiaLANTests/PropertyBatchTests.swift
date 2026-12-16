@@ -74,4 +74,49 @@ struct PropertyBatchTests {
         #expect(device.propertyBatchSizes.count > attempts.count)
         await api.shutdown()
     }
+
+    @Test("A device that answers miIO.info but silently drops get_properties stays online and backs off instead of ping-pong probing")
+    func silentGetPropertiesDropBacksOffWithoutOfflineLoop() async throws {
+        let network = FakeMiioNetwork()
+        let camera = network.add(host: "192.0.2.4", token: Self.token, deviceID: 4)
+        camera.model = "isa.camera.hlzoom"
+        camera.dropsGetProperties = true
+        let config = LocalHomeConfig(devices: [LocalDevice(did: "4", name: "摄像机", model: camera.model,
+                                                           host: camera.host, token: Self.token)])
+        let api = LANMiotAPI(config: { config }, transport: network)
+        #expect(try await api.deviceList().first?.isOnline == true)
+        let infoCountBefore = camera.receivedMethods.filter { $0 == "miIO.info" }.count
+
+        let keys = [MiotPropKey(did: "4", siid: 2, piid: 1), MiotPropKey(did: "4", siid: 2, piid: 2)]
+        #expect(try await api.getProps(keys).isEmpty)
+        let attemptsAfterFirst = camera.propertyBatchSizes.count
+        #expect(attemptsAfterFirst > 0)
+        #expect(await api.currentHealth()["4"]?.state == .online)
+
+        // Second poll hits propertyReadBackoff immediately: zero extra UDP attempts and zero extra miIO.info probes.
+        #expect(try await api.getProps(keys).isEmpty)
+        #expect(camera.propertyBatchSizes.count == attemptsAfterFirst)
+        #expect(camera.receivedMethods.filter { $0 == "miIO.info" }.count == infoCountBefore)
+        #expect((await api.diagnostics()["4"]?.endpoint?.backoffSeconds ?? 0) > 0)
+        await api.shutdown()
+    }
+
+    @Test("A device returning negative error codes for every property backs off subsequent background reads")
+    func allNegativePropertyCodesBackOff() async throws {
+        let network = FakeMiioNetwork()
+        let speaker = network.add(host: "192.0.2.5", token: Self.token, deviceID: 5, props: [:])
+        speaker.model = "xiaomi.wifispeaker.lx06"
+        let client = MiioClient(host: speaker.host, token: speaker.token, transport: network, retries: 0)
+        let props = [(siid: 2, piid: 1), (siid: 2, piid: 2)]
+
+        let first = try await client.readProperties(did: "5", props)
+        #expect(first.values.allSatisfy { !$0.isAvailable && $0.code == -4003 })
+        #expect(speaker.propertyBatchSizes == [2])
+        #expect(await client.diagnosticEvidence().backoffSeconds > 0)
+
+        await #expect(throws: MiioError.propertyReadBackoff) {
+            _ = try await client.readProperties(did: "5", props)
+        }
+        #expect(speaker.propertyBatchSizes == [2])
+    }
 }

@@ -990,6 +990,7 @@ private struct DiagnosticsExportRow: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 uploadStatusView
+                savedFollowUpStatusView
                 exportStatusView
 
                 if model.diagnosticsUploadCooldownUntil != nil {
@@ -1001,6 +1002,8 @@ private struct DiagnosticsExportRow: View {
                     actionButtons(cooldownRemaining: 0)
                         .padding(.top, 2)
                 }
+
+                savedFollowUpActionsView
 
                 HStack(spacing: 12) {
                     if case .exported(let url) = model.diagnosticsExport {
@@ -1084,8 +1087,13 @@ private struct DiagnosticsExportRow: View {
                     }
                     .textSelection(.enabled)
                 }
-                Text(L10n.tr("反馈问题时请附上该诊断码。", "Include this code when reporting your issue."))
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                if let parent = receipt.parentCode {
+                    Text(L10n.tr("已关联上次诊断码 \(parent) 供更新前后对比。", "Linked to previous code \(parent) for before/after comparison."))
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                } else {
+                    Text(L10n.tr("反馈问题时请附上该诊断码。", "Include this code when reporting your issue."))
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                }
             }
         case .failed(let message):
             HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -1094,6 +1102,85 @@ private struct DiagnosticsExportRow: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var savedFollowUpStatusView: some View {
+        if case .sent = model.diagnosticsUpload {
+            EmptyView()
+        } else if let record = model.savedDiagnosticRecord {
+            let updated = model.hasUpdatedSinceSavedDiagnostic
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(updated ? Color.accentColor : Color.secondary)
+                        .frame(width: 6, height: 6)
+                    HStack(spacing: 4) {
+                        Text(updated
+                            ? L10n.tr("上次诊断（已更新，可复检）", "Previous report (updated)")
+                            : L10n.tr("上次诊断", "Previous report"))
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(record.code)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+                if case .verified(let check) = model.diagnosticFollowUpActivity {
+                    Text(check.summaryText)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(check.verdict == .looksResolved ? .green : (check.verdict == .improved ? Color.accentColor : .secondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if case .failed(let message) = model.diagnosticFollowUpActivity {
+                    Text(message)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var savedFollowUpActionsView: some View {
+        if let record = model.savedDiagnosticRecord {
+            let onCooldown = model.remainingDiagnosticsCooldownSeconds() > 0
+            HStack(spacing: 10) {
+                if case .sent = model.diagnosticsUpload {
+                    EmptyView()
+                } else {
+                    Button(copiedCode == record.code ? L10n.tr("已复制", "Copied") : L10n.tr("复制上次诊断码", "Copy Previous Code")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(record.code, forType: .string)
+                        copiedCode = record.code
+                    }
+                }
+                Button(L10n.tr("本地复检", "Local Check")) {
+                    model.verifySavedDiagnosticFix()
+                }
+                .disabled(model.isBusyWithDiagnostics)
+
+                if case .verified(let check) = model.diagnosticFollowUpActivity,
+                   check.verdict == .looksResolved {
+                    Button(L10n.tr("已解决 · 清除", "Resolved · Clear")) {
+                        model.confirmSavedDiagnosticResolved()
+                    }
+                    .disabled(model.isBusyWithDiagnostics)
+                } else {
+                    Button(L10n.tr("关联此码重发", "Send Follow-up")) {
+                        copiedCode = nil
+                        model.sendDiagnostics(followUpParentCode: record.code)
+                    }
+                    .disabled(model.isBusyWithDiagnostics || onCooldown)
+
+                    Button(L10n.tr("清除记录", "Clear")) {
+                        model.dismissSavedDiagnosticRecord()
+                    }
+                    .disabled(model.isBusyWithDiagnostics)
+                }
+            }
+            .buttonStyle(.link)
+            .font(.system(size: 11))
         }
     }
 

@@ -141,28 +141,28 @@ public enum CapabilityHomeKitMapper {
             let category = s.schema.category
             let type: HAPServiceType = switch category {
             case "fan": .fanV2
-            case "air-purifier": HAPServiceType(rawValue: "BB")
+            case "air-purifier", "air-fresh": HAPServiceType(rawValue: "BB")
             case "light": .lightbulb
             case "switch": .switch
             default: .outlet
             }
             let key = type.rawValue
             builder.service(key, type: type, primary: true)
-            let active = ["fan", "air-purifier"].contains(category)
+            let active = ["fan", "air-purifier", "air-fresh"].contains(category)
             builder.add(key, type: active ? .active : .on, format: active ? .uint8 : .bool,
                         binding: .property(power.id, active ? .active : .direct), writable: true, min: active ? 0 : nil, max: active ? 1 : nil)
             consumed.insert(power.id)
             if category == "fan" {
                 addFanCharacteristics(s, siid: power.siid, allowCrossServiceSpeed: true, key: key, into: &builder, consumed: &consumed)
-            } else if category == "air-purifier" {
+            } else if ["air-purifier", "air-fresh"].contains(category) {
                 builder.add(key, type: HAPCharacteristicType(rawValue: "A9"), format: .uint8, binding: .property(power.id, .running), min: 0, max: 2)
                 let mode = s.capability(category, "mode")
                 if let mode {
                     builder.add(key, type: HAPCharacteristicType(rawValue: "A8"), format: .uint8, binding: .property(mode.id, .purifierMode), writable: true, min: 0, max: 1)
                 }
-                // Home's manual speed is the favorite level, which the purifier only follows in Favorite mode.
+                // Home's manual speed is the favorite level, which the purifier or ventilator only follows in Favorite mode.
                 if let favorite = favoriteLevel(s) {
-                    let select = mode.flatMap { m in option(m, ["favorite"]).map { (id: m.id, value: $0) } }
+                    let select = mode.flatMap { m in option(m, ["favorite", "favourite"]).map { (id: m.id, value: $0) } }
                     builder.add(key, type: .rotationSpeed, format: .float, binding: .property(favorite.capability.id, .fanLevel(favorite.values, mode: select)),
                                 writable: true, min: 0, max: 100, step: 100 / Double(favorite.values.count), unit: .percentage)
                     consumed.insert(favorite.capability.id)
@@ -327,9 +327,14 @@ public enum CapabilityHomeKitMapper {
     /// Fan modes that let the device choose its own speed, such as dmaker's Smart.
     static let autoModes: Set<String> = ["auto", "automatic", "smart", "smartwind"]
 
-    /// Categories Apple Home has no HAP bridge service for (smart speakers also reject LAN MIoT property reads,
-    /// and HAP restricts Television services to standalone accessories rather than bridged devices).
-    static let unsupportedHomeCategories: Set<String> = ["speaker", "television", "stb", "tv-box", "split-tv"]
+    /// Categories Apple Home has no safe or meaningful HAP bridge representation for: smart speakers reject LAN MIoT
+    /// property reads, HAP restricts Television services to standalone accessories, and cameras, doorbells, multi-mode
+    /// hubs and locks have no LAN primary control service (bridging their secondary settings would expose hub network
+    /// link-mode selectors or internal camera toggles as loose Home switches).
+    static let unsupportedHomeCategories: Set<String> = [
+        "speaker", "television", "stb", "tv-box", "split-tv",
+        "camera", "video-doorbell", "gateway", "lock",
+    ]
 
     /// The percentage speed, wherever the vendor put it: dmaker fans keep it in their own service, and some
     /// Xiaomi fans name it fan-level beside the gear list.
@@ -477,10 +482,11 @@ public enum CapabilityHomeKitMapper {
         return (off[0].value, on.value)
     }
 
-    /// A purifier's favorite level: a choice in its favorite service, or an integer range such as zhimi's 0–14.
+    /// A purifier or fresh-air ventilator's favorite level: a choice in its favorite service, or an integer range such as zhimi's 0–14.
     static func favoriteLevel(_ s: DeviceSnapshot) -> (capability: DeviceCapability, values: [Int])? {
         for c in s.capabilities where c.kind == .property && c.readable && c.writable
-            && (["favorite-level", "favorite-fan-level"].contains(c.name) || c.service == "air-purifier-favorite" && c.name == "fan-level") {
+            && (["favorite-level", "favorite-fan-level"].contains(c.name)
+                || ["air-purifier-favorite", "air-fresh-favorite"].contains(c.service) && c.name == "fan-level") {
             if c.control == .choice, (2...20).contains(c.options.count), zip(c.options, c.options.dropFirst()).allSatisfy({ $0.value < $1.value }) {
                 return (c, c.options.map(\.value))
             }
@@ -839,7 +845,9 @@ public enum CapabilityHomeKitMapper {
                 let mired = (1_000_000 / n).rounded()
                 guard mired.isFinite, mired >= Double(Int32.min), mired <= Double(Int32.max) else { return nil }
                 return .int32(Int32(mired))
-            case .purifierMode: return n.map { .uint8($0 == 0 ? 1 : 0) }
+            case .purifierMode:
+                let auto = option(c, autoModes) ?? 0
+                return n.map { .uint8($0 == Double(auto) ? 1 : 0) }
             case .filterChange: return n.map { .uint8($0 <= 0 ? 1 : 0) }
             case .airQuality:
                 // Use the historical HJ 633-2012 PM2.5 breakpoints as fixed thresholds for device readings.
@@ -962,7 +970,12 @@ public enum CapabilityHomeKitMapper {
                 if n == 1 { return [.set(id, .number(Double(auto)))] }
                 // Leaving auto picks the first other mode; a fan already in a manual mode keeps it.
                 return s.value(id)?.doubleValue == Double(auto) ? [.set(id, .number(Double(manual)))] : []
-            case .purifierMode: return [.set(id, .number(n == 1 ? 0 : 2))]
+            case .purifierMode:
+                let auto = option(c, autoModes) ?? 0
+                let manual = option(c, ["favorite", "favourite", "manual"])
+                    ?? c.options.first(where: { $0.value != auto })?.value
+                    ?? 2
+                return [.set(id, .number(Double(n == 1 ? auto : manual)))]
             case .toggle(let off, let on): return [.set(id, .number(Double(n != 0 ? on : off)))]
             case .mode(let mode, _, let off):
                 if n != 0 { return [.set(id, .number(Double(mode)))] }

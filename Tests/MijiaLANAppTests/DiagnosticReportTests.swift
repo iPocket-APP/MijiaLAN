@@ -702,6 +702,233 @@ struct DiagnosticReportTests {
             #expect(zh != en)
         }
     }
+
+    @Test("Local fix verification diffs baseline findings, protocol models, and three-state verdicts without network calls")
+    func localFixEvaluationAndCodeNormalization() {
+        #expect(DiagnosticReport.normalizeReportCode("  mj-7k4p 9x2a ") == "MJ-7K4P-9X2A")
+        #expect(DiagnosticReport.normalizeReportCode("7k4p9x2a") == "MJ-7K4P-9X2A")
+        #expect(DiagnosticReport.normalizeReportCode("MJ-0000-1111") == nil) // 0 and 1 excluded from alphabet
+
+        #expect(DiagnosticReport.compareVersions(current: ("0.5.4", "55"), recorded: ("0.5.3", "54")) == .orderedDescending)
+        #expect(DiagnosticReport.compareVersions(current: ("0.5.4", "55"), recorded: ("0.5.4", "54")) == .orderedDescending)
+        #expect(DiagnosticReport.compareVersions(current: ("0.5.4", "55"), recorded: ("0.5.4", "55")) == .orderedSame)
+
+        let brokenBaseline = DiagnosticReport.BaselineSnapshot(
+            paired: true,
+            deviceCount: 3,
+            offlineCount: 1,
+            offlineModels: ["yeelink.light.ceiling10"],
+            tokenRejectedModels: ["yeelink.light.ceiling10"],
+            protocolErrorModels: ["dmaker.airfresh.a1"],
+            differentSubnetCount: 1,
+            missingSpecCount: 0,
+            missingSpecModels: [],
+            homeFailureCount: 4,
+            findingCodes: ["tokenRejected", "deviceOnDifferentSubnet", "propertyActionFailed", "homeKitReadFailures"]
+        )
+
+        // 1. Protocol issue still reproducing -> .issuesPersist
+        let stillBrokenCurrent = DiagnosticReport.BaselineSnapshot(
+            paired: true,
+            deviceCount: 3,
+            offlineCount: 0,
+            offlineModels: [],
+            protocolErrorModels: ["dmaker.airfresh.a1"],
+            missingSpecCount: 0,
+            missingSpecModels: [],
+            homeFailureCount: 2,
+            findingCodes: ["propertyActionFailed", "homeKitReadFailures"]
+        )
+        let persistingCheck = DiagnosticReport.evaluateLocalFix(
+            against: brokenBaseline,
+            category: .control,
+            current: stillBrokenCurrent
+        )
+        #expect(persistingCheck.verdict == .issuesPersist)
+        #expect(persistingCheck.resolvedFindings == ["tokenRejected", "deviceOnDifferentSubnet"])
+        #expect(persistingCheck.persistingFindings == ["propertyActionFailed", "homeKitReadFailures"])
+
+        // 2. Protocol & HomeKit failures completely fixed after update, only user's offline/tokenRejected light remains -> .improved
+        let improvedCurrent = DiagnosticReport.BaselineSnapshot(
+            paired: true,
+            deviceCount: 3,
+            offlineCount: 1,
+            offlineModels: ["yeelink.light.ceiling10"],
+            tokenRejectedModels: ["yeelink.light.ceiling10"],
+            protocolErrorModels: [],
+            differentSubnetCount: 0,
+            missingSpecCount: 0,
+            missingSpecModels: [],
+            homeFailureCount: 0,
+            findingCodes: ["tokenRejected"]
+        )
+        let improvedCheck = DiagnosticReport.evaluateLocalFix(
+            against: brokenBaseline,
+            category: .control,
+            current: improvedCurrent
+        )
+        #expect(improvedCheck.verdict == .improved)
+        #expect(improvedCheck.resolvedProtocolModels == ["dmaker.airfresh.a1"])
+
+        // 3. Everything cleared -> .looksResolved
+        let healedCurrent = DiagnosticReport.BaselineSnapshot(
+            paired: true,
+            deviceCount: 3,
+            offlineCount: 0,
+            offlineModels: [],
+            missingSpecCount: 0,
+            missingSpecModels: [],
+            homeFailureCount: 0,
+            findingCodes: []
+        )
+        let resolvedCheck = DiagnosticReport.evaluateLocalFix(
+            against: brokenBaseline,
+            category: .control,
+            current: healedCurrent
+        )
+        #expect(resolvedCheck.verdict == .looksResolved)
+        #expect(resolvedCheck.persistingFindings.isEmpty)
+    }
+
+    @Test("Post-update local follow-up workflow persists zero-token local baselines, never makes status queries, and clears resolved records offline")
+    func postUpdateFollowUpWorkflow() async throws {
+        let diagSuiteName = "com.mijialan.tests.diagpersist.\(UUID().uuidString)"
+        let sharedDiagDefaults = try #require(UserDefaults(suiteName: diagSuiteName))
+        defer { sharedDiagDefaults.removePersistentDomain(forName: diagSuiteName) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubDiagnosticsURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let uploadURL = try #require(URL(string: "https://diagnostics.ipocket.xyz/api/v1/diagnostics?case=followup"))
+        defer {
+            StubDiagnosticsURLProtocol.removeHandler(for: uploadURL)
+        }
+
+        let httpCounter = LockedCounter()
+        let capturedBodies = LockedBodies()
+
+        StubDiagnosticsURLProtocol.setHandler(for: uploadURL) { request in
+            httpCounter.increment()
+            if let body = readURLRequestBody(request) {
+                capturedBodies.append(body)
+            }
+            let callIndex = httpCounter.value
+            let response = try #require(HTTPURLResponse(
+                url: uploadURL, statusCode: 201, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            ))
+            if callIndex == 1 {
+                let json = #"{"code":"MJ-7K4P-9X2A","expiresAt":"2027-01-20T00:00:00Z","retentionDays":30}"#
+                return (response, Data(json.utf8))
+            } else {
+                let json = #"{"code":"MJ-8M3Q-4W5E","expiresAt":"2027-01-22T00:00:00Z","retentionDays":30,"parentCode":"MJ-7K4P-9X2A"}"#
+                return (response, Data(json.utf8))
+            }
+        }
+
+        // 1. User submits an issue on v0.5.3 (54)
+        let suiteV1 = "com.mijialan.tests.ephem1.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteV1) }
+        do {
+            let modelV1 = AppModel(
+                environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+                secretStorage: .memory(),
+                ephemeralDefaultsSuite: suiteV1,
+                diagnosticsDefaults: sharedDiagDefaults,
+                appVersionOverride: ("0.5.3", "54")
+            )
+            defer { modelV1.shutdown() }
+
+            modelV1.sendIssueFeedback(
+                .init(category: .offline, message: "新风机在家庭显示无响应"),
+                endpoint: uploadURL,
+                session: session
+            )
+            for _ in 0..<80 where modelV1.feedbackUpload == .sending {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            #expect(modelV1.savedDiagnosticRecord?.code == "MJ-7K4P-9X2A")
+            #expect(modelV1.savedDiagnosticRecord?.appVersion == "0.5.3")
+            #expect(!modelV1.hasUpdatedSinceSavedDiagnostic)
+        }
+
+        #expect(httpCounter.value == 1)
+
+        // 2. App updates to v0.5.4 (55) and relaunches: loads saved record locally with ZERO background HTTP calls
+        let suiteV2 = "com.mijialan.tests.ephem2.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suiteV2) }
+        let modelV2 = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: .memory(),
+            ephemeralDefaultsSuite: suiteV2,
+            diagnosticsDefaults: sharedDiagDefaults,
+            appVersionOverride: ("0.5.4", "55")
+        )
+        defer { modelV2.shutdown() }
+
+        try await Task.sleep(nanoseconds: 60_000_000)
+        #expect(httpCounter.value == 1) // Zero background telemetry after update launch
+        #expect(modelV2.savedDiagnosticRecord?.code == "MJ-7K4P-9X2A")
+        #expect(modelV2.hasUpdatedSinceSavedDiagnostic)
+
+        // 3. Explicit linked follow-up report sends one-way parentCode + previousAppVersion (zero followUpToken)
+        modelV2.sendIssueFeedback(
+            .init(category: nil, message: "更新到 0.5.4 后补充复检"),
+            followUpParentCode: "MJ-7K4P-9X2A",
+            endpoint: uploadURL,
+            session: session
+        )
+        for _ in 0..<80 where modelV2.feedbackUpload == .sending {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(httpCounter.value == 2)
+        let secondUploadBody = try #require(capturedBodies.items.last)
+        let secondJson = try #require(JSONSerialization.jsonObject(with: secondUploadBody) as? [String: Any])
+        let followUpJson = try #require(secondJson["followUp"] as? [String: Any])
+        #expect(followUpJson["parentCode"] as? String == "MJ-7K4P-9X2A")
+        #expect(followUpJson["followUpToken"] == nil)
+        #expect(followUpJson["previousAppVersion"] as? String == "0.5.3")
+        #expect(followUpJson["outcome"] as? String == "still_reproducing")
+        // Inherits previous category (.offline) when user leaves category blank during follow-up
+        #expect((secondJson["feedback"] as? [String: Any])?["category"] as? String == "offline")
+
+        // New receipt becomes the active saved record
+        #expect(modelV2.savedDiagnosticRecord?.code == "MJ-8M3Q-4W5E")
+
+        // 4. Confirming resolved is 100% local: zero HTTP calls and wipes the SavedRecord from UserDefaults
+        modelV2.confirmSavedDiagnosticResolved()
+        #expect(httpCounter.value == 2)
+        #expect(modelV2.savedDiagnosticRecord == nil)
+        #expect(DiagnosticReport.loadSavedRecord(from: sharedDiagDefaults) == nil)
+        #expect(modelV2.diagnosticFollowUpActivity == .confirmedResolved(code: "MJ-8M3Q-4W5E"))
+    }
+}
+
+private func readURLRequestBody(_ request: URLRequest) -> Data? {
+    if let body = request.httpBody { return body }
+    guard let stream = request.httpBodyStream else { return nil }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while stream.hasBytesAvailable {
+        let count = stream.read(&buffer, maxLength: buffer.count)
+        if count > 0 {
+            data.append(buffer, count: count)
+        } else {
+            break
+        }
+    }
+    return data
+}
+
+private final class LockedBodies: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Data] = []
+    func append(_ data: Data) { lock.withLock { storage.append(data) } }
+    var items: [Data] { lock.withLock { storage } }
 }
 
 private final class LockedCounter: @unchecked Sendable {

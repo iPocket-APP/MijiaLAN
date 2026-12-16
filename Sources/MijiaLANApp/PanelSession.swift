@@ -96,9 +96,31 @@ final class PanelManualDraft: ObservableObject {
 final class PanelFeedbackDraft: ObservableObject {
     @Published var category: DiagnosticReport.FeedbackCategory?
     @Published var message = ""
+    @Published var linkSavedReport = false
+    @Published var showsManualCodeField = false
+    @Published var manualParentCode = ""
 
     var hasContent: Bool {
         category != nil || !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var trimmedManualCode: String {
+        manualParentCode.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isManualCodeValid: Bool {
+        guard showsManualCodeField, !trimmedManualCode.isEmpty else { return true }
+        return DiagnosticReport.normalizeReportCode(trimmedManualCode) != nil
+    }
+
+    func activeFollowUpCode(savedCode: String?) -> String? {
+        if showsManualCodeField, !trimmedManualCode.isEmpty {
+            return DiagnosticReport.normalizeReportCode(trimmedManualCode) ?? trimmedManualCode
+        }
+        if linkSavedReport, let savedCode {
+            return savedCode
+        }
+        return nil
     }
 
     func buildFeedback() -> DiagnosticReport.Feedback {
@@ -109,6 +131,9 @@ final class PanelFeedbackDraft: ObservableObject {
     func clear() {
         category = nil
         message = ""
+        linkSavedReport = false
+        showsManualCodeField = false
+        manualParentCode = ""
     }
 }
 

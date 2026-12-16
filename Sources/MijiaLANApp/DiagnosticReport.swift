@@ -61,10 +61,24 @@ enum DiagnosticReport {
         let code: String
         let expiresAt: String?
         let retentionDays: Int?
+        let parentCode: String?
+
+        nonisolated init(
+            code: String,
+            expiresAt: String? = nil,
+            retentionDays: Int? = nil,
+            parentCode: String? = nil
+        ) {
+            self.code = code
+            self.expiresAt = expiresAt
+            self.retentionDays = retentionDays
+            self.parentCode = parentCode
+        }
     }
 
     enum UploadError: LocalizedError, Equatable {
         case invalidPayload
+        case invalidParentCode
         case insecureEndpoint
         case payloadTooLarge
         case rateLimited(retryAfterSeconds: Int?)
@@ -75,6 +89,8 @@ enum DiagnosticReport {
             switch self {
             case .invalidPayload:
                 L10n.tr("无法生成诊断报告", "Could not build the diagnostic report.")
+            case .invalidParentCode:
+                L10n.tr("关联诊断码格式不正确（应为 MJ-XXXX-XXXX）", "Invalid parent diagnostic code format (expected MJ-XXXX-XXXX).")
             case .insecureEndpoint:
                 L10n.tr("诊断服务地址必须使用 HTTPS", "The diagnostics endpoint must use HTTPS.")
             case .payloadTooLarge:
@@ -116,6 +132,10 @@ enum DiagnosticReport {
         var multipleDeviceSubnets: Bool
         var duplicateHostCount: Int
         var subnetByDeviceID: [String: SubnetRelation]
+
+        nonisolated var differentSubnetCount: Int {
+            subnetByDeviceID.values.filter { $0 == .differentSubnet }.count
+        }
     }
 
     nonisolated static let uploadSchemaVersion = 2
@@ -307,7 +327,8 @@ enum DiagnosticReport {
         pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
         discovery: AppModel.RediscoveryEvidence? = nil,
         interfaces: [LocalIPv4Interface]? = nil,
-        feedback: Feedback? = nil
+        feedback: Feedback? = nil,
+        followUp: FollowUpContext? = nil
     ) -> Data? {
         let bridgeLabel: String = switch model.bridge.status {
         case .stopped: "stopped"
@@ -341,7 +362,107 @@ enum DiagnosticReport {
             pairing: pairing,
             discovery: discovery ?? model.rediscoveryEvidence,
             interfaces: activeInterfaces,
-            feedback: feedback
+            feedback: feedback,
+            followUp: followUp,
+            appVersionOverride: model.currentAppVersionPair
+        )
+    }
+
+    static func captureBaseline(
+        model: AppModel,
+        lan: [String: LANDeviceDiagnostics] = [:],
+        pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
+        discovery: AppModel.RediscoveryEvidence? = nil,
+        interfaces: [LocalIPv4Interface]? = nil
+    ) -> BaselineSnapshot {
+        let snapshots = Array(model.devices.snapshots.values)
+        let snapshotIDs = Set(snapshots.map(\.id))
+        let missing = model.config.devices.filter { !snapshotIDs.contains($0.did) }
+        let home = Dictionary(uniqueKeysWithValues: snapshots.compactMap { s in
+            model.bridge.publishedServices(for: s.id).map { (s.id, $0) }
+        })
+        let activeInterfaces = interfaces ?? (model.usesPreviewDevices ? nil : activeIPv4Interfaces())
+        return captureBaseline(
+            snapshots: snapshots,
+            failures: model.bridge.readFailures,
+            paired: model.bridge.isPaired,
+            withoutSpecs: missing,
+            commands: model.devices.commandLog,
+            lan: lan,
+            home: home,
+            pairing: pairing,
+            discovery: discovery ?? model.rediscoveryEvidence,
+            interfaces: activeInterfaces
+        )
+    }
+
+    static func captureBaseline(
+        snapshots: [DeviceSnapshot],
+        failures: [HomeKitBridgeController.ReadFailure],
+        paired: Bool,
+        withoutSpecs: [LocalDevice] = [],
+        commands: [String: [DeviceCommandRecord]] = [:],
+        lan: [String: LANDeviceDiagnostics] = [:],
+        home: [String: [HomeKitBridgeController.PublishedService]] = [:],
+        pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
+        discovery: AppModel.RediscoveryEvidence? = nil,
+        interfaces: [LocalIPv4Interface]? = nil
+    ) -> BaselineSnapshot {
+        let sortedSnapshots = snapshots.sorted {
+            ($0.device.model, $0.schema.type, $0.id) < ($1.device.model, $1.schema.type, $1.id)
+        }
+        let sortedMissing = withoutSpecs.sorted {
+            ($0.model, $0.specType ?? "", $0.did) < ($1.model, $1.specType ?? "", $1.did)
+        }
+        let allConfiguredDevices = sortedSnapshots.map(\.device) + sortedMissing
+        let networkSummary = interfaces.map { evaluateNetworkEnvironment(devices: allConfiguredDevices, interfaces: $0) }
+        let failuresByDevice = Dictionary(grouping: failures, by: \.deviceID)
+        let discoveryMatches = discovery?.matchingDeviceIDs.map(Set.init)
+        let addressChanges = Set(discovery?.addressChangedDeviceIDs ?? [])
+        let rawFindings = findings(
+            snapshots: sortedSnapshots, failures: failuresByDevice, commands: commands,
+            lan: lan, home: home, discoveryMatched: discoveryMatches, addressesChanged: addressChanges,
+            subnetByDeviceID: networkSummary?.subnetByDeviceID ?? [:]
+        )
+        let offlineSnapshots = sortedSnapshots.filter { !$0.isOnline }
+        let hasOfflineOrMissing = !offlineSnapshots.isEmpty || !sortedMissing.isEmpty
+        let codes = uploadFindingCodes(
+            rawFindings: rawFindings,
+            pairing: pairing,
+            paired: paired,
+            networkSummary: networkSummary,
+            hasOfflineOrMissingDevices: hasOfflineOrMissing,
+            hasAnyConfiguredDevices: !allConfiguredDevices.isEmpty
+        )
+        let offlineModels = Array(Set(offlineSnapshots.map { sanitizeModelIdentifier($0.device.model) })).sorted()
+        let tokenRejectedModels = Array(Set(
+            sortedSnapshots.filter { $0.health.state == .tokenRejected }.map { sanitizeModelIdentifier($0.device.model) }
+        )).sorted()
+        let onlineFailureIDs = Set(failures.map(\.deviceID))
+        let protocolErrorModels = Array(Set(
+            sortedSnapshots.filter { s in
+                guard s.isOnline else { return false }
+                if onlineFailureIDs.contains(s.id) { return true }
+                let readable = s.capabilities.filter(\.readable)
+                guard !readable.isEmpty, !s.readings.isEmpty else { return false }
+                let hasValid = readable.contains { s.readings[$0.id]?.isAvailable == true }
+                let hasNegative = readable.contains { (s.readings[$0.id]?.code ?? 0) < 0 }
+                return !hasValid && hasNegative
+            }.map { sanitizeModelIdentifier($0.device.model) }
+        )).sorted()
+        let missingModels = Array(Set(sortedMissing.map { sanitizeModelIdentifier($0.model) })).sorted()
+        return BaselineSnapshot(
+            paired: paired,
+            deviceCount: sortedSnapshots.count + sortedMissing.count,
+            offlineCount: offlineSnapshots.count,
+            offlineModels: Array(offlineModels.prefix(32)),
+            tokenRejectedModels: Array(tokenRejectedModels.prefix(32)),
+            protocolErrorModels: Array(protocolErrorModels.prefix(32)),
+            differentSubnetCount: networkSummary?.differentSubnetCount ?? 0,
+            missingSpecCount: sortedMissing.count,
+            missingSpecModels: Array(missingModels.prefix(32)),
+            homeFailureCount: failures.count,
+            findingCodes: codes
         )
     }
 
@@ -452,7 +573,7 @@ enum DiagnosticReport {
         }
     }
 
-    nonisolated private static func sanitizeModelIdentifier(_ raw: String) -> String {
+    nonisolated static func sanitizeModelIdentifier(_ raw: String) -> String {
         let scrubbed = redactSensitiveText(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         var cleaned = ""
         cleaned.reserveCapacity(min(96, scrubbed.count))
@@ -585,7 +706,9 @@ enum DiagnosticReport {
         pairing: HomeKitBridgeController.PairingDiagnostics? = nil,
         discovery: AppModel.RediscoveryEvidence? = nil,
         interfaces: [LocalIPv4Interface]? = nil,
-        feedback: Feedback? = nil
+        feedback: Feedback? = nil,
+        followUp: FollowUpContext? = nil,
+        appVersionOverride: (version: String, build: String)? = nil
     ) -> Data? {
         let sortedSnapshots = snapshots.sorted {
             ($0.device.model, $0.schema.type, $0.id) < ($1.device.model, $1.schema.type, $1.id)
@@ -786,13 +909,15 @@ enum DiagnosticReport {
         }
 
         let info = Bundle.main.infoDictionary
+        let resolvedVersion = appVersionOverride?.version ?? (info?["CFBundleShortVersionString"] as? String ?? "")
+        let resolvedBuild = appVersionOverride?.build ?? (info?["CFBundleVersion"] as? String ?? "")
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let coarseMacOS = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
         var output: [String: Any] = [
             "schema": uploadSchemaVersion,
             "app": [
-                "version": info?["CFBundleShortVersionString"] as? String ?? "",
-                "build": info?["CFBundleVersion"] as? String ?? "",
+                "version": resolvedVersion,
+                "build": resolvedBuild,
             ],
             "macOS": coarseMacOS,
             "bridge": sanitizeBridgeStatus(bridge.status),
@@ -924,6 +1049,30 @@ enum DiagnosticReport {
                 output["feedback"] = feedbackDict
             }
         }
+        if let followUp, let normalizedParent = normalizeReportCode(followUp.parentCode) {
+            var followUpDict: [String: Any] = [
+                "parentCode": normalizedParent,
+                "outcome": followUp.outcome.rawValue,
+            ]
+            if let prevVer = followUp.previousAppVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isSafeVersionTag(prevVer),
+               !containsUnredactedSecret(prevVer) {
+                followUpDict["previousAppVersion"] = prevVer
+            }
+            let cleanPrevFindings = followUp.previousFindings.filter {
+                isSafeEnumToken($0, allowColon: true) && !containsUnredactedSecret($0)
+            }
+            if !cleanPrevFindings.isEmpty {
+                followUpDict["previousFindings"] = Array(cleanPrevFindings.prefix(32))
+            }
+            let cleanResolved = followUp.resolvedFindings.filter {
+                isSafeEnumToken($0, allowColon: true) && !containsUnredactedSecret($0)
+            }
+            if !cleanResolved.isEmpty {
+                followUpDict["resolvedFindings"] = Array(cleanResolved.prefix(32))
+            }
+            output["followUp"] = followUpDict
+        }
         return try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
     }
 
@@ -956,27 +1105,23 @@ enum DiagnosticReport {
         throw UploadError.insecureEndpoint
     }
 
-    /// Refreshes device readings, samples live LAN discovery & Bonjour/HAP transport state concurrently,
-    /// and posts the zero-privacy technical snapshot when the user clicks Send.
-    static func upload(
+    static func sampleLiveTelemetry(
         model: AppModel,
-        feedback: Feedback? = nil,
-        endpoint: URL? = nil,
-        session: URLSession? = nil
-    ) async throws -> UploadReceipt {
-        let targetURL = try endpoint.map {
-            try validateUploadEndpoint($0)
-            return $0
-        } ?? resolvedUploadEndpoint()
-
+        category: FeedbackCategory? = nil
+    ) async -> (
+        lan: [String: LANDeviceDiagnostics],
+        pairing: HomeKitBridgeController.PairingDiagnostics,
+        discovery: AppModel.RediscoveryEvidence?,
+        baseline: BaselineSnapshot
+    ) {
         let hasConfiguredDevices = !model.usesPreviewDevices && !model.config.devices.isEmpty
         let shouldProbeOffline = hasConfiguredDevices && (
-            feedback?.category == .offline
+            category == .offline
                 || model.config.devices.contains { model.devices.snapshots[$0.did]?.isOnline != true }
         )
         let shouldRunLiveDiscovery = hasConfiguredDevices && (shouldProbeOffline || model.rediscoveryEvidence == nil)
         let shouldBrowseBonjour = !model.usesPreviewDevices
-            && (!model.bridge.isPaired || feedback?.category == .pairing)
+            && (!model.bridge.isPaired || category == .pairing)
 
         async let livePairing = model.bridge.pairingDiagnostics(browseLocalBonjour: shouldBrowseBonjour)
         async let liveDiscovery: AppModel.RediscoveryEvidence? = shouldRunLiveDiscovery
@@ -989,16 +1134,59 @@ enum DiagnosticReport {
         let lan = await model.devices.lan.diagnostics(probeOffline: shouldProbeOffline)
         let discovery = await liveDiscovery ?? model.rediscoveryEvidence
         let pairing = await livePairing
+        let baseline = captureBaseline(model: model, lan: lan, pairing: pairing, discovery: discovery)
+        return (lan, pairing, discovery, baseline)
+    }
+
+    /// Refreshes device readings, samples live LAN discovery & Bonjour/HAP transport state concurrently,
+    /// and posts the zero-privacy technical snapshot when the user clicks Send.
+    static func upload(
+        model: AppModel,
+        feedback: Feedback? = nil,
+        followUp: FollowUpContext? = nil,
+        endpoint: URL? = nil,
+        session: URLSession? = nil
+    ) async throws -> UploadReceipt {
+        try await uploadCapturingBaseline(
+            model: model,
+            feedback: feedback,
+            followUp: followUp,
+            endpoint: endpoint,
+            session: session
+        ).receipt
+    }
+
+    static func uploadCapturingBaseline(
+        model: AppModel,
+        feedback: Feedback? = nil,
+        followUp: FollowUpContext? = nil,
+        endpoint: URL? = nil,
+        session: URLSession? = nil
+    ) async throws -> (receipt: UploadReceipt, baseline: BaselineSnapshot) {
+        let targetURL = try endpoint.map {
+            try validateUploadEndpoint($0)
+            return $0
+        } ?? resolvedUploadEndpoint()
+
+        let sampled = await sampleLiveTelemetry(model: model, category: feedback?.category)
+        var resolvedFollowUp = followUp
+        if var ctx = resolvedFollowUp, !ctx.previousFindings.isEmpty, ctx.resolvedFindings.isEmpty {
+            let currentSet = Set(sampled.baseline.findingCodes)
+            ctx.resolvedFindings = ctx.previousFindings.filter { !currentSet.contains($0) }
+            resolvedFollowUp = ctx
+        }
         guard let payload = uploadJSON(
             model: model,
-            lan: lan,
-            pairing: pairing,
-            discovery: discovery,
-            feedback: feedback
+            lan: sampled.lan,
+            pairing: sampled.pairing,
+            discovery: sampled.discovery,
+            feedback: feedback,
+            followUp: resolvedFollowUp
         ) else {
             throw UploadError.invalidPayload
         }
-        return try await sendUploadPayload(payload, to: targetURL, session: session)
+        let receipt = try await sendUploadPayload(payload, to: targetURL, session: session)
+        return (receipt, sampled.baseline)
     }
 
     nonisolated static func sendUploadPayload(_ payload: Data, to endpoint: URL, session: URLSession? = nil) async throws -> UploadReceipt {
@@ -1048,10 +1236,12 @@ enum DiagnosticReport {
             }
             let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !code.isEmpty, code.count <= 32 else { throw UploadError.invalidResponse }
+            let parentCode = (object["parentCode"] as? String).flatMap(normalizeReportCode)
             return UploadReceipt(
                 code: code,
                 expiresAt: object["expiresAt"] as? String,
-                retentionDays: object["retentionDays"] as? Int
+                retentionDays: object["retentionDays"] as? Int,
+                parentCode: parentCode
             )
         case 413:
             throw UploadError.payloadTooLarge

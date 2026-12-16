@@ -20,6 +20,8 @@ final class FakeMiioNetwork: MiioTransport, @unchecked Sendable {
         var echoWriteWithoutCode = false
         /// Answers hellos but no encrypted request, like a device that was re-paired with a new token.
         var ignoresEncrypted = false
+        /// Answers `miIO.info` normally, then silently drops `get_properties` without replying (`isa.camera.hlzoom`).
+        var dropsGetProperties = false
         /// Nothing at this IP: sends fail like a failed ARP lookup.
         var unreachable = false
         /// Set for a pre-MIoT device: it answers `get_prop` / `set_<name>` from these and `-9999` to MIoT methods.
@@ -130,6 +132,7 @@ final class FakeMiioNetwork: MiioTransport, @unchecked Sendable {
         case "get_properties":
             let properties = params.arrayValue ?? []
             device.propertyBatchSizes.append(properties.count)
+            if device.dropsGetProperties { throw MiioError.timeout }
             let rejected = properties.contains {
                 device.rejectedProperties.contains("\($0["siid"]?.integer ?? 0).\($0["piid"]?.integer ?? 0)")
             }

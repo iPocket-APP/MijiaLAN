@@ -150,15 +150,26 @@ export type ClientPlatform = "macos" | "windows" | "linux" | "nas";
 
 export type FeedbackCategory = "pairing" | "offline" | "control" | "status" | "other";
 
+export type FollowUpOutcome = "still_reproducing" | "verified_fixed";
+
 export interface DiagnosticFeedback {
 	category?: FeedbackCategory;
 	message?: string;
+}
+
+export interface DiagnosticFollowUp {
+	parentCode: string;
+	outcome: FollowUpOutcome;
+	previousAppVersion?: string;
+	previousFindings?: string[];
+	resolvedFindings?: string[];
 }
 
 export interface DiagnosticReportPayload {
 	schema: 2;
 	platform?: ClientPlatform;
 	feedback?: DiagnosticFeedback;
+	followUp?: DiagnosticFollowUp;
 	findings?: string[];
 	network?: DiagnosticNetworkSummary;
 	lanDiscovery?: DiagnosticLanDiscovery;
@@ -193,11 +204,27 @@ export interface ValidatedDiagnosticReport {
 	modelsSummary: string;
 	feedbackCategory: FeedbackCategory | "";
 	feedbackMessage: string;
+	followUp?: DiagnosticFollowUp;
 	canonicalJson: string;
 }
 
 export const MAX_DIAGNOSTIC_BODY_BYTES = 256 * 1024;
 export const MAX_FEEDBACK_MESSAGE_CHARS = 500;
+
+export const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const VERSION_TAG_RE = /^[0-9A-Za-z._+-]{1,32}$/;
+
+export function normalizeReportCode(input: string): string | null {
+	const cleaned = input
+		.trim()
+		.toUpperCase()
+		.replace(/[\s-]+/g, "");
+	const body = cleaned.startsWith("MJ") ? cleaned.slice(2) : cleaned;
+	if (!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/.test(body)) {
+		return null;
+	}
+	return `MJ-${body.slice(0, 4)}-${body.slice(4, 8)}`;
+}
 
 const MODEL_RE = /^[A-Za-z0-9._-]{1,96}$/;
 const ORDINAL_DEVICE_ID_RE = /^device-[0-9]{1,4}$/;
@@ -456,6 +483,7 @@ const TOP_KEYS = new Set([
 	"schema",
 	"platform",
 	"feedback",
+	"followUp",
 	"findings",
 	"network",
 	"lanDiscovery",
@@ -499,12 +527,25 @@ const PROTOCOL_KEYS = new Set(["specAccess", "cloudPid", "addedVia"]);
 
 const FEEDBACK_KEYS = new Set(["category", "message"]);
 
+const FOLLOW_UP_KEYS = new Set([
+	"parentCode",
+	"outcome",
+	"previousAppVersion",
+	"previousFindings",
+	"resolvedFindings",
+]);
+
 const ALLOWED_FEEDBACK_CATEGORIES = new Set<FeedbackCategory>([
 	"pairing",
 	"offline",
 	"control",
 	"status",
 	"other",
+]);
+
+const ALLOWED_FOLLOW_UP_OUTCOMES = new Set<FollowUpOutcome>([
+	"still_reproducing",
+	"verified_fixed",
 ]);
 
 const ALLOWED_PLATFORMS = new Set<ClientPlatform>(["macos", "windows", "linux", "nas"]);
@@ -830,6 +871,73 @@ function validateRecentCommands(
 	});
 }
 
+function validateFindingCodeList(raw: unknown, path: string, maxItems = 32): string[] | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (!Array.isArray(raw) || raw.length > maxItems) {
+		throw new HttpError(400, `${path} must be an array of at most ${maxItems} items`);
+	}
+	const seen = new Set<string>();
+	const normalized: string[] = [];
+	for (let idx = 0; idx < raw.length; idx++) {
+		const code = expectString(raw[idx], `${path}[${idx}]`, 80);
+		if (!FINDING_CODE_RE.test(code)) {
+			throw new HttpError(400, `${path}[${idx}] must be a diagnostic enum code`);
+		}
+		if (!seen.has(code)) {
+			seen.add(code);
+			normalized.push(code);
+		}
+	}
+	return normalized.length > 0 ? normalized : undefined;
+}
+
+function validateFollowUp(raw: unknown, path: string): DiagnosticFollowUp | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const obj = asRecord(raw, path);
+	assertAllowedKeys(obj, FOLLOW_UP_KEYS, path);
+
+	const rawParent = expectString(obj.parentCode, `${path}.parentCode`, 32);
+	const parentCode = normalizeReportCode(rawParent);
+	if (!parentCode) {
+		throw new HttpError(400, `${path}.parentCode must be a valid MJ-XXXX-XXXX code`);
+	}
+
+	const outcome = expectString(obj.outcome, `${path}.outcome`, 32) as FollowUpOutcome;
+	if (!ALLOWED_FOLLOW_UP_OUTCOMES.has(outcome)) {
+		throw new HttpError(400, `${path}.outcome must be still_reproducing or verified_fixed`);
+	}
+
+	let previousAppVersion: string | undefined;
+	if (
+		obj.previousAppVersion !== undefined &&
+		obj.previousAppVersion !== null &&
+		obj.previousAppVersion !== ""
+	) {
+		const rawVer = expectString(obj.previousAppVersion, `${path}.previousAppVersion`, 32).trim();
+		if (!VERSION_TAG_RE.test(rawVer)) {
+			throw new HttpError(400, `${path}.previousAppVersion has invalid version format`);
+		}
+		previousAppVersion = rawVer;
+	}
+
+	const previousFindings = validateFindingCodeList(
+		obj.previousFindings,
+		`${path}.previousFindings`,
+	);
+	const resolvedFindings = validateFindingCodeList(
+		obj.resolvedFindings,
+		`${path}.resolvedFindings`,
+	);
+
+	return {
+		parentCode,
+		outcome,
+		...(previousAppVersion !== undefined ? { previousAppVersion } : {}),
+		...(previousFindings !== undefined ? { previousFindings } : {}),
+		...(resolvedFindings !== undefined ? { resolvedFindings } : {}),
+	};
+}
+
 export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticReport {
 	const root = asRecord(raw, "root");
 	assertAllowedKeys(root, TOP_KEYS, "root");
@@ -877,22 +985,9 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		}
 	}
 
-	let findings: string[] | undefined;
-	if (root.findings !== undefined && root.findings !== null) {
-		if (!Array.isArray(root.findings) || root.findings.length > 32) {
-			throw new HttpError(400, "findings must be an array of at most 32 items");
-		}
-		const normalized = root.findings.map((item, idx) => {
-			const code = expectString(item, `findings[${idx}]`, 80);
-			if (!FINDING_CODE_RE.test(code)) {
-				throw new HttpError(400, `findings[${idx}] must be a diagnostic enum code`);
-			}
-			return code;
-		});
-		if (normalized.length > 0) {
-			findings = normalized;
-		}
-	}
+	const followUpPayload = validateFollowUp(root.followUp, "followUp");
+
+	const findings = validateFindingCodeList(root.findings, "findings");
 
 	const network = validateNetworkSummary(root.network, "network");
 	const lanDiscovery = validateLanDiscovery(root.lanDiscovery, "lanDiscovery");
@@ -1115,6 +1210,7 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		schema: 2,
 		...(platform !== "macos" ? { platform } : {}),
 		...(feedbackPayload !== undefined ? { feedback: feedbackPayload } : {}),
+		...(followUpPayload !== undefined ? { followUp: followUpPayload } : {}),
 		...(findings !== undefined ? { findings } : {}),
 		...(network !== undefined ? { network } : {}),
 		...(lanDiscovery !== undefined ? { lanDiscovery } : {}),
@@ -1161,6 +1257,7 @@ export function validateDiagnosticPayload(raw: unknown): ValidatedDiagnosticRepo
 		modelsSummary,
 		feedbackCategory,
 		feedbackMessage,
+		...(followUpPayload !== undefined ? { followUp: followUpPayload } : {}),
 		canonicalJson: JSON.stringify(payload),
 	};
 }

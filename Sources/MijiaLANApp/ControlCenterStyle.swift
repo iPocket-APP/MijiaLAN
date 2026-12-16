@@ -184,11 +184,21 @@ struct ControlCenterButtonStyle: ButtonStyle {
 struct ControlCenterIconButton: View {
     let title: String
     let symbol: String
+    var showsBadge = false
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.secondary).frame(width: 30, height: 30)
+                .overlay(alignment: .topTrailing) {
+                    if showsBadge {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .offset(x: -5, y: 6)
+                            .allowsHitTesting(false)
+                    }
+                }
         }
         .buttonStyle(ControlCenterButtonStyle(radius: 7))
         .accessibilityLabel(title).help(title)

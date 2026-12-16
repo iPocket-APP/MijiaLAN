@@ -10,6 +10,7 @@ import {
 } from "./auth.ts";
 import {
 	deleteReportByCode,
+	getRelatedReports,
 	getReportByCode,
 	insertDiagnosticReport,
 	listRecentReports,
@@ -119,6 +120,7 @@ async function handleDiagnosticUpload(request: Request, env: Env): Promise<Respo
 			code: inserted.code,
 			expiresAt: inserted.expiresAt,
 			retentionDays,
+			...(inserted.parentCode !== undefined ? { parentCode: inserted.parentCode } : {}),
 		},
 		201,
 	);
@@ -186,10 +188,12 @@ async function handleAdminRoutes(request: Request, url: URL, env: Env): Promise<
 	if (path === "/admin/api/reports" && request.method === "GET") {
 		const query = url.searchParams.get("q") ?? undefined;
 		const onlyFeedback = url.searchParams.get("feedback") === "1";
+		const onlyFollowUp = url.searchParams.get("followup") === "1";
 		const limit = parsePositiveInt(url.searchParams.get("limit") ?? undefined, 50);
 		const reports = await listRecentReports(env.DB, {
 			query,
 			onlyFeedback,
+			onlyFollowUp,
 			limit,
 		});
 		return jsonResponse({ reports });
@@ -201,10 +205,18 @@ async function handleAdminRoutes(request: Request, url: URL, env: Env): Promise<
 		if (request.method === "GET") {
 			const row = await getReportByCode(env.DB, rawCode);
 			if (!row) return jsonResponse({ error: "report not found" }, 404);
+			const related = await getRelatedReports(env.DB, row);
 			const { payload_json, ...meta } = row;
+			let parentSummary = null;
+			if (related.parent) {
+				const { payload_json: _ignoredParentJson, ...pMeta } = related.parent;
+				parentSummary = pMeta;
+			}
 			return jsonResponse({
 				...meta,
 				payload: JSON.parse(payload_json) as DiagnosticReportPayload,
+				parentReport: parentSummary,
+				followUpReports: related.children,
 			});
 		}
 		if (request.method === "DELETE") {
@@ -223,12 +235,14 @@ async function handleAdminRoutes(request: Request, url: URL, env: Env): Promise<
 	if ((path === "/admin" || path === "/admin/") && request.method === "GET") {
 		const query = url.searchParams.get("q") ?? "";
 		const onlyFeedback = url.searchParams.get("feedback") === "1";
+		const onlyFollowUp = url.searchParams.get("followup") === "1";
 		const rows = await listRecentReports(env.DB, {
 			query,
 			onlyFeedback,
+			onlyFollowUp,
 			limit: 50,
 		});
-		return htmlResponse(renderDashboardPage(rows, query, onlyFeedback));
+		return htmlResponse(renderDashboardPage(rows, query, onlyFeedback, onlyFollowUp));
 	}
 
 	const rawJsonMatch = /^\/admin\/reports\/([^/]+)\/raw\.json$/.exec(path);
@@ -264,8 +278,9 @@ async function handleAdminRoutes(request: Request, url: URL, env: Env): Promise<
 		if (!row) {
 			return htmlResponse(renderDashboardPage([], rawCode), 404);
 		}
+		const related = await getRelatedReports(env.DB, row);
 		const payload = JSON.parse(row.payload_json) as DiagnosticReportPayload;
-		return htmlResponse(renderReportDetailPage(row, payload));
+		return htmlResponse(renderReportDetailPage(row, payload, related));
 	}
 
 	return jsonResponse({ error: "not found" }, 404);

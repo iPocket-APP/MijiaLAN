@@ -1,6 +1,11 @@
-import type { ValidatedDiagnosticReport } from "./validation.ts";
+import {
+	CODE_ALPHABET,
+	type FollowUpOutcome,
+	normalizeReportCode,
+	type ValidatedDiagnosticReport,
+} from "./validation.ts";
 
-const CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+export { normalizeReportCode };
 
 export interface DiagnosticReportSummaryRow {
 	code: string;
@@ -21,10 +26,17 @@ export interface DiagnosticReportSummaryRow {
 	models_summary: string;
 	feedback_category: string;
 	feedback_message: string;
+	parent_code: string;
+	follow_up_outcome: FollowUpOutcome | "";
 }
 
 export interface DiagnosticReportDetailRow extends DiagnosticReportSummaryRow {
 	payload_json: string;
+}
+
+export interface RelatedDiagnosticReports {
+	parent: DiagnosticReportDetailRow | null;
+	children: DiagnosticReportSummaryRow[];
 }
 
 export function generateReportCode(): string {
@@ -35,18 +47,6 @@ export function generateReportCode(): string {
 		chars += CODE_ALPHABET[byte & 31];
 	}
 	return `MJ-${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
-}
-
-export function normalizeReportCode(input: string): string | null {
-	const cleaned = input
-		.trim()
-		.toUpperCase()
-		.replace(/[\s-]+/g, "");
-	const body = cleaned.startsWith("MJ") ? cleaned.slice(2) : cleaned;
-	if (!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/.test(body)) {
-		return null;
-	}
-	return `MJ-${body.slice(0, 4)}-${body.slice(4, 8)}`;
 }
 
 export function utcDayString(date: Date): string {
@@ -70,7 +70,13 @@ export function secondsUntilNextUtcMidnight(now: Date = new Date()): number {
 }
 
 export type InsertReportResult =
-	| { ok: true; code: string; createdAt: string; expiresAt: string }
+	| {
+			ok: true;
+			code: string;
+			createdAt: string;
+			expiresAt: string;
+			parentCode?: string;
+	  }
 	| { ok: false; reason: "daily_limit" };
 
 export async function insertDiagnosticReport(
@@ -90,6 +96,9 @@ export async function insertDiagnosticReport(
 		new Date(now.getTime() + options.retentionDays * 24 * 60 * 60 * 1000),
 	);
 
+	const parentCode = report.followUp?.parentCode ?? "";
+	const followUpOutcome: FollowUpOutcome | "" = report.followUp?.outcome ?? "";
+
 	for (let attempt = 0; attempt < 4; attempt++) {
 		const code = generateReportCode();
 		const result = await db
@@ -99,15 +108,19 @@ export async function insertDiagnosticReport(
 					app_version, build, macos, language,
 					bridge_status, paired, accessories,
 					device_count, offline_count, missing_spec_count, failure_count,
-					models_summary, feedback_category, feedback_message, payload_json
+					models_summary, feedback_category, feedback_message,
+					parent_code, follow_up_outcome,
+					payload_json
 				)
 				SELECT
 					?1, ?2, ?3, ?4,
 					?5, ?6, ?7, ?8,
 					?9, ?10, ?11,
 					?12, ?13, ?14, ?15,
-					?16, ?17, ?18, ?19
-				WHERE (SELECT COUNT(*) FROM diagnostic_reports WHERE day = ?2) < ?20`,
+					?16, ?17, ?18,
+					?19, ?20,
+					?21
+				WHERE (SELECT COUNT(*) FROM diagnostic_reports WHERE day = ?2) < ?22`,
 			)
 			.bind(
 				code,
@@ -128,13 +141,21 @@ export async function insertDiagnosticReport(
 				report.modelsSummary,
 				report.feedbackCategory,
 				report.feedbackMessage,
+				parentCode,
+				followUpOutcome,
 				report.canonicalJson,
 				options.dailyLimit,
 			)
 			.run();
 
 		if ((result.meta?.changes ?? 0) === 1) {
-			return { ok: true, code, createdAt, expiresAt };
+			return {
+				ok: true,
+				code,
+				createdAt,
+				expiresAt,
+				...(parentCode ? { parentCode } : {}),
+			};
 		}
 
 		const countRow = await db
@@ -159,7 +180,8 @@ const SUMMARY_COLUMNS = `
 	app_version, build, macos, language,
 	bridge_status, paired, accessories,
 	device_count, offline_count, missing_spec_count, failure_count,
-	models_summary, feedback_category, feedback_message
+	models_summary, feedback_category, feedback_message,
+	parent_code, follow_up_outcome
 `;
 
 export async function listRecentReports(
@@ -167,6 +189,7 @@ export async function listRecentReports(
 	options: {
 		query?: string;
 		onlyFeedback?: boolean;
+		onlyFollowUp?: boolean;
 		limit?: number;
 		nowIso?: string;
 	} = {},
@@ -177,14 +200,16 @@ export async function listRecentReports(
 	const feedbackClause = options.onlyFeedback
 		? " AND (feedback_category != '' OR feedback_message != '')"
 		: "";
+	const followUpClause = options.onlyFollowUp ? " AND parent_code != ''" : "";
+	const filterClause = `${feedbackClause}${followUpClause}`;
 
 	if (!rawQuery) {
 		const { results } = await db
 			.prepare(
 				`SELECT ${SUMMARY_COLUMNS}
 				FROM diagnostic_reports
-				WHERE expires_at > ?1${feedbackClause}
-				ORDER BY created_at DESC, (feedback_category != '' OR feedback_message != '') DESC, code ASC
+				WHERE expires_at > ?1${filterClause}
+				ORDER BY created_at DESC, (parent_code != '') DESC, (feedback_category != '' OR feedback_message != '') DESC, code ASC
 				LIMIT ?2`,
 			)
 			.bind(nowIso, limit)
@@ -194,15 +219,17 @@ export async function listRecentReports(
 
 	const normalizedCode = normalizeReportCode(rawQuery);
 	if (normalizedCode) {
-		const row = await db
+		const { results } = await db
 			.prepare(
 				`SELECT ${SUMMARY_COLUMNS}
 				FROM diagnostic_reports
-				WHERE code = ?1 AND expires_at > ?2${feedbackClause}`,
+				WHERE (code = ?1 OR parent_code = ?1) AND expires_at > ?2${filterClause}
+				ORDER BY (code = ?1) DESC, created_at ASC, code ASC
+				LIMIT ?3`,
 			)
-			.bind(normalizedCode, nowIso)
-			.first<DiagnosticReportSummaryRow>();
-		return row ? [row] : [];
+			.bind(normalizedCode, nowIso, limit)
+			.all<DiagnosticReportSummaryRow>();
+		return results;
 	}
 
 	const pattern = `%${escapeLikePattern(rawQuery)}%`;
@@ -210,9 +237,10 @@ export async function listRecentReports(
 		.prepare(
 			`SELECT ${SUMMARY_COLUMNS}
 			FROM diagnostic_reports
-			WHERE expires_at > ?1${feedbackClause}
+			WHERE expires_at > ?1${filterClause}
 			  AND (
 				code LIKE ?2 ESCAPE '\\'
+				OR parent_code LIKE ?2 ESCAPE '\\'
 				OR models_summary LIKE ?2 ESCAPE '\\'
 				OR app_version LIKE ?2 ESCAPE '\\'
 				OR bridge_status LIKE ?2 ESCAPE '\\'
@@ -220,7 +248,7 @@ export async function listRecentReports(
 				OR feedback_category LIKE ?2 ESCAPE '\\'
 				OR feedback_message LIKE ?2 ESCAPE '\\'
 			  )
-			ORDER BY created_at DESC, (feedback_category != '' OR feedback_message != '') DESC, code ASC
+			ORDER BY created_at DESC, (parent_code != '') DESC, (feedback_category != '' OR feedback_message != '') DESC, code ASC
 			LIMIT ?3`,
 		)
 		.bind(nowIso, pattern, limit)
@@ -243,6 +271,30 @@ export async function getReportByCode(
 		)
 		.bind(code, nowIso)
 		.first<DiagnosticReportDetailRow>();
+}
+
+export async function getRelatedReports(
+	db: D1Database,
+	row: DiagnosticReportSummaryRow,
+	nowIso: string = new Date().toISOString(),
+): Promise<RelatedDiagnosticReports> {
+	const parentPromise = row.parent_code ? getReportByCode(db, row.parent_code, nowIso) : null;
+	const childrenPromise = db
+		.prepare(
+			`SELECT ${SUMMARY_COLUMNS}
+			FROM diagnostic_reports
+			WHERE parent_code = ?1 AND expires_at > ?2
+			ORDER BY created_at ASC, code ASC
+			LIMIT 50`,
+		)
+		.bind(row.code, nowIso)
+		.all<DiagnosticReportSummaryRow>();
+
+	const [parent, childrenResult] = await Promise.all([parentPromise, childrenPromise]);
+	return {
+		parent,
+		children: childrenResult.results,
+	};
 }
 
 export async function deleteReportByCode(db: D1Database, rawCode: string): Promise<boolean> {

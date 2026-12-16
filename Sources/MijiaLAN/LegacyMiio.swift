@@ -30,6 +30,8 @@ public struct LegacyMiioProfile: Sendable {
             case boolean
             /// `value × ratio + offset`, after removing `strip` from a text reply (`"1200rpm"`).
             case number(ratio: Double, offset: Double, strip: String?)
+            /// `round(value × ratio + offset)` clamped to `min...max`, for continuous legacy speeds mapped onto discrete MIoT value-lists.
+            case roundedNumber(ratio: Double, offset: Double, min: Int, max: Int)
             /// Legacy string → MIoT value-list number; unknown strings give `fallback`, or no value.
             case values([String: Int], fallback: Int?)
             case nonZero
@@ -140,6 +142,13 @@ public struct LegacyMiioProfile: Sendable {
                     // "nan" and "inf" parse as numbers, but they are no reading.
                     return value.isFinite ? .number(value) : nil
                 }
+            case .roundedNumber(let ratio, let offset, let lo, let hi):
+                return legacy.doubleValue.flatMap { raw in
+                    let scaled = (raw * ratio + offset).rounded()
+                    guard scaled.isFinite else { return nil }
+                    let clamped = min(hi, max(lo, Int(scaled)))
+                    return .number(Double(clamped))
+                }
             case .values(let table, let fallback):
                 let key = legacy.stringValue ?? legacy.doubleValue.map { Int(exactly: $0).map(String.init) ?? String($0) }
                 if let key, let number = table[key] { return .number(Double(number)) }
@@ -179,7 +188,7 @@ public struct LegacyMiioProfile: Sendable {
                 else { return nil }
             case .integer(let ratio, let offset):
                 guard let n = Self.number(miot) else { return nil }
-                argument = .number((n * ratio + offset).rounded(.towardZero))
+                argument = .number((n * ratio + offset).rounded())
             case .values(let table):
                 guard let number = miot.integer, let key = table.first(where: { $0.value == number })?.key else { return nil }
                 argument = .string(key)
@@ -313,11 +322,72 @@ public struct LegacyMiioProfile: Sendable {
         )
     }
 
+    /// 米家新风机 A1 (`dmaker.airfresh.a1`, 150 m³/h) and 米家新风机 (`dmaker.airfresh.t2017`, 300 m³/h).
+    /// Ported from python-miio's `airfresh_t2017.py` and matched to `dmaker-a1:3` / `dmaker-t2017:2`: boolean setters
+    /// expect native JSON `true` / `false` rather than `"on"` / `"off"`, `mode` swaps `Favorite` and `Sleep` between
+    /// the two specs, and `a1`'s hardware speed caps at 150 m³/h even though its MIoT spec lists 13 gears (`0...12`).
+    static let dmakerAirFreshA1: LegacyMiioProfile = {
+        let number = Property.Read.number(ratio: 1, offset: 0, strip: nil)
+        let boolWrite = Property.Write.boolChoice(on: .bool(true), off: .bool(false))
+        let modes = ["auto": 0, "favourite": 1, "sleep": 2]
+        return LegacyMiioProfile(
+            properties: [
+                Property(siid: 2, piid: 1, name: "power", read: .boolean, setter: "set_power", write: boolWrite, suffix: []),
+                Property(siid: 2, piid: 2, name: "mode", read: .values(modes, fallback: 0), setter: "set_mode", write: .values(modes), suffix: []),
+                Property(siid: 2, piid: 3, name: "ptc_on", read: .boolean, setter: "set_ptc_on", write: boolWrite, suffix: []),
+                Property(siid: 3, piid: 1, name: "pm25", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 3, piid: 2, name: "co2", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 4, piid: 1, name: "filter_rate", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 4, piid: 2, name: "filter_day", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 5, piid: 1, name: "child_lock", read: .boolean, setter: "set_child_lock", write: boolWrite, suffix: []),
+                Property(siid: 6, piid: 1, name: "sound", read: .boolean, setter: "set_sound", write: boolWrite, suffix: []),
+                Property(siid: 7, piid: 1, name: "favourite_speed",
+                         read: .roundedNumber(ratio: 12.0 / 90.0, offset: -8.0, min: 0, max: 12),
+                         setter: "set_favourite_speed", write: .integer(ratio: 7.5, offset: 60), suffix: []),
+                Property(siid: 8, piid: 1, name: "display", read: .boolean, setter: "set_display", write: boolWrite, suffix: []),
+            ],
+            source: .hassXiaomiMiot(base: nil),
+            chunkSize: 16
+        )
+    }()
+
+    static let dmakerAirFreshT2017: LegacyMiioProfile = {
+        let number = Property.Read.number(ratio: 1, offset: 0, strip: nil)
+        let boolWrite = Property.Write.boolChoice(on: .bool(true), off: .bool(false))
+        let modes = ["auto": 0, "sleep": 1, "favourite": 2]
+        let heatLevels = ["low": 1, "medium": 2, "high": 3]
+        return LegacyMiioProfile(
+            properties: [
+                Property(siid: 2, piid: 1, name: "power", read: .boolean, setter: "set_power", write: boolWrite, suffix: []),
+                Property(siid: 2, piid: 2, name: "mode", read: .values(modes, fallback: 0), setter: "set_mode", write: .values(modes), suffix: []),
+                Property(siid: 2, piid: 3, name: "ptc_on", read: .boolean, setter: "set_ptc_on", write: boolWrite, suffix: []),
+                Property(siid: 2, piid: 4, name: "ptc_level", read: .values(heatLevels, fallback: 1), setter: "set_ptc_level", write: .values(heatLevels), suffix: []),
+                Property(siid: 3, piid: 1, name: "pm25", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 3, piid: 2, name: "temperature_outside", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 3, piid: 3, name: "co2", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 4, piid: 1, name: "filter_intermediate", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 4, piid: 2, name: "filter_inter_day", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 5, piid: 1, name: "filter_efficient", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 5, piid: 2, name: "filter_effi_day", read: number, setter: nil, write: nil, suffix: []),
+                Property(siid: 6, piid: 1, name: "child_lock", read: .boolean, setter: "set_child_lock", write: boolWrite, suffix: []),
+                Property(siid: 7, piid: 1, name: "favourite_speed",
+                         read: .roundedNumber(ratio: 1.0 / 20.0, offset: -3.0, min: 0, max: 12),
+                         setter: "set_favourite_speed", write: .integer(ratio: 20, offset: 60), suffix: []),
+                Property(siid: 8, piid: 1, name: "display", read: .boolean, setter: "set_display", write: boolWrite, suffix: []),
+                Property(siid: 9, piid: 1, name: "sound", read: .boolean, setter: "set_sound", write: boolWrite, suffix: []),
+            ],
+            source: .hassXiaomiMiot(base: nil),
+            chunkSize: 16
+        )
+    }()
+
     static let profiles: [String: LegacyMiioProfile] = [
         "lumi.acpartner.mcn02": acPartnerMcn02,
         "yeelink.light.lamp4": yeelightWhite,
         "chuangmi.plug.m1": chuangmiPlug,
         "chuangmi.plug.m3": chuangmiPlug,
+        "dmaker.airfresh.a1": dmakerAirFreshA1,
+        "dmaker.airfresh.t2017": dmakerAirFreshT2017,
         "rockrobo.vacuum.v1": roborock(base: nil, pausesBeforeDock: true),
         "roborock.vacuum.c1": roborock(base: "rockrobo.vacuum.v1", pausesBeforeDock: false),
         "roborock.vacuum.e2": roborock(base: "rockrobo.vacuum.v1", pausesBeforeDock: false),

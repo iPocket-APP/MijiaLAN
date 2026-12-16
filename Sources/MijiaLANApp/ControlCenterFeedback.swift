@@ -9,6 +9,7 @@ import SwiftUI
 struct ControlCenterFeedback: View {
     @ObservedObject var model: AppModel
     @ObservedObject var draft: PanelFeedbackDraft
+    var openImport: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.panelPresented) private var panelPresented
     @State private var editorFocused = false
@@ -30,6 +31,10 @@ struct ControlCenterFeedback: View {
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+
+            followUpBannerSection(palette: palette)
+
+            localSelfCheckSection(palette: palette)
 
             VStack(alignment: .leading, spacing: 7) {
                 Text(L10n.tr("问题类型", "Issue Type"))
@@ -103,6 +108,10 @@ struct ControlCenterFeedback: View {
                 }
             }
 
+            if model.savedDiagnosticRecord == nil {
+                manualFollowUpCodeSection(palette: palette)
+            }
+
             statusView(palette: palette)
 
             if model.diagnosticsUploadCooldownUntil != nil {
@@ -135,6 +144,18 @@ struct ControlCenterFeedback: View {
             if case .sent = state {
                 editorFocused = false
                 draft.clear()
+            }
+        }
+        .onValueChange(of: model.diagnosticFollowUpActivity) { activity in
+            if case .verified(let check) = activity {
+                switch check.verdict {
+                case .issuesPersist:
+                    draft.linkSavedReport = true
+                case .looksResolved:
+                    draft.linkSavedReport = false
+                case .improved, .noTechnicalAnomalyRecorded:
+                    break
+                }
             }
         }
         .onValueChange(of: draft.message) { newValue in
@@ -189,15 +210,302 @@ struct ControlCenterFeedback: View {
     }
 
     @ViewBuilder
+    private func localSelfCheckSection(palette: ControlCenterPalette) -> some View {
+        let hints = DiagnosticReport.localEnvironmentHints(model: model)
+        if !hints.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(hints) { hint in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: hint.symbol)
+                                .font(.system(size: 11))
+                                .foregroundStyle(hint.isSelfServiceActionable ? Color.orange : Color.accentColor)
+                            Text(hint.title)
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Spacer(minLength: 4)
+                            switch hint.kind {
+                            case .tokenRejected:
+                                if let openImport {
+                                    Button(L10n.tr("去重新导入", "Re-import")) {
+                                        openImport()
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            case .networkIsolation:
+                                Button(L10n.tr("重新扫描", "Rescan")) {
+                                    model.rediscoverNow()
+                                }
+                                .controlSize(.mini)
+                                .disabled(model.isRediscovering)
+                            case .protocolAdaptationNeeded:
+                                EmptyView()
+                            }
+                        }
+                        Text(hint.detail)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.subtle, in: .rect(cornerRadius: 9))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 9)
+                            .strokeBorder(
+                                (hint.isSelfServiceActionable ? Color.orange : Color.accentColor).opacity(0.28),
+                                lineWidth: 0.7
+                            )
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func followUpBannerSection(palette: ControlCenterPalette) -> some View {
+        if let record = model.savedDiagnosticRecord {
+            savedFollowUpCard(record: record, palette: palette)
+        } else if case .confirmedResolved(let resolvedCode) = model.diagnosticFollowUpActivity {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .font(.system(size: 12))
+                Text(L10n.tr(
+                    "已标记 \(resolvedCode) 解决，并已清除本机复检基线。",
+                    "Marked \(resolvedCode) resolved and cleared the local baseline."
+                ))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.subtle, in: .rect(cornerRadius: 10))
+        }
+    }
+
+    @ViewBuilder
+    private func savedFollowUpCard(
+        record: DiagnosticReport.SavedRecord,
+        palette: ControlCenterPalette
+    ) -> some View {
+        let updated = model.hasUpdatedSinceSavedDiagnostic
+        let currentVer = model.currentAppVersionPair.version
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: updated ? "arrow.triangle.2.circlepath.circle.fill" : "stethoscope")
+                    .font(.system(size: 13))
+                    .foregroundStyle(updated ? Color.accentColor : .secondary)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(updated ? L10n.tr("更新后复检", "Post-Update Check") : L10n.tr("上次诊断", "Previous Report"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(record.code)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    Text(savedRecordSubtitle(record: record, updated: updated, currentVersion: currentVer))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    Button(copiedCode == record.code ? L10n.tr("已复制", "Copied") : L10n.tr("复制", "Copy")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(record.code, forType: .string)
+                        copiedCode = record.code
+                    }
+                    .controlSize(.mini)
+
+                    Button {
+                        draft.linkSavedReport = false
+                        model.dismissSavedDiagnosticRecord()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.tr("清除本机诊断记录", "Clear local diagnostic record"))
+                    .accessibilityLabel(L10n.tr("清除本机诊断记录", "Clear local diagnostic record"))
+                }
+            }
+
+            followUpActivityView
+
+            HStack(spacing: 6) {
+                Button(L10n.tr("本地复检", "Local Check")) {
+                    model.verifySavedDiagnosticFix()
+                }
+                .controlSize(.small)
+                .disabled(model.isBusyWithDiagnostics)
+
+                Button(L10n.tr("已解决 · 清除", "Resolved · Clear")) {
+                    draft.linkSavedReport = false
+                    model.confirmSavedDiagnosticResolved()
+                }
+                .controlSize(.small)
+                .disabled(model.isBusyWithDiagnostics)
+            }
+
+            Button {
+                draft.linkSavedReport.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: draft.linkSavedReport ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(draft.linkSavedReport ? Color.accentColor : .secondary)
+                    Text(L10n.tr(
+                        "仍有问题 · 本次发送关联 \(record.code)",
+                        "Issue persists · Link \(record.code) when sending"
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(draft.linkSavedReport ? .primary : .secondary)
+                }
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+        .background(palette.subtle, in: .rect(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    updated ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.09),
+                    lineWidth: updated ? 0.9 : 0.6
+                )
+        }
+    }
+
+    private func savedRecordSubtitle(
+        record: DiagnosticReport.SavedRecord,
+        updated: Bool,
+        currentVersion: String
+    ) -> String {
+        var parts: [String] = []
+        if updated, !record.appVersion.isEmpty, !currentVersion.isEmpty {
+            parts.append(L10n.tr("v\(record.appVersion) → v\(currentVersion)", "v\(record.appVersion) → v\(currentVersion)"))
+        } else if !record.appVersion.isEmpty {
+            parts.append("v\(record.appVersion)")
+        }
+        if let cat = record.category {
+            parts.append(cat.title)
+        }
+        return parts.isEmpty
+            ? L10n.tr("可本地复检之前记录的异常是否已恢复", "Check whether previously recorded issues have cleared")
+            : parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var followUpActivityView: some View {
+        switch model.diagnosticFollowUpActivity {
+        case .idle, .confirmedResolved:
+            EmptyView()
+        case .verifyingLocalFix:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(L10n.tr("正在本机实时探测设备与家庭桥状态…", "Checking local devices & Home bridge…"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        case .verified(let check):
+            let symbol: String = switch check.verdict {
+            case .looksResolved: "checkmark.circle.fill"
+            case .improved: "sparkles"
+            case .issuesPersist: "exclamationmark.triangle.fill"
+            case .noTechnicalAnomalyRecorded: "info.circle.fill"
+            }
+            let tint: Color = switch check.verdict {
+            case .looksResolved: .green
+            case .improved: Color.accentColor
+            case .issuesPersist: .orange
+            case .noTechnicalAnomalyRecorded: .secondary
+            }
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(tint)
+                    .padding(.top, 1)
+                Text(check.summaryText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .failed(let message):
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func manualFollowUpCodeSection(palette: ControlCenterPalette) -> some View {
+        if draft.showsManualCodeField {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(L10n.tr("关联旧诊断码", "Previous Code"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("MJ-XXXX-XXXX", text: $draft.manualParentCode)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                    Button(L10n.tr("取消", "Cancel")) {
+                        draft.manualParentCode = ""
+                        draft.showsManualCodeField = false
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                }
+                if !draft.trimmedManualCode.isEmpty, !draft.isManualCodeValid {
+                    Text(L10n.tr("请输入形如 MJ-XXXX-XXXX 的 8 位诊断码。", "Enter a valid code formatted as MJ-XXXX-XXXX."))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                }
+            }
+        } else {
+            Button {
+                draft.showsManualCodeField = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 10.5))
+                    Text(L10n.tr("更新后问题仍在？关联之前的诊断码…", "Issue persists after updating? Link a previous code…"))
+                        .font(.system(size: 11))
+                }
+            }
+            .buttonStyle(.link)
+        }
+    }
+
+    @ViewBuilder
     private func submitButton(cooldownRemaining: Int) -> some View {
         let onCooldown = cooldownRemaining > 0
-        let canSend = draft.hasContent && !model.isBusyWithDiagnostics && !onCooldown
+        let activeParentCode = draft.activeFollowUpCode(savedCode: model.savedDiagnosticRecord?.code)
+        let normalizedParent = activeParentCode.flatMap(DiagnosticReport.normalizeReportCode)
+        let canSend = (draft.hasContent || normalizedParent != nil)
+            && draft.isManualCodeValid
+            && !model.isBusyWithDiagnostics
+            && !onCooldown
 
         Button {
             copiedCode = nil
             editorFocused = false
             NSApp.keyWindow?.makeFirstResponder(nil)
-            model.sendIssueFeedback(draft.buildFeedback())
+            model.sendIssueFeedback(
+                draft.buildFeedback(),
+                followUpParentCode: activeParentCode
+            )
         } label: {
             Group {
                 if model.feedbackUpload == .sending {
@@ -208,6 +516,11 @@ struct ControlCenterFeedback: View {
                 } else if onCooldown {
                     Text(L10n.tr("请等待 \(cooldownRemaining) 秒后再发送", "Wait \(cooldownRemaining)s to Send Again"))
                         .monospacedDigit()
+                } else if let linked = normalizedParent {
+                    Label(
+                        L10n.tr("发送复检与诊断（关联 \(linked)）", "Send Follow-up (\(linked))"),
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
                 } else {
                     Label(L10n.tr("发送反馈与诊断", "Send Feedback & Diagnostics"), systemImage: "paperplane.fill")
                 }
@@ -252,9 +565,16 @@ struct ControlCenterFeedback: View {
                     }
                     .controlSize(.small)
                 }
+                if let parent = receipt.parentCode {
+                    Text(L10n.tr("已关联原诊断码 \(parent)，便于对比更新前后状态。",
+                                 "Linked to previous code \(parent) for before/after comparison."))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(L10n.tr(
-                    "如需开发者跟进回复，可在 GitHub Issue 或邮件中附上该诊断码。",
-                    "If you need a follow-up reply, include this code in a GitHub Issue or email."
+                    "本机已记录异常基线，更新后续版本后可回到此处点击「本地复检」验证；如需联系开发者，请在 GitHub Issue 中附上该诊断码。",
+                    "A local baseline was saved so you can run Local Check after updating. Include this code in a GitHub Issue if you contact the developer."
                 ))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)

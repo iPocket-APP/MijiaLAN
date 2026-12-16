@@ -9,6 +9,7 @@ import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 import initSql from "../migrations/0001_init.sql?raw";
 import feedbackSql from "../migrations/0002_add_feedback.sql?raw";
+import followUpSql from "../migrations/0003_add_followup_link.sql?raw";
 import worker from "../src/index.ts";
 
 const ADMIN_TOKEN = "local-vitest-only-admin-passphrase";
@@ -24,6 +25,13 @@ const MIGRATIONS = [
 	{
 		name: "0002_add_feedback.sql",
 		queries: feedbackSql
+			.split(";")
+			.map((s) => s.trim())
+			.filter((s) => s.length > 0),
+	},
+	{
+		name: "0003_add_followup_link.sql",
+		queries: followUpSql
 			.split(";")
 			.map((s) => s.trim())
 			.filter((s) => s.length > 0),
@@ -560,5 +568,120 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		const badSubnet = structuredClone(v053);
 		(badSubnet.devices[0]!.lan as Record<string, unknown>).subnetRelation = "192.168.31.0/24";
 		expect((await postReport(badSubnet, "198.51.100.123")).status).toBe(400);
+	});
+
+	it("supports stateless one-way followUp parentCode linkage and admin before/after diffs with zero tokens or status endpoints", async () => {
+		// 1. Initial submission on v0.5.3 with two findings and an offline device
+		const initialPayload = validReportPayload({
+			app: { version: "0.5.3", build: "54" },
+			findings: ["deviceOnDifferentSubnet", "propertyAckTimeout"],
+			devices: [
+				{
+					...validReportPayload().devices[0]!,
+					health: "offline",
+				},
+			],
+		});
+		const firstRes = await postReport(initialPayload, "198.51.100.150");
+		expect(firstRes.status).toBe(201);
+		const firstReceipt = (await firstRes.json()) as Record<string, unknown> & {
+			code: string;
+			expiresAt: string;
+		};
+		expect(firstReceipt.code).toMatch(
+			/^MJ-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/,
+		);
+		expect(firstReceipt.followUpToken).toBeUndefined();
+
+		// 2. Status polling endpoint does not exist (purely one-way inbox)
+		const statusRes = await exports.default.fetch(
+			"https://diagnostics.ipocket.xyz/api/v1/diagnostics/status",
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"CF-Connecting-IP": "198.51.100.151",
+				},
+				body: JSON.stringify({ code: firstReceipt.code }),
+			},
+		);
+		expect(statusRes.status).toBe(404);
+
+		// 3. Rejects unexpected keys such as legacy followUpToken inside followUp
+		const withUnexpectedToken = validReportPayload({
+			app: { version: "0.5.4", build: "55" },
+			followUp: {
+				parentCode: firstReceipt.code,
+				followUpToken: "mjf_23456789ABCDEFGHJKLMNPQR",
+				outcome: "still_reproducing",
+			},
+		});
+		expect((await postReport(withUnexpectedToken, "198.51.100.152")).status).toBe(400);
+
+		// 4. Post-update follow-up report: one finding resolved, one persists, one new finding
+		const followUpPayload = validReportPayload({
+			app: { version: "0.5.4", build: "55" },
+			findings: ["propertyAckTimeout", "commandUnansweredWhileOnline"],
+			followUp: {
+				parentCode: firstReceipt.code.toLowerCase(),
+				outcome: "still_reproducing",
+				previousAppVersion: "0.5.3",
+				previousFindings: ["deviceOnDifferentSubnet", "propertyAckTimeout"],
+				resolvedFindings: ["deviceOnDifferentSubnet"],
+			},
+			devices: [
+				{
+					...validReportPayload().devices[0]!,
+					health: "online",
+					homeKitReadFailures: [],
+				},
+			],
+			devicesWithoutSpecs: [],
+		});
+		const followUpRes = await postReport(followUpPayload, "198.51.100.153");
+		expect(followUpRes.status).toBe(201);
+		const followUpReceipt = (await followUpRes.json()) as {
+			code: string;
+			parentCode: string;
+		};
+		expect(followUpReceipt.parentCode).toBe(firstReceipt.code);
+
+		// 5. Admin HTML renders Before/After diff on child report and follow-up table on parent report
+		const childHtmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${followUpReceipt.code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		const childHtml = await childHtmlRes.text();
+		expect(childHtml).toContain("复检前后对比");
+		expect(childHtml).toContain("0.5.3 (54)");
+		expect(childHtml).toContain("0.5.4 (55)");
+		expect(childHtml).toContain("✓ deviceOnDifferentSubnet");
+		expect(childHtml).toContain("⚠ propertyAckTimeout");
+		expect(childHtml).toContain("+ commandUnansweredWhileOnline");
+		expect(childHtml).not.toContain("修复状态与客户端进度回复");
+
+		const parentHtmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${firstReceipt.code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		const parentHtml = await parentHtmlRes.text();
+		expect(parentHtml).toContain("后续复检跟进记录");
+		expect(parentHtml).toContain(followUpReceipt.code);
+
+		// Searching by parent code or ?followup=1 filter works
+		const searchRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/api/reports?q=${encodeURIComponent(firstReceipt.code)}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		const searchJson = (await searchRes.json()) as { reports: { code: string }[] };
+		expect(searchJson.reports.map((r) => r.code)).toContain(firstReceipt.code);
+		expect(searchJson.reports.map((r) => r.code)).toContain(followUpReceipt.code);
+
+		const followUpFilterRes = await exports.default.fetch(
+			"https://diagnostics.ipocket.xyz/admin/api/reports?followup=1",
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		const followUpFilterJson = (await followUpFilterRes.json()) as { reports: { code: string }[] };
+		expect(followUpFilterJson.reports.map((r) => r.code)).toEqual([followUpReceipt.code]);
 	});
 });

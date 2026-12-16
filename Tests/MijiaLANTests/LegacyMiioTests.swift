@@ -42,6 +42,35 @@ struct LegacyMiioProfileTests {
         #expect(lamp.property(siid: 2, piid: 2)?.miotValue(.string("71")) == .number(71))
         #expect(LegacyMiioProfile.forModel("cuco.plug.v3") == nil)
     }
+
+    @Test("dmaker.airfresh.a1 and dmaker.airfresh.t2017 translate native boolean setters, mode enums, and hardware speed ranges")
+    func dmakerAirFreshProfiles() throws {
+        let a1 = try #require(LegacyMiioProfile.forModel("dmaker.airfresh.a1"))
+        #expect(a1.property(siid: 2, piid: 1)?.miotValue(.bool(true)) == .bool(true))
+        #expect(a1.property(siid: 2, piid: 1)?.legacyCall(.bool(true))?.method == "set_power")
+        #expect(a1.property(siid: 2, piid: 1)?.legacyCall(.bool(true))?.params == [.bool(true)])
+        #expect(a1.property(siid: 2, piid: 1)?.legacyCall(.bool(false))?.params == [.bool(false)])
+        // dmaker-a1:3 lists 0 Auto, 1 Favorite, 2 Sleep.
+        #expect(a1.property(siid: 2, piid: 2)?.miotValue(.string("favourite")) == .number(1))
+        #expect(a1.property(siid: 2, piid: 2)?.legacyCall(.number(1))?.params == [.string("favourite")])
+        #expect(a1.property(siid: 2, piid: 3)?.legacyCall(.bool(true))?.method == "set_ptc_on")
+        #expect(a1.property(siid: 2, piid: 3)?.legacyCall(.bool(true))?.params == [.bool(true)])
+        // AirFreshA1 hardware speed caps at 150 m³/h and maps cleanly to the 0...12 MIoT value-list.
+        #expect(a1.property(siid: 7, piid: 1)?.miotValue(.number(60)) == .number(0))
+        #expect(a1.property(siid: 7, piid: 1)?.miotValue(.number(150)) == .number(12))
+        #expect(a1.property(siid: 7, piid: 1)?.legacyCall(.number(0))?.params == [.number(60)])
+        #expect(a1.property(siid: 7, piid: 1)?.legacyCall(.number(12))?.params == [.number(150)])
+
+        let t2017 = try #require(LegacyMiioProfile.forModel("dmaker.airfresh.t2017"))
+        // dmaker-t2017:2 swaps Sleep (1) and Favorite (2).
+        #expect(t2017.property(siid: 2, piid: 2)?.miotValue(.string("sleep")) == .number(1))
+        #expect(t2017.property(siid: 2, piid: 2)?.miotValue(.string("favourite")) == .number(2))
+        #expect(t2017.property(siid: 2, piid: 2)?.legacyCall(.number(2))?.params == [.string("favourite")])
+        #expect(t2017.property(siid: 2, piid: 4)?.legacyCall(.number(3))?.params == [.string("high")])
+        // Continuous favourite_speed values such as 241 round to the nearest discrete MIoT gear (9 -> 240 m³/h).
+        #expect(t2017.property(siid: 7, piid: 1)?.miotValue(.number(241)) == .number(9))
+        #expect(t2017.property(siid: 7, piid: 1)?.legacyCall(.number(12))?.params == [.number(300)])
+    }
 }
 
 /// hass-xiaomi-miot's tables as `scripts/import_hass_xiaomi_miot.py` converts them.

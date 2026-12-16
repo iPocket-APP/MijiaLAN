@@ -258,8 +258,9 @@ public actor LANMiotAPI: MiCloudAPI {
                     values.merge(fresh.filter { requested.contains($0.key) }) { _, new in new }
                     record(did, .online, error: nil)
                 case .failure(let error):
+                    let backingOff = await client.isBackingOffPropertyReads()
                     noteRead(did, seconds: seconds, error: error)
-                    recordFailure(did, error)
+                    recordFailure(did, error, backingOffPropertyReads: backingOff)
                 }
             }
         }
@@ -358,8 +359,14 @@ public actor LANMiotAPI: MiCloudAPI {
         } catch {
             if error is CancellationError { return [:] }
             if let (device, client) = endpoint, !isCurrent(device, client: client) { return [:] }
-            if endpoint != nil { noteRead(did, seconds: Date().timeIntervalSince(started), error: error) }
-            recordFailure(did, error)
+            let backingOff: Bool
+            if let (_, client) = endpoint {
+                noteRead(did, seconds: Date().timeIntervalSince(started), error: error)
+                backingOff = await client.isBackingOffPropertyReads()
+            } else {
+                backingOff = false
+            }
+            recordFailure(did, error, backingOffPropertyReads: backingOff)
             publishHealth()
             let code = LANFailureEvidence(error).deviceCode
             return Dictionary(uniqueKeysWithValues: readable.map { ($0.id, DeviceReading(code: code, error: Self.describe(error))) })
@@ -481,12 +488,18 @@ public actor LANMiotAPI: MiCloudAPI {
     }
 
     /// A failed read or write. An authenticated device error proves reachability even when the operation failed.
-    private func recordFailure(_ did: String, _ error: any Error) {
+    private func recordFailure(_ did: String, _ error: any Error, backingOffPropertyReads: Bool = false) {
         guard !(error is CancellationError) else { return }
         let miio = error as? MiioError
         if miio == .propertyReadBackoff { return }
         if case .deviceError = miio {
             // A rejected property proves the transport works; it does not mean the entire device is offline.
+            record(did, .online, error: error)
+            return
+        }
+        if miio == .noEncryptedReply, backingOffPropertyReads {
+            // The device answered hello and recently authenticated miIO.info, but silently dropped get_properties.
+            // Keep it reachable while backing off property reads so ProbeScheduler does not loop miIO.info ↔ timeout.
             record(did, .online, error: error)
             return
         }
