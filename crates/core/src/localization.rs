@@ -83,6 +83,31 @@ pub fn text(value: impl AsRef<str>) -> String {
         }
         "演示模式不发送在线反馈。" => "Online feedback is disabled in demo mode.",
         "发送失败：" => "Could not send:",
+        "更新后复检" => "Post-Update Check",
+        "上次诊断" => "Previous Report",
+        "上次诊断（已更新，可复检）" => "Previous report (updated)",
+        "复制" => "Copy",
+        "复制上次诊断码" => "Copy Previous Code",
+        "本地复检" => "Local Check",
+        "已解决 · 清除" => "Resolved · Clear",
+        "清除记录" => "Clear",
+        "关联此码重发" => "Send Follow-up",
+        "去重新导入" => "Re-import",
+        "重新扫描" => "Rescan",
+        "正在本机实时探测设备与家庭桥状态…" => {
+            "Checking local devices & Home bridge…"
+        }
+        "更新后问题仍在？关联之前的诊断码…" => {
+            "Issue persists after updating? Link a previous code…"
+        }
+        "关联旧诊断码" => "Previous Code",
+        "取消" => "Cancel",
+        "请输入形如 MJ-XXXX-XXXX 的 8 位诊断码。" => {
+            "Enter a valid code formatted as MJ-XXXX-XXXX."
+        }
+        "本机已记录异常基线，更新后续版本后可回到此处点击「本地复检」验证；如需联系开发者，请在 GitHub Issue 中附上该诊断码。" => {
+            "A local baseline was saved so you can run Local Check after updating. Include this code in a GitHub Issue if you contact the developer."
+        }
         "导出" => "Export",
         "正在导出…" => "Exporting…",
         "用邮件发送" => "Send by Email",

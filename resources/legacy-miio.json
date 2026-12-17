@@ -1,6 +1,7 @@
 {
   "file": "custom_components/xiaomi_miot/core/miio2miot_specs.py",
   "license": "Apache-2.0",
+  "local_overrides": "Hand-checked profiles ported from MijiaLAN LegacyMiio.swift (MIT)",
   "models": {
     "chuangmi.camera.ipc019": {
       "properties": [
@@ -204,32 +205,32 @@
     "chuangmi.plug.m1": {
       "properties": [
         {
-          "siid": 2,
-          "piid": 1,
           "name": "power",
+          "piid": 1,
           "read": {
             "kind": "onOff"
           },
+          "siid": 2,
           "write": {
             "kind": "onOff",
             "method": "set_power"
           }
         },
         {
-          "siid": 2,
-          "piid": 2,
           "name": "temperature",
+          "piid": 2,
           "read": {
             "kind": "number"
-          }
+          },
+          "siid": 2
         },
         {
-          "siid": 3,
-          "piid": 1,
           "name": "wifi_led",
+          "piid": 1,
           "read": {
             "kind": "onOff"
           },
+          "siid": 3,
           "write": {
             "kind": "onOff",
             "method": "set_wifi_led"
@@ -240,32 +241,32 @@
     "chuangmi.plug.m3": {
       "properties": [
         {
-          "siid": 2,
-          "piid": 1,
           "name": "power",
+          "piid": 1,
           "read": {
             "kind": "onOff"
           },
+          "siid": 2,
           "write": {
             "kind": "onOff",
             "method": "set_power"
           }
         },
         {
-          "siid": 2,
-          "piid": 2,
           "name": "temperature",
+          "piid": 2,
           "read": {
             "kind": "number"
-          }
+          },
+          "siid": 2
         },
         {
-          "siid": 3,
-          "piid": 1,
           "name": "wifi_led",
+          "piid": 1,
           "read": {
             "kind": "onOff"
           },
+          "siid": 3,
           "write": {
             "kind": "onOff",
             "method": "set_wifi_led"
@@ -1006,21 +1007,20 @@
     "lumi.acpartner.mcn02": {
       "properties": [
         {
-          "siid": 2,
-          "piid": 1,
           "name": "power",
+          "piid": 1,
           "read": {
             "kind": "onOff"
           },
+          "siid": 2,
           "write": {
             "kind": "onOff",
             "method": "set_power"
           }
         },
         {
-          "siid": 2,
-          "piid": 2,
           "name": "mode",
+          "piid": 2,
           "read": {
             "kind": "values",
             "table": {
@@ -1031,6 +1031,7 @@
               "wind": 4
             }
           },
+          "siid": 2,
           "write": {
             "kind": "values",
             "method": "set_mode",
@@ -1044,60 +1045,60 @@
           }
         },
         {
-          "siid": 2,
-          "piid": 3,
           "name": "tar_temp",
+          "piid": 3,
           "read": {
             "kind": "number"
           },
+          "siid": 2,
           "write": {
             "kind": "value",
             "method": "set_tar_temp"
           }
         },
         {
-          "siid": 3,
-          "piid": 1,
           "name": "fan_level",
+          "piid": 1,
           "read": {
             "kind": "values",
             "table": {
               "auto_fan": 0,
-              "small_fan": 1,
+              "large_fan": 3,
               "medium_fan": 2,
-              "large_fan": 3
+              "small_fan": 1
             }
           },
+          "siid": 3,
           "write": {
             "kind": "values",
             "method": "set_fan_level",
             "table": {
               "auto_fan": 0,
-              "small_fan": 1,
+              "large_fan": 3,
               "medium_fan": 2,
-              "large_fan": 3
+              "small_fan": 1
             }
           }
         },
         {
-          "siid": 3,
-          "piid": 2,
           "name": "ver_swing",
+          "piid": 2,
           "read": {
             "kind": "onOff"
           },
+          "siid": 3,
           "write": {
             "kind": "onOff",
             "method": "set_ver_swing"
           }
         },
         {
-          "siid": 5,
-          "piid": 1,
           "name": "load_power",
+          "piid": 1,
           "read": {
             "kind": "number"
-          }
+          },
+          "siid": 5
         }
       ]
     },
@@ -2639,6 +2640,56 @@
         {
           "key": "prop.2.4",
           "reason": "read template {{((max-min)*value/100+min)|round}}"
+        }
+      ]
+    },
+    "philips.light.candle2": {
+      "properties": [
+        {
+          "name": "power",
+          "piid": 1,
+          "read": {
+            "kind": "onOff"
+          },
+          "siid": 2,
+          "write": {
+            "kind": "onOff",
+            "method": "set_power"
+          }
+        },
+        {
+          "name": "bright",
+          "piid": 2,
+          "read": {
+            "kind": "auto"
+          },
+          "siid": 2,
+          "write": {
+            "kind": "value",
+            "method": "set_bright"
+          }
+        },
+        {
+          "name": "snm",
+          "piid": 102,
+          "read": {
+            "kind": "auto"
+          },
+          "siid": 2,
+          "write": {
+            "kind": "value",
+            "method": "apply_fixed_scene"
+          }
+        }
+      ],
+      "skipped": [
+        {
+          "key": "prop.2.3",
+          "reason": "read template {{101-value|int(0)ifvalueelse0}}"
+        },
+        {
+          "key": "prop.2.101",
+          "reason": "read template {{value|int(0)//60}}"
         }
       ]
     },
@@ -8573,36 +8624,36 @@
     "yeelink.light.lamp4": {
       "properties": [
         {
-          "siid": 2,
-          "piid": 1,
           "name": "power",
+          "piid": 1,
           "read": {
             "kind": "onOff"
           },
+          "siid": 2,
           "write": {
             "kind": "onOff",
             "method": "set_power"
           }
         },
         {
-          "siid": 2,
-          "piid": 2,
           "name": "bright",
+          "piid": 2,
           "read": {
             "kind": "number"
           },
+          "siid": 2,
           "write": {
             "kind": "value",
             "method": "set_bright"
           }
         },
         {
-          "siid": 2,
-          "piid": 3,
           "name": "ct",
+          "piid": 3,
           "read": {
             "kind": "number"
           },
+          "siid": 2,
           "write": {
             "kind": "value",
             "method": "set_ct_abx",
@@ -14612,7 +14663,6 @@
     }
   },
   "note": "Generated by scripts/import_hass_xiaomi_miot.py; converted from the Python table, do not edit by hand.",
-  "revision": "75bc74f67275bde6a8742b6638039819e10eaea5",
-  "source": "https://github.com/al-one/hass-xiaomi-miot",
-  "local_overrides": "Hand-checked profiles ported from MijiaLAN LegacyMiio.swift (MIT)"
+  "revision": "8ac4df7005aefb6a92ae5f66f53fa56e2e548c16",
+  "source": "https://github.com/al-one/hass-xiaomi-miot"
 }

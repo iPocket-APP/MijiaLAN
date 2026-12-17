@@ -7,6 +7,82 @@ use std::{
     time::Duration,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ValidationFailureReason {
+    TypeMismatch,
+    InvalidBoolean,
+    NonFiniteNumber,
+    BelowMinimum,
+    AboveMaximum,
+    UnsupportedFormat,
+}
+
+impl ValidationFailureReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TypeMismatch => "typeMismatch",
+            Self::InvalidBoolean => "invalidBoolean",
+            Self::NonFiniteNumber => "nonFiniteNumber",
+            Self::BelowMinimum => "belowMinimum",
+            Self::AboveMaximum => "aboveMaximum",
+            Self::UnsupportedFormat => "unsupportedFormat",
+        }
+    }
+
+    pub fn message(self, expected_format: &str, actual_type: &str) -> String {
+        let en = crate::localization::english();
+        match self {
+            Self::TypeMismatch => {
+                if en {
+                    format!(
+                        "The returned data type does not match the specification (received {actual_type}, expected {expected_format})."
+                    )
+                } else {
+                    format!(
+                        "设备返回的数据类型与规格不符（收到 {actual_type}，规格为 {expected_format}）"
+                    )
+                }
+            }
+            Self::InvalidBoolean => {
+                if en {
+                    "The returned boolean value does not match the device specification.".into()
+                } else {
+                    "设备返回的开关状态值不符合规格".into()
+                }
+            }
+            Self::NonFiniteNumber => {
+                if en {
+                    "The device returned a non-finite number.".into()
+                } else {
+                    "设备返回的数值无效".into()
+                }
+            }
+            Self::BelowMinimum => {
+                if en {
+                    "The returned value is below the specification minimum.".into()
+                } else {
+                    "设备返回的数值低于规格下限".into()
+                }
+            }
+            Self::AboveMaximum => {
+                if en {
+                    "The returned value is above the specification maximum.".into()
+                } else {
+                    "设备返回的数值高于规格上限".into()
+                }
+            }
+            Self::UnsupportedFormat => {
+                if en {
+                    format!("Unsupported property data format ({expected_format}).")
+                } else {
+                    format!("暂不支持此属性的数据格式（{expected_format}）")
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Choice {
     pub value: Value,
@@ -241,6 +317,86 @@ impl Property {
         };
         format!("{text}{unit}")
     }
+    /// Timers, wake-up / sleep-aid durations, brightness and fan speeds often report `0` on the wire
+    /// while disabled or powered off even when the vendor spec declares a write range starting at `1` or `20`.
+    fn allows_zero_when_inactive(&self) -> bool {
+        if !self.choices.is_empty() {
+            return false;
+        }
+        if matches!(self.unit.as_str(), "kelvin" | "celsius")
+            || self.name.contains("temperature")
+            || self.name.ends_with("-ct")
+        {
+            return false;
+        }
+        if matches!(
+            self.unit.as_str(),
+            "minutes" | "seconds" | "hours" | "days" | "percentage"
+        ) {
+            return true;
+        }
+        let lower = self.name.to_ascii_lowercase();
+        [
+            "time",
+            "delay",
+            "duration",
+            "minute",
+            "countdown",
+            "bright",
+            "speed",
+            "level",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    pub fn validate_reading(
+        &self,
+        value: &Value,
+    ) -> std::result::Result<(), ValidationFailureReason> {
+        if self.format == "bool" {
+            if value.is_boolean() {
+                return Ok(());
+            }
+            if let Some(n) = value.as_f64() {
+                return if n == 0.0 || n == 1.0 {
+                    Ok(())
+                } else {
+                    Err(ValidationFailureReason::InvalidBoolean)
+                };
+            }
+            return Err(ValidationFailureReason::TypeMismatch);
+        }
+        if self.is_numeric() {
+            let Some(n) = value.as_f64() else {
+                return Err(ValidationFailureReason::TypeMismatch);
+            };
+            if !n.is_finite() {
+                return Err(ValidationFailureReason::NonFiniteNumber);
+            }
+            if let Some([min, max, _]) = self.range {
+                if n < min {
+                    if n == 0.0 && min > 0.0 && self.allows_zero_when_inactive() {
+                        return Ok(());
+                    }
+                    return Err(ValidationFailureReason::BelowMinimum);
+                }
+                if n > max {
+                    return Err(ValidationFailureReason::AboveMaximum);
+                }
+            }
+            return Ok(());
+        }
+        if self.format == "string" {
+            return if value.is_string() {
+                Ok(())
+            } else {
+                Err(ValidationFailureReason::TypeMismatch)
+            };
+        }
+        Err(ValidationFailureReason::UnsupportedFormat)
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(
             self.format.as_str(),
@@ -312,7 +468,7 @@ impl PurifierReadings {
     }
 
     pub fn from_state_for_locale(state: &crate::DeviceState, english: bool) -> Option<Self> {
-        if !state.online || state.spec.kind != "air-purifier" {
+        if !state.online || !matches!(state.spec.kind.as_str(), "air-purifier" | "air-fresh") {
             return None;
         }
         let metric = |service: &str, name: &str| -> Option<PurifierMetric> {
@@ -372,11 +528,34 @@ impl PurifierReadings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Specification {
     pub kind: String,
+    #[serde(default)]
+    pub spec_type: String,
+    #[serde(default)]
+    pub has_gatt_access: bool,
+    #[serde(default)]
+    pub is_bluetooth_gatt_only: bool,
     pub properties: Vec<Property>,
     #[serde(default)]
     pub actions: Vec<Action>,
     #[serde(default)]
     pub compatibility: Vec<crate::compatibility::Capability>,
+}
+
+impl Specification {
+    /// Zero-privacy classification of how the MIoT specification declares property transport access.
+    pub fn diagnostic_spec_access(&self, model: &str) -> &'static str {
+        if crate::legacy::Profile::for_model(model).is_some() {
+            return "legacyMiio";
+        }
+        if self.is_bluetooth_gatt_only {
+            return "gattOnly";
+        }
+        if self.has_gatt_access {
+            "miotAndGatt"
+        } else {
+            "miot"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +642,22 @@ impl Specification {
         let mut properties = Vec::new();
         let mut actions = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
+        let mut readable_non_info_count = 0usize;
+        let mut readable_gatt_count = 0usize;
+        let mut has_gatt_access = false;
+        const UNVERIFIED_READONLY_NAMES: &[&str] = &[
+            "swing-updown-manual",
+            "swing-lr-manual",
+            "start-left",
+            "start-right",
+            "start-up",
+            "start-down",
+            "recipe-id",
+            "recipe-name",
+            "recipe-sync",
+            "data-value",
+            "enable-time-period",
+        ];
         for service in document["services"].as_array().into_iter().flatten() {
             let service_name = urn_name(&service["type"]);
             if ["device-information", "device-diagnosis", "device-config"]
@@ -488,6 +683,18 @@ impl Specification {
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
+                let gatt_non_empty = raw["gatt-access"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty());
+                if gatt_non_empty {
+                    has_gatt_access = true;
+                }
+                if access.contains(&"read") {
+                    readable_non_info_count += 1;
+                    if gatt_non_empty {
+                        readable_gatt_count += 1;
+                    }
+                }
                 let range = raw["value-range"].as_array().and_then(|r| {
                     if r.len() != 3 {
                         return None;
@@ -504,14 +711,21 @@ impl Specification {
                     .into_iter()
                     .flatten()
                     .filter_map(|c| {
+                        let value = c.get("value")?.clone();
+                        let value_fallback = value.to_string();
+                        let desc_en = c["description"]
+                            .as_str()
+                            .and_then(crate::naming::first_line)
+                            .unwrap_or_else(|| value_fallback.clone());
+                        let desc_zh = c["comment"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| desc_en.clone());
                         Some(Choice {
-                            value: c.get("value")?.clone(),
-                            description_en: c["description"].as_str().unwrap_or("Option").into(),
-                            description: c["comment"]
-                                .as_str()
-                                .or(c["description"].as_str())
-                                .unwrap_or("选项")
-                                .into(),
+                            value,
+                            description_en: desc_en,
+                            description: desc_zh,
                         })
                     })
                     .collect();
@@ -526,27 +740,36 @@ impl Specification {
                         name.clone()
                     } else {
                         crate::naming::first_line(&choice.description)
-                            .unwrap_or(&choice.description_en)
-                            .to_owned()
+                            .unwrap_or_else(|| choice.description_en.clone())
                     };
                     choice.description_en = crate::naming::first_line(&choice.description_en)
-                        .unwrap_or("Option")
-                        .to_owned();
+                        .unwrap_or_else(|| choice.value.to_string());
                 }
                 let writable = access.contains(&"write")
                     && (format == "bool" || !choices.is_empty() || range.is_some())
-                    && !name.is_empty();
+                    && !name.is_empty()
+                    && !UNVERIFIED_READONLY_NAMES.contains(&name.as_str());
+                let clean_desc_en = raw["description"]
+                    .as_str()
+                    .and_then(crate::naming::first_line)
+                    .unwrap_or_else(|| {
+                        if name.is_empty() {
+                            "Property".into()
+                        } else {
+                            name.clone()
+                        }
+                    });
+                let clean_desc_zh = raw["comment"]
+                    .as_str()
+                    .and_then(crate::naming::first_line)
+                    .unwrap_or_else(|| clean_desc_en.clone());
                 properties.push(Property {
                     siid: siid as u32,
                     piid: piid as u32,
                     service: service_name.clone(),
                     name,
-                    description_en: raw["description"].as_str().unwrap_or("Property").into(),
-                    description: raw["comment"]
-                        .as_str()
-                        .or(raw["description"].as_str())
-                        .unwrap_or("属性")
-                        .into(),
+                    description_en: clean_desc_en,
+                    description: clean_desc_zh,
                     format,
                     readable: access.contains(&"read"),
                     writable,
@@ -605,17 +828,21 @@ impl Specification {
                     inputs.push(input);
                 }
                 if supported {
+                    let action_desc_en = action["description"]
+                        .as_str()
+                        .and_then(crate::naming::first_line)
+                        .unwrap_or_else(|| name.clone());
+                    let action_desc_zh = action["comment"]
+                        .as_str()
+                        .and_then(crate::naming::first_line)
+                        .unwrap_or_else(|| action_desc_en.clone());
                     actions.push(Action {
                         siid: siid as u32,
                         aiid: aiid as u32,
                         service: service_name.clone(),
                         name,
-                        description: action["comment"]
-                            .as_str()
-                            .or(action["description"].as_str())
-                            .unwrap_or("执行动作")
-                            .into(),
-                        description_en: action["description"].as_str().unwrap_or("Action").into(),
+                        description: action_desc_zh,
+                        description_en: action_desc_en,
                         inputs,
                         title: None,
                         vendor_defined: !action["type"]
@@ -626,8 +853,13 @@ impl Specification {
                 }
             }
         }
+        let is_bluetooth_gatt_only =
+            readable_non_info_count > 0 && readable_gatt_count == readable_non_info_count;
         let mut spec = Self {
             kind: urn_name(&document["type"]),
+            spec_type: document["type"].as_str().unwrap_or_default().to_owned(),
+            has_gatt_access,
+            is_bluetooth_gatt_only,
             properties,
             actions,
             compatibility: Vec::new(),

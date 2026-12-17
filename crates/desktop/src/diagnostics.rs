@@ -4,15 +4,18 @@ use mijialan_core::{Engine, localization::text as t};
 use mijialan_homekit::{
     HomeKit,
     diagnostics::{
-        ApplicationInfo, Checks, DiagnosticFeedback, UPLOAD_COOLDOWN, UploadError, UploadPlatform,
-        UploadReceipt, report_with_checks, suggested_name, upload, upload_with_feedback,
-        write_report,
+        ApplicationInfo, BaselineSnapshot, Checks, DiagnosticFeedback, FollowUpContext,
+        LocalEnvironmentHint, LocalVerification, SavedDiagnosticRecord, UPLOAD_COOLDOWN,
+        UploadError, UploadPlatform, UploadReceipt, capture_baseline, compare_versions,
+        evaluate_local_fix, load_saved_record, local_environment_hints, normalize_report_code,
+        report_with_checks, save_record, suggested_name, upload_with_follow_up, write_report,
     },
 };
 use std::{
+    cmp::Ordering,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const SUPPORT_ADDRESS: &str = "contact@ipocket.xyz";
@@ -35,6 +38,15 @@ pub enum UploadState {
     Failed(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FollowUpActivity {
+    #[default]
+    Idle,
+    VerifyingLocalFix,
+    Verified(Box<LocalVerification>),
+    ConfirmedResolved(String),
+}
+
 #[derive(Default)]
 struct Inner {
     export: ExportState,
@@ -44,6 +56,8 @@ struct Inner {
     copied_code: Option<String>,
     feedback_copied_code: Option<String>,
     clear_feedback_draft: bool,
+    saved_record: Option<SavedDiagnosticRecord>,
+    follow_up_activity: FollowUpActivity,
 }
 
 #[derive(Clone)]
@@ -55,10 +69,49 @@ pub struct Diagnostics {
 impl Global for Diagnostics {}
 impl Diagnostics {
     pub fn new(engine: Arc<Engine>, bridge: Arc<HomeKit>) -> Self {
+        let saved_record = if engine.is_demo() {
+            None
+        } else {
+            load_saved_record(engine.store.root(), SystemTime::now())
+        };
         Self {
-            inner: Arc::new(Mutex::new(Inner::default())),
+            inner: Arc::new(Mutex::new(Inner {
+                saved_record,
+                ..Default::default()
+            })),
             engine,
             bridge,
+        }
+    }
+    pub fn saved_record(&self) -> Option<SavedDiagnosticRecord> {
+        self.inner.lock().unwrap().saved_record.clone()
+    }
+    pub fn follow_up_activity(&self) -> FollowUpActivity {
+        self.inner.lock().unwrap().follow_up_activity.clone()
+    }
+    pub fn has_updated_since_saved(&self) -> bool {
+        let Some(record) = self.saved_record() else {
+            return false;
+        };
+        let info = application_info();
+        compare_versions(
+            (&info.version, &info.build),
+            (&record.app_version, &record.app_build),
+        ) == Ordering::Greater
+    }
+    pub fn local_environment_hints(&self) -> Vec<LocalEnvironmentHint> {
+        if self.engine.is_demo() {
+            return Vec::new();
+        }
+        local_environment_hints(&self.engine, &self.bridge, None)
+    }
+    pub fn clear_feedback_upload_receipt(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(
+            inner.feedback_upload,
+            UploadState::Sent(_) | UploadState::Failed(_)
+        ) {
+            inner.feedback_upload = UploadState::Idle;
         }
     }
     pub fn state(&self) -> ExportState {
@@ -96,6 +149,10 @@ impl Diagnostics {
         matches!(inner.export, ExportState::Collecting)
             || matches!(inner.upload, UploadState::Sending)
             || matches!(inner.feedback_upload, UploadState::Sending)
+            || matches!(
+                inner.follow_up_activity,
+                FollowUpActivity::VerifyingLocalFix
+            )
     }
     pub fn cooldown_remaining(&self) -> u64 {
         self.cooldown_remaining_at(Instant::now())
@@ -132,11 +189,19 @@ impl Diagnostics {
             base
         }
     }
-    pub fn feedback_button_label(&self) -> String {
+    pub fn feedback_button_label(&self, linked_parent: Option<&str>) -> String {
         if self.feedback_sending() {
             return t("正在读取并发送…");
         }
-        let base = t("发送反馈与诊断");
+        let base = if let Some(parent) = linked_parent {
+            if mijialan_core::localization::english() {
+                format!("Send Follow-up ({parent})")
+            } else {
+                format!("发送复检与诊断（关联 {parent}）")
+            }
+        } else {
+            t("发送反馈与诊断")
+        };
         let remaining = self.cooldown_remaining();
         if remaining > 0 {
             format!("{base} ({remaining}s)")
@@ -163,6 +228,10 @@ impl Diagnostics {
         if matches!(inner.export, ExportState::Collecting)
             || matches!(inner.upload, UploadState::Sending)
             || matches!(inner.feedback_upload, UploadState::Sending)
+            || matches!(
+                inner.follow_up_activity,
+                FollowUpActivity::VerifyingLocalFix
+            )
         {
             return false;
         }
@@ -174,6 +243,10 @@ impl Diagnostics {
         if matches!(inner.export, ExportState::Collecting)
             || matches!(inner.upload, UploadState::Sending)
             || matches!(inner.feedback_upload, UploadState::Sending)
+            || matches!(
+                inner.follow_up_activity,
+                FollowUpActivity::VerifyingLocalFix
+            )
         {
             return false;
         }
@@ -189,6 +262,10 @@ impl Diagnostics {
         if matches!(inner.export, ExportState::Collecting)
             || matches!(inner.upload, UploadState::Sending)
             || matches!(inner.feedback_upload, UploadState::Sending)
+            || matches!(
+                inner.follow_up_activity,
+                FollowUpActivity::VerifyingLocalFix
+            )
         {
             return false;
         }
@@ -198,6 +275,54 @@ impl Diagnostics {
         inner.feedback_upload = UploadState::Sending;
         inner.feedback_copied_code = None;
         true
+    }
+    fn persist_saved_record(
+        &self,
+        receipt: &UploadReceipt,
+        baseline: BaselineSnapshot,
+        metadata: &ApplicationInfo,
+        category: Option<mijialan_homekit::diagnostics::FeedbackCategory>,
+    ) {
+        let submitted_at_epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let record = SavedDiagnosticRecord {
+            code: receipt.code.clone(),
+            submitted_at_epoch_secs,
+            expires_at: receipt.expires_at.clone(),
+            app_version: metadata.version.clone(),
+            app_build: metadata.build.clone(),
+            category,
+            baseline,
+        };
+        if !self.engine.is_demo() {
+            save_record(self.engine.store.root(), Some(&record));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.saved_record = Some(record);
+        inner.follow_up_activity = FollowUpActivity::Idle;
+    }
+    fn build_follow_up_context(
+        &self,
+        raw_parent: Option<&str>,
+    ) -> Result<Option<FollowUpContext>, UploadError> {
+        let Some(raw) = raw_parent.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(normalized) = normalize_report_code(raw) else {
+            return Err(UploadError::InvalidParentCode);
+        };
+        let mut ctx = FollowUpContext::still_reproducing(normalized.clone());
+        if let Some(saved) = self.saved_record()
+            && normalize_report_code(&saved.code).as_deref() == Some(normalized.as_str())
+        {
+            if !saved.app_version.is_empty() {
+                ctx.previous_app_version = Some(saved.app_version);
+            }
+            ctx.previous_findings = saved.baseline.finding_codes;
+        }
+        Ok(Some(ctx))
     }
     fn finish_upload_at(&self, result: Result<UploadReceipt, UploadError>, now: Instant) -> bool {
         let mut inner = self.inner.lock().unwrap();
@@ -452,14 +577,24 @@ pub fn copy_feedback_code(code: String, cx: &mut App) {
 
 pub fn send_feedback(
     feedback: DiagnosticFeedback,
+    follow_up_parent_code: Option<String>,
     on_sent: impl FnOnce(&mut App) + 'static,
     cx: &mut App,
 ) {
     let clean = feedback.sanitized();
-    if clean.is_empty() {
+    let diagnostics = cx.global::<Diagnostics>().clone();
+    let follow_up = match diagnostics.build_follow_up_context(follow_up_parent_code.as_deref()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            diagnostics.inner.lock().unwrap().feedback_upload =
+                UploadState::Failed(error.to_string());
+            cx.refresh_windows();
+            return;
+        }
+    };
+    if clean.is_empty() && follow_up.is_none() {
         return;
     }
-    let diagnostics = cx.global::<Diagnostics>().clone();
     if !diagnostics.begin_feedback_upload_at(Instant::now()) {
         return;
     }
@@ -467,21 +602,32 @@ pub fn send_feedback(
     let engine = diagnostics.engine.clone();
     let bridge = diagnostics.bridge.clone();
     let metadata = application_info();
+    let metadata_save = metadata.clone();
+    let category = clean.category;
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
             .spawn(async move {
-                upload_with_feedback(
+                upload_with_follow_up(
                     &engine,
                     &bridge,
                     &metadata,
                     UploadPlatform::current_desktop(),
-                    Some(&clean),
+                    (!clean.is_empty()).then_some(&clean),
+                    follow_up.as_ref(),
                     None,
                 )
             })
             .await;
-        let (armed, succeeded) = diagnostics.finish_feedback_upload_at(result, Instant::now());
+        let (receipt_result, saved_pair) = match result {
+            Ok((receipt, baseline)) => (Ok(receipt.clone()), Some((receipt, baseline))),
+            Err(error) => (Err(error), None),
+        };
+        let (armed, succeeded) =
+            diagnostics.finish_feedback_upload_at(receipt_result, Instant::now());
+        if let Some((receipt, baseline)) = saved_pair {
+            diagnostics.persist_saved_record(&receipt, baseline, &metadata_save, category);
+        }
         let _ = cx.update(|cx| {
             if succeeded {
                 on_sent(cx);
@@ -502,7 +648,19 @@ pub fn send_feedback(
 }
 
 pub fn send(cx: &mut App) {
+    send_with_follow_up(None, cx);
+}
+
+pub fn send_with_follow_up(follow_up_parent_code: Option<String>, cx: &mut App) {
     let diagnostics = cx.global::<Diagnostics>().clone();
+    let follow_up = match diagnostics.build_follow_up_context(follow_up_parent_code.as_deref()) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            diagnostics.inner.lock().unwrap().upload = UploadState::Failed(error.to_string());
+            cx.refresh_windows();
+            return;
+        }
+    };
     if !diagnostics.begin_upload_at(Instant::now()) {
         return;
     }
@@ -510,20 +668,30 @@ pub fn send(cx: &mut App) {
     let engine = diagnostics.engine.clone();
     let bridge = diagnostics.bridge.clone();
     let metadata = application_info();
+    let metadata_save = metadata.clone();
     cx.spawn(async move |cx| {
         let result = cx
             .background_executor()
             .spawn(async move {
-                upload(
+                upload_with_follow_up(
                     &engine,
                     &bridge,
                     &metadata,
                     UploadPlatform::current_desktop(),
                     None,
+                    follow_up.as_ref(),
+                    None,
                 )
             })
             .await;
-        let armed = diagnostics.finish_upload_at(result, Instant::now());
+        let (receipt_result, saved_pair) = match result {
+            Ok((receipt, baseline)) => (Ok(receipt.clone()), Some((receipt, baseline))),
+            Err(error) => (Err(error), None),
+        };
+        let armed = diagnostics.finish_upload_at(receipt_result, Instant::now());
+        if let Some((receipt, baseline)) = saved_pair {
+            diagnostics.persist_saved_record(&receipt, baseline, &metadata_save, None);
+        }
         let _ = cx.update(|cx| cx.refresh_windows());
         if armed {
             loop {
@@ -536,6 +704,91 @@ pub fn send(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Purely local, zero-network verification comparing current live device & Home bridge status
+/// against the saved zero-privacy baseline from the previous report.
+pub fn verify_saved_fix(cx: &mut App) {
+    let diagnostics = cx.global::<Diagnostics>().clone();
+    let Some(record) = diagnostics.saved_record() else {
+        return;
+    };
+    {
+        let mut inner = diagnostics.inner.lock().unwrap();
+        if matches!(inner.export, ExportState::Collecting)
+            || matches!(inner.upload, UploadState::Sending)
+            || matches!(inner.feedback_upload, UploadState::Sending)
+            || matches!(
+                inner.follow_up_activity,
+                FollowUpActivity::VerifyingLocalFix
+            )
+        {
+            return;
+        }
+        inner.follow_up_activity = FollowUpActivity::VerifyingLocalFix;
+    }
+    cx.refresh_windows();
+    let engine = diagnostics.engine.clone();
+    let bridge = diagnostics.bridge.clone();
+    let metadata = application_info();
+    cx.spawn(async move |cx| {
+        let verification = cx
+            .background_executor()
+            .spawn(async move {
+                if !engine.is_demo() {
+                    engine.refresh_all();
+                }
+                let current = capture_baseline(
+                    &engine,
+                    &bridge,
+                    &metadata,
+                    UploadPlatform::current_desktop(),
+                    None,
+                );
+                evaluate_local_fix(
+                    &record.baseline,
+                    record.category,
+                    &current,
+                    SystemTime::now(),
+                )
+            })
+            .await;
+        diagnostics.inner.lock().unwrap().follow_up_activity =
+            FollowUpActivity::Verified(Box::new(verification));
+        let _ = cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+/// Purely local action: marks the previous diagnostic code resolved and removes the saved baseline file.
+pub fn confirm_saved_resolved(cx: &mut App) {
+    let diagnostics = cx.global::<Diagnostics>().clone();
+    let Some(record) = diagnostics.saved_record() else {
+        return;
+    };
+    if !diagnostics.engine.is_demo() {
+        save_record(diagnostics.engine.store.root(), None);
+    }
+    {
+        let mut inner = diagnostics.inner.lock().unwrap();
+        inner.saved_record = None;
+        inner.follow_up_activity = FollowUpActivity::ConfirmedResolved(record.code);
+    }
+    cx.refresh_windows();
+}
+
+/// Purely local action: dismisses the saved diagnostic baseline without sending any network request.
+pub fn dismiss_saved_record(cx: &mut App) {
+    let diagnostics = cx.global::<Diagnostics>().clone();
+    if !diagnostics.engine.is_demo() {
+        save_record(diagnostics.engine.store.root(), None);
+    }
+    {
+        let mut inner = diagnostics.inner.lock().unwrap();
+        inner.saved_record = None;
+        inner.follow_up_activity = FollowUpActivity::Idle;
+    }
+    cx.refresh_windows();
 }
 
 #[cfg(test)]
@@ -567,6 +820,7 @@ mod tests {
                 code: "MJ-TEST-2345".into(),
                 expires_at: None,
                 retention_days: Some(30),
+                parent_code: None,
             }),
             start,
         );
@@ -606,6 +860,7 @@ mod tests {
                 code: "MJ-PURE-1111".into(),
                 expires_at: None,
                 retention_days: Some(30),
+                parent_code: None,
             }),
             t0,
         ));
@@ -621,6 +876,7 @@ mod tests {
                 code: "MJ-FEED-2222".into(),
                 expires_at: None,
                 retention_days: Some(30),
+                parent_code: None,
             }),
             t1,
         );

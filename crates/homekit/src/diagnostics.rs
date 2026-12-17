@@ -1,12 +1,15 @@
 //! Shareable support reports built from an explicit allow-list, never from device/config serialization.
 use chrono::{DateTime, Local, SecondsFormat, Utc};
-use mijialan_core::Engine;
+use mijialan_core::{
+    Engine,
+    engine::{LocalIpv4Interface, active_ipv4_interfaces},
+};
 use regex::{Captures, Regex};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::Write,
     net::Ipv6Addr,
@@ -14,6 +17,9 @@ use std::{
     sync::OnceLock,
     time::{Duration, SystemTime},
 };
+
+mod followup;
+pub use followup::*;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +44,11 @@ pub struct BridgeDiagnostics {
     pub read_failures: Vec<ReadFailure>,
     pub state_number: Option<u16>,
     pub controls: Vec<Value>,
+    pub controller_count: Option<usize>,
+    pub recent_tcp_connections: usize,
+    pub failed_requests: usize,
+    pub published_services: BTreeMap<String, Vec<crate::mapping::PublishedServiceSummary>>,
+    pub omitted_services: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -289,7 +300,7 @@ pub fn suggested_name(now: SystemTime) -> String {
 }
 
 pub const UPLOAD_SCHEMA_VERSION: u64 = 2;
-pub const MAX_UPLOAD_BYTES: usize = 64 * 1024;
+pub const MAX_UPLOAD_BYTES: usize = 256 * 1024;
 pub const MAX_FEEDBACK_MESSAGE_CHARS: usize = 500;
 pub const UPLOAD_COOLDOWN: Duration = Duration::from_secs(60);
 pub const ENDPOINT_ENV_KEY: &str = "MIJIALAN_DIAGNOSTICS_ENDPOINT";
@@ -341,6 +352,47 @@ impl FeedbackCategory {
             Self::Control => "Control Failed",
             Self::Status => "Status Display",
             Self::Other => "Other",
+        }
+    }
+
+    pub const fn placeholder(category: Option<Self>, english: bool) -> &'static str {
+        match (category, english) {
+            (Some(Self::Pairing), false) => {
+                "可选：iPhone「家庭」扫码后提示什么（如找不到配件/无法添加）？家里有 HomePod 或 Apple TV 吗？\n请勿填写密码、手机号等个人信息。"
+            }
+            (Some(Self::Pairing), true) => {
+                "Optional: What did Home show after scanning (e.g. accessory not found / unable to add)? Do you have a HomePod or Apple TV?\nDo not include passwords, phone numbers, or personal info."
+            }
+            (Some(Self::Offline), false) => {
+                "可选：哪类设备显示离线？它在手机「米家」里能正常控制吗？电脑和设备连在同一个路由器下吗？\n请勿填写密码、手机号等个人信息。"
+            }
+            (Some(Self::Offline), true) => {
+                "Optional: Which device is offline? Does it work in the Xiaomi Home app, and is this computer on the same router?\nDo not include passwords, phone numbers, or personal info."
+            }
+            (Some(Self::Control), false) => {
+                "可选：在桌面面板还是苹果「家庭」里操作哪个开关/滑块没有反应？\n请勿填写密码、手机号等个人信息。"
+            }
+            (Some(Self::Control), true) => {
+                "Optional: Which control failed to respond, and was it in the desktop panel or Apple Home?\nDo not include passwords, phone numbers, or personal info."
+            }
+            (Some(Self::Status), false) => {
+                "可选：哪项状态或挡位与设备实际情况不一致（例如已关闭仍显示开启、在「家庭」显示感叹号）？\n请勿填写密码、手机号等个人信息。"
+            }
+            (Some(Self::Status), true) => {
+                "Optional: Which state or reading differs from the real device (e.g. shows On while off, or has an alert in Home)?\nDo not include passwords, phone numbers, or personal info."
+            }
+            (Some(Self::Other), false) => {
+                "可选：请简要描述遇到的问题或复现步骤。\n请勿填写密码、手机号等个人信息。"
+            }
+            (Some(Self::Other), true) => {
+                "Optional: Briefly describe the issue or steps to reproduce.\nDo not include passwords, phone numbers, or personal info."
+            }
+            (None, false) => {
+                "例如：哪台设备在「家庭」里显示感叹号，或扫码配对时提示什么。\n请勿填写密码、手机号等个人信息。"
+            }
+            (None, true) => {
+                "e.g. Which accessory shows an alert in Home, or what message appeared during pairing.\nPlease do not include passwords, phone numbers, or personal info."
+            }
         }
     }
 }
@@ -475,12 +527,15 @@ pub struct UploadReceipt {
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_code: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UploadError {
     DemoMode,
     InvalidPayload,
+    InvalidParentCode,
     InsecureEndpoint,
     PayloadTooLarge,
     RateLimited(Option<u64>),
@@ -505,6 +560,11 @@ impl fmt::Display for UploadError {
                 "Could not build the diagnostic report."
             } else {
                 "无法生成诊断报告"
+            }),
+            Self::InvalidParentCode => f.write_str(if english {
+                "Invalid parent diagnostic code format (expected MJ-XXXX-XXXX)."
+            } else {
+                "关联诊断码格式不正确（应为 MJ-XXXX-XXXX）"
             }),
             Self::InsecureEndpoint => f.write_str(if english {
                 "The diagnostics endpoint must use HTTPS."
@@ -624,27 +684,37 @@ pub fn coarse_os_version(hint: &str) -> String {
     "0.0".into()
 }
 
-/// Builds the zero-privacy `schema: 2` upload payload:
-/// strips custom device/room names, live sensor/control values, activity timestamps,
-/// local port numbers, OS build/language fingerprints, and real Xiaomi device IDs (`did`).
-pub fn upload_report(
-    engine: &Engine,
-    home: &crate::HomeKit,
-    application: &ApplicationInfo,
-    platform: UploadPlatform,
-) -> Value {
-    upload_report_with_feedback(engine, home, application, platform, None)
+fn is_safe_enum_token(text: &str, allow_colon: bool) -> bool {
+    let limit = if allow_colon { 80 } else { 48 };
+    !text.is_empty()
+        && text.len() <= limit
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'.' | b'_')
+                || (allow_colon && b == b':')
+        })
 }
 
-pub fn upload_report_with_feedback(
+fn sanitize_command_error_code(raw: &str) -> Option<String> {
+    let scrubbed = sanitize_feedback_message(raw).replace('\n', " ");
+    let trimmed = truncate_chars(scrubbed.trim(), 128);
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn build_upload_and_baseline(
     engine: &Engine,
     home: &crate::HomeKit,
     application: &ApplicationInfo,
     platform: UploadPlatform,
     feedback: Option<&DiagnosticFeedback>,
-) -> Value {
+    follow_up: Option<&FollowUpContext>,
+    interfaces_override: Option<&[LocalIpv4Interface]>,
+) -> (Value, BaselineSnapshot) {
     let states = engine.states();
+    let config = engine.store.config();
     let probes = engine.probe_diagnostics();
+    let commands = engine.command_diagnostics();
+    let discovery = engine.discovery_diagnostics();
     let bridge = home.diagnostic_snapshot(&states);
     let mut failures_by_did = BTreeMap::<&str, Vec<&ReadFailure>>::new();
     for failure in &bridge.read_failures {
@@ -653,6 +723,16 @@ pub fn upload_report_with_feedback(
             .or_default()
             .push(failure);
     }
+
+    let owned_interfaces = if interfaces_override.is_none() && !engine.is_demo() {
+        Some(active_ipv4_interfaces())
+    } else {
+        None
+    };
+    let resolved_interfaces = interfaces_override.or(owned_interfaces.as_deref());
+    let all_devices: Vec<mijialan_core::Device> = states.iter().map(|s| s.device.clone()).collect();
+    let network_summary =
+        resolved_interfaces.map(|ifaces| evaluate_network_environment(&all_devices, ifaces));
 
     struct Annotated<'a> {
         state: &'a mijialan_core::DeviceState,
@@ -664,15 +744,26 @@ pub fn upload_report_with_feedback(
     let mut annotated: Vec<_> = states
         .iter()
         .map(|state| {
-            let document = mijialan_core::Specification::bundled(&state.device.model)
-                .map(str::to_owned)
-                .or_else(|| engine.store.cached_spec(&state.device.model));
-            let spec_type = document
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .and_then(|value| {
-                    value["type"]
-                        .as_str()
+            let cached_type = (!state.spec.spec_type.is_empty())
+                .then(|| truncate_chars(&redact(&state.spec.spec_type), 200));
+            let spec_type = cached_type
+                .or_else(|| {
+                    config
+                        .device_meta
+                        .get(&state.device.did)
+                        .and_then(|m| m.spec_type.as_deref())
                         .map(|t| truncate_chars(&redact(t), 200))
+                })
+                .or_else(|| {
+                    mijialan_core::Specification::bundled(&state.device.model)
+                        .map(str::to_owned)
+                        .or_else(|| engine.store.cached_spec(&state.device.model))
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|value| {
+                            value["type"]
+                                .as_str()
+                                .map(|t| truncate_chars(&redact(t), 200))
+                        })
                 })
                 .filter(|t| !t.trim().is_empty());
             let has_spec = !state.spec.kind.is_empty()
@@ -702,11 +793,41 @@ pub fn upload_report_with_feedback(
             ))
     });
 
+    let discovery_matches = discovery.as_ref().and_then(|d| d.matched_dids.as_ref());
+    let address_changes = discovery.as_ref().map(|d| &d.changed_dids);
+
     let mut devices = Vec::new();
     let mut without_specs = Vec::new();
+    let mut global_findings = Vec::new();
+    let mut global_finding_seen = BTreeSet::new();
+    let mut push_global_finding = |code: &str| {
+        if is_safe_enum_token(code, true)
+            && global_findings.len() < 32
+            && global_finding_seen.insert(code.to_owned())
+        {
+            global_findings.push(code.to_owned());
+        }
+    };
+
+    let has_offline_or_missing = annotated.iter().any(|e| !e.has_spec || !e.state.online);
+    if let Some(net) = &network_summary {
+        if net.ipv4_interfaces == 0 && !annotated.is_empty() {
+            push_global_finding("noLocalIPv4Interface");
+        }
+        if net.utun_active && has_offline_or_missing {
+            push_global_finding("vpnTunnelActive");
+        }
+    }
+
+    let mut offline_count = 0usize;
+    let mut offline_models = BTreeSet::new();
+    let mut token_rejected_models = BTreeSet::new();
+    let mut protocol_error_models = BTreeSet::new();
+    let mut missing_spec_models = BTreeSet::new();
+
     let mut next_ordinal = 1usize;
 
-    for entry in annotated {
+    for entry in &annotated {
         if entry.has_spec && devices.len() >= 200 {
             continue;
         }
@@ -715,66 +836,148 @@ pub fn upload_report_with_feedback(
         }
         let anon_id = format!("device-{next_ordinal}");
         next_ordinal += 1;
+        let state = entry.state;
+        let did = state.device.did.as_str();
+        let meta = config.device_meta.get(did);
+        let probe = probes.get(did);
+        let subnet_rel = network_summary
+            .as_ref()
+            .and_then(|net| net.subnet_by_did.get(did).copied());
 
         if !entry.has_spec {
+            missing_spec_models.insert(entry.model.clone());
             let mut item = Map::new();
             item.insert("id".into(), json!(anon_id));
             item.insert("model".into(), json!(entry.model));
-            if let Some(spec_type) = entry.spec_type {
+            if let Some(spec_type) = &entry.spec_type {
                 item.insert("specType".into(), json!(spec_type));
+            }
+            if let Some(pid) = meta.and_then(|m| m.cloud_pid).filter(|p| *p <= 65535) {
+                item.insert("cloudPid".into(), json!(pid));
+            }
+            if let Some(via) = meta
+                .and_then(|m| m.added_via.as_deref())
+                .filter(|v| matches!(*v, "cloud" | "manual"))
+            {
+                item.insert("addedVia".into(), json!(via));
+            }
+            if let Some(matches) = discovery_matches {
+                item.insert("discoveryMatched".into(), json!(matches.contains(did)));
+            }
+            if let Some(fail) = probe
+                .and_then(|p| p.probe_failure)
+                .filter(|k| is_safe_enum_token(k, false))
+            {
+                item.insert("probeFailure".into(), json!(fail));
+            }
+            if let Some(rel) = subnet_rel {
+                item.insert("subnetRelation".into(), json!(rel.as_str()));
             }
             without_specs.push(Value::Object(item));
             continue;
         }
 
-        let state = entry.state;
-        let probe = probes.get(&state.device.did);
-        let readings: Vec<Value> = state
+        let token_rejected = engine.is_token_rejected(did);
+        if !state.online {
+            offline_count += 1;
+            offline_models.insert(entry.model.clone());
+            if token_rejected {
+                token_rejected_models.insert(entry.model.clone());
+            }
+        }
+
+        let readable_props: Vec<&mijialan_core::Property> = state
             .spec
             .properties
             .iter()
             .filter(|p| p.readable && !sensitive(&p.name))
-            .take(120)
-            .map(|property| {
-                let key = property.key();
-                let value = state.values.get(&key);
-                let error = state.errors.get(&key);
-                let code = if let Some(err) = error {
-                    err.strip_prefix("设备返回 ")
-                        .and_then(|code| code.parse::<i64>().ok())
-                } else {
-                    value.map(|_| 0i64)
-                };
-                let mut reading = Map::new();
-                reading.insert(
-                    "id".into(),
-                    json!(truncate_chars(
-                        &format!("p:{}:{}", property.siid, property.piid),
-                        64
-                    )),
-                );
-                reading.insert(
-                    "name".into(),
-                    json!(truncate_chars(&redact(property.english_label()), 128)),
-                );
-                reading.insert("valueKind".into(), json!(reading_value_kind(value)));
-                if let Some(code) = code.filter(|c| (-1_000_000..=1_000_000).contains(c)) {
-                    reading.insert("code".into(), json!(code));
-                }
-                if let Some(err) = error {
-                    let clean = truncate_chars(&redact(err), 512);
-                    if !clean.is_empty() {
-                        reading.insert("error".into(), json!(clean));
-                    }
-                }
-                Value::Object(reading)
-            })
             .collect();
+        let readable_count = readable_props.len();
+        let mut unread_count = 0usize;
+        let mut has_any_valid_reading = false;
+        let mut has_negative_code = false;
+        let mut has_ack_timeout = false;
+        let mut has_validation_failure = false;
 
-        let home_failures: Vec<Value> = failures_by_did
-            .get(state.device.did.as_str())
-            .into_iter()
-            .flatten()
+        let mut readings = Vec::new();
+        for property in &readable_props {
+            let key = property.key();
+            let value = state.values.get(&key);
+            let error = state.errors.get(&key);
+            let validation_reason = probe.and_then(|p| p.validation_failures.get(&key).copied());
+            let code = probe
+                .and_then(|p| p.reading_codes.get(&key).copied())
+                .or_else(|| {
+                    error.and_then(|err| {
+                        err.strip_prefix("设备返回 ")
+                            .and_then(|c| c.parse::<i64>().ok())
+                    })
+                })
+                .or_else(|| value.map(|_| 0i64));
+            if value.is_some() && error.is_none() && validation_reason.is_none() {
+                has_any_valid_reading = true;
+            }
+            if code.is_some_and(|c| c < 0) {
+                has_negative_code = true;
+            }
+            if code == Some(-9999) && value.is_none() {
+                has_ack_timeout = true;
+            }
+            if validation_reason.is_some() {
+                has_validation_failure = true;
+            }
+            let is_blank =
+                value.is_none() && code.is_none() && error.is_none() && validation_reason.is_none();
+            if is_blank {
+                unread_count += 1;
+                if !state.online {
+                    // Fold unread blank slots on offline devices to preserve payload budget.
+                    continue;
+                }
+            }
+            if readings.len() >= 120 {
+                continue;
+            }
+            let mut reading = Map::new();
+            reading.insert(
+                "id".into(),
+                json!(truncate_chars(
+                    &format!("p:{}:{}", property.siid, property.piid),
+                    64
+                )),
+            );
+            reading.insert(
+                "name".into(),
+                json!(truncate_chars(&redact(property.english_label()), 128)),
+            );
+            reading.insert("valueKind".into(), json!(reading_value_kind(value)));
+            if let Some(code) = code.filter(|c| (-1_000_000..=1_000_000).contains(c)) {
+                reading.insert("code".into(), json!(code));
+            }
+            if let Some(err) = error {
+                let clean = truncate_chars(&redact(err), 512);
+                if !clean.is_empty() {
+                    reading.insert("error".into(), json!(clean));
+                }
+            }
+            if let Some(reason) = validation_reason {
+                reading.insert("validationReason".into(), json!(reason.as_str()));
+            }
+            readings.push(Value::Object(reading));
+        }
+
+        let device_failures = failures_by_did.get(did).map(Vec::as_slice).unwrap_or(&[]);
+        let mut folded_offline_failures = 0usize;
+        let home_failures: Vec<Value> = device_failures
+            .iter()
+            .filter(|f| {
+                if !state.online && f.status == -70402 {
+                    folded_offline_failures += 1;
+                    false
+                } else {
+                    true
+                }
+            })
             .take(60)
             .map(|failure| {
                 let service = if failure.service.trim().is_empty() {
@@ -801,8 +1004,69 @@ pub fn upload_report_with_feedback(
             })
             .collect();
 
+        if (state.online && !device_failures.is_empty())
+            || (readable_count > 0 && !has_any_valid_reading && has_negative_code)
+        {
+            protocol_error_models.insert(entry.model.clone());
+        }
+
+        let mut device_findings = Vec::new();
+        let mut device_finding_seen = BTreeSet::new();
+        let mut add_finding = |code: &str| {
+            if is_safe_enum_token(code, true)
+                && device_findings.len() < 16
+                && device_finding_seen.insert(code.to_owned())
+            {
+                device_findings.push(code.to_owned());
+            }
+            push_global_finding(code);
+        };
+        if engine.is_unsupported_bluetooth_mesh(did) {
+            add_finding("bluetoothMeshUnsupported");
+        }
+        if !state.online && subnet_rel == Some(SubnetRelation::DifferentSubnet) {
+            add_finding("deviceOnDifferentSubnet");
+        }
+        let active_backoff = probe
+            .and_then(|p| p.lan.as_ref())
+            .is_some_and(|lan| lan.read_backoff_seconds > 0);
+        if has_ack_timeout || active_backoff {
+            add_finding("propertyAckTimeout");
+        }
+        if has_validation_failure {
+            add_finding("deviceReadingValidationFailed");
+        }
+        if address_changes.is_some_and(|changed| changed.contains(did)) {
+            add_finding("deviceFoundAtDifferentAddress");
+        }
+        if !state.online
+            && let Some(fail) = probe.and_then(|p| p.probe_failure)
+        {
+            match fail {
+                "helloWithoutEncryptedReply" => {
+                    add_finding("deviceHelloAnsweredWithoutAuthenticatedReply");
+                }
+                "checksumMismatch" => add_finding("deviceReplyFailedAuthentication"),
+                "invalidToken" => add_finding("deviceTokenInvalidFormat"),
+                "timeout" | "hostUnreachable"
+                    if discovery_matches.is_some_and(|m| !m.contains(did)) =>
+                {
+                    add_finding("deviceSilentOnUnicastAndDiscovery");
+                }
+                _ => {}
+            }
+        }
+        if let Some(services) = bridge.published_services.get(did)
+            && !services.is_empty()
+            && !services.iter().any(|s| s.primary)
+        {
+            add_finding("noPrimaryHomeService");
+        }
+
         let health = if state.online {
             "online"
+        } else if token_rejected {
+            "tokenRejected"
         } else if state.error.is_some() {
             "offline"
         } else {
@@ -818,8 +1082,36 @@ pub fn upload_report_with_feedback(
             "homeKitSupported".into(),
             json!(crate::mapping::maps_to_home(state)),
         );
-        if let Some(spec_type) = entry.spec_type {
+        row.insert("readableCount".into(), json!(readable_count.min(1000)));
+        row.insert("unreadCount".into(), json!(unread_count.min(1000)));
+        if folded_offline_failures > 0 {
+            row.insert(
+                "offlineReadFailureCount".into(),
+                json!(folded_offline_failures.min(1000)),
+            );
+        }
+        if let Some(spec_type) = &entry.spec_type {
             row.insert("specType".into(), json!(spec_type));
+        }
+
+        let mut proto = Map::new();
+        proto.insert(
+            "specAccess".into(),
+            json!(state.spec.diagnostic_spec_access(&state.device.model)),
+        );
+        if let Some(pid) = meta.and_then(|m| m.cloud_pid).filter(|p| *p <= 65535) {
+            proto.insert("cloudPid".into(), json!(pid));
+        }
+        if let Some(via) = meta
+            .and_then(|m| m.added_via.as_deref())
+            .filter(|v| matches!(*v, "cloud" | "manual"))
+        {
+            proto.insert("addedVia".into(), json!(via));
+        }
+        row.insert("protocol".into(), Value::Object(proto));
+
+        if !device_findings.is_empty() {
+            row.insert("findings".into(), json!(device_findings));
         }
         if let Some(last_error) = state
             .error
@@ -836,6 +1128,134 @@ pub fn upload_report_with_feedback(
             );
             row.insert("isProbing".into(), json!(probe.active_probes > 0));
         }
+
+        let mut lan_dict = Map::new();
+        if let Some(probe) = probe {
+            if let Some(method) = probe
+                .read_method
+                .filter(|m| matches!(*m, "get_properties" | "legacyMiio"))
+            {
+                lan_dict.insert("readMethod".into(), json!(method));
+            }
+            if let Some(fw) = probe
+                .firmware
+                .as_deref()
+                .or_else(|| probe.lan.as_ref().and_then(|l| l.firmware.as_deref()))
+            {
+                let clean_fw = truncate_chars(redact(fw).trim(), 64);
+                if !clean_fw.is_empty() {
+                    lan_dict.insert("firmware".into(), json!(clean_fw));
+                }
+            }
+            if let Some(fail) = probe.probe_failure.filter(|k| is_safe_enum_token(k, false)) {
+                lan_dict.insert("probeFailure".into(), json!(fail));
+            }
+            if let Some(lan) = &probe.lan {
+                lan_dict.insert("reads".into(), json!(lan.reads.min(10_000_000)));
+                lan_dict.insert("failures".into(), json!(lan.failures.min(10_000_000)));
+                lan_dict.insert("timeouts".into(), json!(lan.timeouts.min(10_000_000)));
+                lan_dict.insert("batchLimit".into(), json!(lan.batch_limit.clamp(1, 64)));
+                lan_dict.insert(
+                    "suppressedProperties".into(),
+                    json!(lan.suppressed_properties.min(500)),
+                );
+                lan_dict.insert(
+                    "backoffSeconds".into(),
+                    json!(lan.read_backoff_seconds.min(86_400)),
+                );
+            }
+        }
+        if let Some(matches) = discovery_matches {
+            lan_dict.insert("discoveryMatched".into(), json!(matches.contains(did)));
+        }
+        if let Some(rel) = subnet_rel {
+            lan_dict.insert("subnetRelation".into(), json!(rel.as_str()));
+        }
+        if !lan_dict.is_empty() {
+            row.insert("lan".into(), Value::Object(lan_dict));
+        }
+
+        if let Some(services) = bridge.published_services.get(did) {
+            let svc_rows: Vec<Value> = services
+                .iter()
+                .take(100)
+                .map(|svc| {
+                    let clean_type = truncate_chars(redact(&svc.service_type).trim(), 48);
+                    let sources: Vec<String> = svc
+                        .sources
+                        .iter()
+                        .map(|s| truncate_chars(redact(s).trim(), 96))
+                        .filter(|s| !s.is_empty())
+                        .take(32)
+                        .collect();
+                    json!({
+                        "type": if clean_type.is_empty() { "Service" } else { clean_type.as_str() },
+                        "primary": svc.primary,
+                        "sources": sources,
+                    })
+                })
+                .collect();
+            let mut home_dict = Map::new();
+            home_dict.insert("services".into(), Value::Array(svc_rows));
+            if let Some(excluded) = config
+                .homekit_excluded_services
+                .get(did)
+                .map(BTreeSet::len)
+                .filter(|&n| n > 0)
+            {
+                home_dict.insert("excludedCount".into(), json!(excluded.min(200)));
+            }
+            if let Some(&omitted) = bridge.omitted_services.get(did).filter(|&&n| n > 0) {
+                home_dict.insert("omittedCount".into(), json!(omitted.min(500)));
+            }
+            row.insert("home".into(), Value::Object(home_dict));
+        }
+
+        if let Some(device_cmds) = commands.get(did) {
+            let recent: Vec<Value> = device_cmds
+                .iter()
+                .rev()
+                .take(15)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .filter_map(|cmd| {
+                    let prefix = if cmd.method == "action" { "a:" } else { "p:" };
+                    let cap = truncate_chars(
+                        &redact(&format!("{prefix}{}", cmd.address.replace('.', ":"))),
+                        64,
+                    );
+                    if cap.is_empty() {
+                        return None;
+                    }
+                    let source = if matches!(cmd.source, "mac" | "appleHome") {
+                        cmd.source
+                    } else {
+                        "mac"
+                    };
+                    let outcome = if matches!(
+                        cmd.outcome,
+                        "prepared" | "accepted" | "confirmed" | "failed"
+                    ) {
+                        cmd.outcome
+                    } else {
+                        "failed"
+                    };
+                    let mut entry = Map::new();
+                    entry.insert("source".into(), json!(source));
+                    entry.insert("capability".into(), json!(cap));
+                    entry.insert("outcome".into(), json!(outcome));
+                    if let Some(err) = cmd.error.as_deref().and_then(sanitize_command_error_code) {
+                        entry.insert("errorCode".into(), json!(err));
+                    }
+                    Some(Value::Object(entry))
+                })
+                .collect();
+            if !recent.is_empty() {
+                row.insert("recentCommands".into(), Value::Array(recent));
+            }
+        }
+
         row.insert("readings".into(), Value::Array(readings));
         row.insert("homeKitReadFailures".into(), Value::Array(home_failures));
         devices.push(Value::Object(row));
@@ -872,6 +1292,90 @@ pub fn upload_report_with_feedback(
     root.insert("keepsMacAwake".into(), json!(bridge.keeps_awake));
     root.insert("devices".into(), Value::Array(devices));
     root.insert("devicesWithoutSpecs".into(), Value::Array(without_specs));
+
+    if let Some(net) = &network_summary {
+        root.insert(
+            "network".into(),
+            json!({
+                "ipv4Interfaces": net.ipv4_interfaces.min(64),
+                "utunActive": net.utun_active,
+                "multipleDeviceSubnets": net.multiple_device_subnets,
+                "duplicateHostCount": net.duplicate_host_count.min(500),
+            }),
+        );
+    }
+
+    if let Some(disc) = &discovery
+        && matches!(disc.outcome, "completed" | "failed" | "preview")
+    {
+        let mut disc_dict = Map::new();
+        disc_dict.insert("outcome".into(), json!(disc.outcome));
+        if let Some(responding) = disc.responding_count {
+            disc_dict.insert("respondingCount".into(), json!(responding.min(5000)));
+        }
+        if let Some(matched) = &disc.matched_dids {
+            disc_dict.insert("matchedCount".into(), json!(matched.len().min(5000)));
+        }
+        if !disc.changed_dids.is_empty() || disc.matched_dids.is_some() {
+            disc_dict.insert(
+                "addressChangedCount".into(),
+                json!(disc.changed_dids.len().min(5000)),
+            );
+        }
+        if let Some(fail) = disc.failure_kind.filter(|k| is_safe_enum_token(k, false)) {
+            disc_dict.insert("failureKind".into(), json!(fail));
+        }
+        root.insert("lanDiscovery".into(), Value::Object(disc_dict));
+    }
+
+    if bridge.pairing_state_known || bridge.recent_tcp_connections > 0 || bridge.failed_requests > 0
+    {
+        let mut hk_dict = Map::new();
+        if let Some(controllers) = bridge.controller_count {
+            hk_dict.insert("controllerCount".into(), json!(controllers.min(200)));
+        }
+        hk_dict.insert(
+            "recentTCPConnections".into(),
+            json!(bridge.recent_tcp_connections.min(10_000)),
+        );
+        hk_dict.insert(
+            "failedRequests".into(),
+            json!(bridge.failed_requests.min(10_000)),
+        );
+        root.insert("homeKit".into(), Value::Object(hk_dict));
+    }
+
+    if !config.skipped.is_empty() {
+        let mut grouped: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for entry in &config.skipped {
+            let model = sanitize_model(&entry.model);
+            let reason = if is_safe_enum_token(&entry.reason, false) {
+                entry.reason.clone()
+            } else {
+                "other".into()
+            };
+            *grouped.entry((model, reason)).or_default() += 1;
+        }
+        let rows: Vec<Value> = grouped
+            .into_iter()
+            .take(100)
+            .map(|((model, reason), count)| {
+                json!({
+                    "model": model,
+                    "reason": reason,
+                    "count": count.clamp(1, 5000),
+                })
+            })
+            .collect();
+        if !rows.is_empty() {
+            root.insert("skippedDevices".into(), Value::Array(rows));
+        }
+    }
+
+    if !global_findings.is_empty() {
+        root.insert("findings".into(), json!(global_findings));
+    }
+
     if let Some(feedback) = feedback {
         let clean = feedback.sanitized();
         let mut fb = Map::new();
@@ -885,7 +1389,134 @@ pub fn upload_report_with_feedback(
             root.insert("feedback".into(), Value::Object(fb));
         }
     }
-    Value::Object(root)
+
+    if let Some(ctx) = follow_up
+        && let Some(parent_code) = normalize_report_code(&ctx.parent_code)
+    {
+        let mut fu = Map::new();
+        fu.insert("parentCode".into(), json!(parent_code));
+        fu.insert("outcome".into(), json!(ctx.outcome.as_str()));
+        if let Some(prev_ver) = ctx
+            .previous_app_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| is_safe_version_tag(v))
+        {
+            fu.insert("previousAppVersion".into(), json!(prev_ver));
+        }
+        let prev_findings: Vec<String> = ctx
+            .previous_findings
+            .iter()
+            .filter(|f| is_safe_enum_token(f, true))
+            .take(32)
+            .cloned()
+            .collect();
+        if !prev_findings.is_empty() {
+            fu.insert("previousFindings".into(), json!(prev_findings));
+        }
+        let resolved: Vec<String> = if !ctx.resolved_findings.is_empty() {
+            ctx.resolved_findings
+                .iter()
+                .filter(|f| is_safe_enum_token(f, true))
+                .take(32)
+                .cloned()
+                .collect()
+        } else if !prev_findings.is_empty() {
+            let current_set: BTreeSet<&str> = global_findings.iter().map(String::as_str).collect();
+            prev_findings
+                .iter()
+                .filter(|f| !current_set.contains(f.as_str()))
+                .take(32)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !resolved.is_empty() {
+            fu.insert("resolvedFindings".into(), json!(resolved));
+        }
+        root.insert("followUp".into(), Value::Object(fu));
+    }
+
+    let baseline = BaselineSnapshot {
+        paired: bridge.paired,
+        device_count: annotated.len(),
+        offline_count,
+        offline_models: offline_models.into_iter().take(32).collect(),
+        token_rejected_models: token_rejected_models.into_iter().take(32).collect(),
+        protocol_error_models: protocol_error_models.into_iter().take(32).collect(),
+        different_subnet_count: network_summary
+            .as_ref()
+            .map_or(0, NetworkEnvironmentSummary::different_subnet_count),
+        missing_spec_count: missing_spec_models.len(),
+        missing_spec_models: missing_spec_models.into_iter().take(32).collect(),
+        home_failure_count: bridge.read_failures.len(),
+        finding_codes: global_findings,
+    };
+
+    (Value::Object(root), baseline)
+}
+
+/// Builds the zero-privacy `schema: 2` upload payload:
+/// strips custom device/room names, live sensor/control values, activity timestamps,
+/// local port numbers, OS build/language fingerprints, and real Xiaomi device IDs (`did`).
+pub fn upload_report(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    application: &ApplicationInfo,
+    platform: UploadPlatform,
+) -> Value {
+    upload_report_with_feedback(engine, home, application, platform, None)
+}
+
+pub fn upload_report_with_feedback(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    application: &ApplicationInfo,
+    platform: UploadPlatform,
+    feedback: Option<&DiagnosticFeedback>,
+) -> Value {
+    upload_report_with_context(engine, home, application, platform, feedback, None, None)
+}
+
+pub fn upload_report_with_context(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    application: &ApplicationInfo,
+    platform: UploadPlatform,
+    feedback: Option<&DiagnosticFeedback>,
+    follow_up: Option<&FollowUpContext>,
+    interfaces_override: Option<&[LocalIpv4Interface]>,
+) -> Value {
+    build_upload_and_baseline(
+        engine,
+        home,
+        application,
+        platform,
+        feedback,
+        follow_up,
+        interfaces_override,
+    )
+    .0
+}
+
+pub fn capture_baseline(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    application: &ApplicationInfo,
+    platform: UploadPlatform,
+    interfaces_override: Option<&[LocalIpv4Interface]>,
+) -> BaselineSnapshot {
+    build_upload_and_baseline(
+        engine,
+        home,
+        application,
+        platform,
+        None,
+        None,
+        interfaces_override,
+    )
+    .1
 }
 
 pub fn validate_upload_endpoint(url: &Url) -> Result<(), UploadError> {
@@ -975,6 +1606,7 @@ pub fn send_upload_payload(payload: &[u8], endpoint: &Url) -> Result<UploadRecei
                 retention_days: value["retentionDays"]
                     .as_u64()
                     .and_then(|d| u32::try_from(d).ok()),
+                parent_code: value["parentCode"].as_str().and_then(normalize_report_code),
             })
         }
         413 => Err(UploadError::PayloadTooLarge),
@@ -1006,19 +1638,45 @@ pub fn upload_with_feedback(
     feedback: Option<&DiagnosticFeedback>,
     endpoint: Option<&Url>,
 ) -> Result<UploadReceipt, UploadError> {
+    upload_with_follow_up(
+        engine,
+        home,
+        application,
+        platform,
+        feedback,
+        None,
+        endpoint,
+    )
+    .map(|(receipt, _)| receipt)
+}
+
+pub fn upload_with_follow_up(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    application: &ApplicationInfo,
+    platform: UploadPlatform,
+    feedback: Option<&DiagnosticFeedback>,
+    follow_up: Option<&FollowUpContext>,
+    endpoint: Option<&Url>,
+) -> Result<(UploadReceipt, BaselineSnapshot), UploadError> {
     if engine.is_demo() {
         return Err(UploadError::DemoMode);
     }
     let clean_feedback = match feedback {
         Some(fb) => {
             let clean = fb.sanitized();
-            if clean.is_empty() {
+            if clean.is_empty() && follow_up.is_none() {
                 return Err(UploadError::InvalidPayload);
             }
-            Some(clean)
+            (!clean.is_empty()).then_some(clean)
         }
         None => None,
     };
+    if let Some(ctx) = follow_up
+        && normalize_report_code(&ctx.parent_code).is_none()
+    {
+        return Err(UploadError::InvalidParentCode);
+    }
     let target = match endpoint {
         Some(url) => {
             validate_upload_endpoint(url)?;
@@ -1027,8 +1685,16 @@ pub fn upload_with_feedback(
         None => resolved_upload_endpoint()?,
     };
     engine.refresh_all();
-    let report =
-        upload_report_with_feedback(engine, home, application, platform, clean_feedback.as_ref());
+    let (report, baseline) = build_upload_and_baseline(
+        engine,
+        home,
+        application,
+        platform,
+        clean_feedback.as_ref(),
+        follow_up,
+        None,
+    );
     let payload = serde_json::to_vec(&report).map_err(|_| UploadError::InvalidPayload)?;
-    send_upload_payload(&payload, &target)
+    let receipt = send_upload_payload(&payload, &target)?;
+    Ok((receipt, baseline))
 }

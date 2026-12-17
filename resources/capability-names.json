@@ -265,6 +265,30 @@
     "pm2.5-density": {
       "zh": "PM2.5",
       "en": "PM2.5"
+    },
+    "volume": {
+      "zh": "音量",
+      "en": "Volume"
+    },
+    "mute": {
+      "zh": "静音",
+      "en": "Mute"
+    },
+    "sleep-mode": {
+      "zh": "睡眠模式",
+      "en": "Sleep Mode"
+    },
+    "playing-state": {
+      "zh": "播放状态",
+      "en": "Playback State"
+    },
+    "audio-id": {
+      "zh": "音频编号",
+      "en": "Audio ID"
+    },
+    "wind-reverse": {
+      "zh": "反向出风",
+      "en": "Reverse Airflow"
     }
   }
 }

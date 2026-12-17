@@ -46,6 +46,11 @@ impl Profile {
             ] {
                 profiles.insert(model.into(), Self::roborock(false));
             }
+            profiles.insert("dmaker.airfresh.a1".into(), Self::dmaker_airfresh_a1());
+            profiles.insert(
+                "dmaker.airfresh.t2017".into(),
+                Self::dmaker_airfresh_t2017(),
+            );
             profiles
         });
         profiles.get(model).cloned()
@@ -214,6 +219,115 @@ impl Profile {
             ],
         }
     }
+
+    /// 米家新风机 A1 (`dmaker.airfresh.a1`, 150 m³/h) — matches `dmaker-a1:3`.
+    fn dmaker_airfresh_a1() -> Self {
+        let number = || json!({"kind":"number"});
+        let boolean = || json!({"kind":"boolean"});
+        let bool_write =
+            |method: &str| Some(json!({"kind":"boolChoice","method":method,"on":true,"off":false}));
+        let modes = json!({"auto": 0, "favourite": 1, "sleep": 2});
+        let prop = |siid, piid, name: &str, read, write| LegacyProperty {
+            siid,
+            piid,
+            name: name.into(),
+            read,
+            write,
+        };
+        Self {
+            properties: vec![
+                prop(2, 1, "power", boolean(), bool_write("set_power")),
+                prop(
+                    2,
+                    2,
+                    "mode",
+                    json!({"kind":"values","table":modes,"default":0}),
+                    Some(json!({"kind":"values","method":"set_mode","table":modes})),
+                ),
+                prop(2, 3, "ptc_on", boolean(), bool_write("set_ptc_on")),
+                prop(3, 1, "pm25", number(), None),
+                prop(3, 2, "co2", number(), None),
+                prop(4, 1, "filter_rate", number(), None),
+                prop(4, 2, "filter_day", number(), None),
+                prop(5, 1, "child_lock", boolean(), bool_write("set_child_lock")),
+                prop(6, 1, "sound", boolean(), bool_write("set_sound")),
+                prop(
+                    7,
+                    1,
+                    "favourite_speed",
+                    json!({"kind":"roundedNumber","ratio":12.0/90.0,"offset":-8.0,"min":0,"max":12}),
+                    Some(
+                        json!({"kind":"integer","method":"set_favourite_speed","ratio":7.5,"offset":60.0}),
+                    ),
+                ),
+                prop(8, 1, "display", boolean(), bool_write("set_display")),
+            ],
+            chunk: Some(16),
+            ignore_result: false,
+            status_method: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// 米家新风机 (`dmaker.airfresh.t2017`, 300 m³/h) — matches `dmaker-t2017:2`.
+    fn dmaker_airfresh_t2017() -> Self {
+        let number = || json!({"kind":"number"});
+        let boolean = || json!({"kind":"boolean"});
+        let bool_write =
+            |method: &str| Some(json!({"kind":"boolChoice","method":method,"on":true,"off":false}));
+        let modes = json!({"auto": 0, "sleep": 1, "favourite": 2});
+        let heat_levels = json!({"low": 1, "medium": 2, "high": 3});
+        let prop = |siid, piid, name: &str, read, write| LegacyProperty {
+            siid,
+            piid,
+            name: name.into(),
+            read,
+            write,
+        };
+        Self {
+            properties: vec![
+                prop(2, 1, "power", boolean(), bool_write("set_power")),
+                prop(
+                    2,
+                    2,
+                    "mode",
+                    json!({"kind":"values","table":modes,"default":0}),
+                    Some(json!({"kind":"values","method":"set_mode","table":modes})),
+                ),
+                prop(2, 3, "ptc_on", boolean(), bool_write("set_ptc_on")),
+                prop(
+                    2,
+                    4,
+                    "ptc_level",
+                    json!({"kind":"values","table":heat_levels,"default":1}),
+                    Some(json!({"kind":"values","method":"set_ptc_level","table":heat_levels})),
+                ),
+                prop(3, 1, "pm25", number(), None),
+                prop(3, 2, "temperature_outside", number(), None),
+                prop(3, 3, "co2", number(), None),
+                prop(4, 1, "filter_intermediate", number(), None),
+                prop(4, 2, "filter_inter_day", number(), None),
+                prop(5, 1, "filter_efficient", number(), None),
+                prop(5, 2, "filter_effi_day", number(), None),
+                prop(6, 1, "child_lock", boolean(), bool_write("set_child_lock")),
+                prop(
+                    7,
+                    1,
+                    "favourite_speed",
+                    json!({"kind":"roundedNumber","ratio":1.0/20.0,"offset":-3.0,"min":0,"max":12}),
+                    Some(
+                        json!({"kind":"integer","method":"set_favourite_speed","ratio":20.0,"offset":60.0}),
+                    ),
+                ),
+                prop(8, 1, "display", boolean(), bool_write("set_display")),
+                prop(9, 1, "sound", boolean(), bool_write("set_sound")),
+            ],
+            chunk: Some(16),
+            ignore_result: false,
+            status_method: None,
+            actions: Vec::new(),
+        }
+    }
 }
 
 fn confirmed(result: &Value) -> bool {
@@ -260,6 +374,18 @@ pub fn read_transform(t: &Value, raw: &Value, format: &str) -> Option<Value> {
                 (n * 1000.).round() / 1000.
             };
             n.is_finite().then(|| json!(n))
+        }
+        "roundedNumber" => {
+            let ratio = t["ratio"].as_f64().unwrap_or(1.);
+            let offset = t["offset"].as_f64().unwrap_or(0.);
+            let scaled = (number(raw)? * ratio + offset).round();
+            if !scaled.is_finite() {
+                return None;
+            }
+            let lo = t["min"].as_i64().unwrap_or(i64::MIN);
+            let hi = t["max"].as_i64().unwrap_or(i64::MAX);
+            let clamped = (scaled as i64).clamp(lo, hi);
+            Some(json!(clamped))
         }
         "values" => {
             let key = raw
@@ -315,7 +441,7 @@ pub fn write_transform(t: &Value, value: &Value) -> Option<(String, Vec<Value>)>
         "integer" => {
             let n = (number(value)? * t["ratio"].as_f64().unwrap_or(1.)
                 + t["offset"].as_f64().unwrap_or(0.))
-            .trunc();
+            .round();
             if !n.is_finite() || n < i64::MIN as f64 || n >= 9223372036854775808. {
                 return None;
             }

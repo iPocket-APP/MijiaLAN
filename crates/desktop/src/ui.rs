@@ -15,7 +15,10 @@ use mijialan_core::{
 use mijialan_homekit::mapping::maps_to_home;
 use mijialan_homekit::{
     HomeKit,
-    diagnostics::{DiagnosticFeedback, FeedbackCategory, MAX_FEEDBACK_MESSAGE_CHARS},
+    diagnostics::{
+        DiagnosticFeedback, FeedbackCategory, LocalEnvironmentHintKind, MAX_FEEDBACK_MESSAGE_CHARS,
+        VerificationVerdict, normalize_report_code,
+    },
     mapping::{HomeService, home_services, select_device, select_service},
 };
 use serde_json::{Value, json};
@@ -88,6 +91,9 @@ pub struct UiSession {
     probe_offline: bool,
     feedback_category: Option<FeedbackCategory>,
     feedback_message: String,
+    feedback_link_saved: bool,
+    feedback_show_manual_code: bool,
+    feedback_manual_code: String,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     compact: compact::PanelSession,
 }
@@ -105,6 +111,9 @@ impl Default for UiSession {
             probe_offline: false,
             feedback_category: None,
             feedback_message: String::new(),
+            feedback_link_saved: false,
+            feedback_show_manual_code: false,
+            feedback_manual_code: String::new(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             compact: compact::PanelSession::default(),
         }
@@ -154,6 +163,7 @@ pub struct Dashboard {
     host: Entity<InputState>,
     token: Entity<InputState>,
     feedback_input: Entity<InputState>,
+    feedback_parent_input: Entity<InputState>,
     status: String,
     error: bool,
     busy: usize,
@@ -247,12 +257,13 @@ impl Dashboard {
         let room = saved.room.clone();
         let drafts = saved.drafts.clone();
         let saved_feedback_message = saved.feedback_message.clone();
+        let saved_feedback_category = saved.feedback_category;
+        let saved_manual_code = saved.feedback_manual_code.clone();
         drop(saved);
-        let feedback_placeholder = if mijialan_core::localization::english() {
-            "Describe what happened, e.g. Home shows No Response after waking from sleep…"
-        } else {
-            "请简要描述现象或复现步骤，例如：唤醒后家庭 App 显示无响应…"
-        };
+        let feedback_placeholder = FeedbackCategory::placeholder(
+            saved_feedback_category,
+            mijialan_core::localization::english(),
+        );
         let feedback_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .multi_line(true)
@@ -264,7 +275,27 @@ impl Dashboard {
             &feedback_input,
             |this: &mut Self, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.session.borrow_mut().feedback_message = input.read(cx).value().to_string();
+                    let val = input.read(cx).value().to_string();
+                    if !val.is_empty() && cx.has_global::<crate::diagnostics::Diagnostics>() {
+                        cx.global::<crate::diagnostics::Diagnostics>()
+                            .clear_feedback_upload_receipt();
+                    }
+                    this.session.borrow_mut().feedback_message = val;
+                    cx.notify();
+                }
+            },
+        ));
+        let feedback_parent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_manual_code)
+                .placeholder("MJ-XXXX-XXXX")
+        });
+        subscriptions.push(cx.subscribe(
+            &feedback_parent_input,
+            |this: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.session.borrow_mut().feedback_manual_code =
+                        input.read(cx).value().to_string();
                     cx.notify();
                 }
             },
@@ -287,6 +318,7 @@ impl Dashboard {
                     .masked(true)
             }),
             feedback_input,
+            feedback_parent_input,
             status: "设备控制通过局域网完成".into(),
             error: false,
             busy: 0,
@@ -319,6 +351,10 @@ impl Dashboard {
         cx.notify();
     }
     fn toggle_feedback_category(&mut self, category: FeedbackCategory, cx: &mut Context<Self>) {
+        if cx.has_global::<crate::diagnostics::Diagnostics>() {
+            cx.global::<crate::diagnostics::Diagnostics>()
+                .clear_feedback_upload_receipt();
+        }
         let mut session = self.session.borrow_mut();
         if session.feedback_category == Some(category) {
             session.feedback_category = None;
@@ -328,23 +364,56 @@ impl Dashboard {
         drop(session);
         cx.notify();
     }
+    fn active_follow_up_code(&self, saved_code: Option<&str>, cx: &App) -> Option<String> {
+        let session = self.session.borrow();
+        if let Some(saved) = saved_code {
+            return session.feedback_link_saved.then(|| saved.to_owned());
+        }
+        if !session.feedback_show_manual_code {
+            return None;
+        }
+        let raw = self.feedback_parent_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+    fn manual_code_valid(&self, saved_code: Option<&str>, cx: &App) -> bool {
+        if saved_code.is_some() || !self.session.borrow().feedback_show_manual_code {
+            return true;
+        }
+        let raw = self.feedback_parent_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        trimmed.is_empty() || normalize_report_code(trimmed).is_some()
+    }
     fn submit_feedback(&mut self, cx: &mut Context<Self>) {
         if self.engine.is_demo() {
+            return;
+        }
+        let saved_code = cx
+            .global::<crate::diagnostics::Diagnostics>()
+            .saved_record()
+            .map(|r| r.code);
+        let follow_up_parent = self.active_follow_up_code(saved_code.as_deref(), cx);
+        let normalized_parent = follow_up_parent.as_deref().and_then(normalize_report_code);
+        if !self.manual_code_valid(saved_code.as_deref(), cx) {
             return;
         }
         let category = self.session.borrow().feedback_category;
         let message = self.feedback_input.read(cx).value().to_string();
         let feedback = DiagnosticFeedback { category, message };
-        if feedback.is_empty() {
+        if feedback.is_empty() && normalized_parent.is_none() {
             return;
         }
         let session = self.session.clone();
         crate::diagnostics::send_feedback(
             feedback,
+            follow_up_parent,
             move |_| {
                 let mut s = session.borrow_mut();
                 s.feedback_category = None;
                 s.feedback_message.clear();
+                s.feedback_link_saved = false;
+                s.feedback_show_manual_code = false;
+                s.feedback_manual_code.clear();
             },
             cx,
         );
@@ -1754,30 +1823,41 @@ impl Dashboard {
                     .global::<crate::diagnostics::Diagnostics>()
                     .upload_state()
                 {
-                    crate::diagnostics::UploadState::Sent(receipt) => Some(Ok(receipt.code)),
+                    crate::diagnostics::UploadState::Sent(receipt) => Some(Ok(receipt)),
                     crate::diagnostics::UploadState::Failed(err) => Some(Err(err)),
                     _ => None,
                 },
                 |view, status| match status {
-                    Ok(code) => view.child(
+                    Ok(receipt) => view.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             .text_sm()
                             .child(format!(
-                                "{}{code}",
+                                "{}{}",
                                 if mijialan_core::localization::english() {
                                     "Sent · Code "
                                 } else {
                                     "已发送 · 诊断码 "
-                                }
+                                },
+                                receipt.code
                             ))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(t("反馈问题时请附上该诊断码。")),
+                                    .child(if let Some(parent) = receipt.parent_code {
+                                        if mijialan_core::localization::english() {
+                                            format!(
+                                                "Linked to previous code {parent} for before/after comparison."
+                                            )
+                                        } else {
+                                            format!("已关联上次诊断码 {parent} 供更新前后对比。")
+                                        }
+                                    } else {
+                                        t("反馈问题时请附上该诊断码。")
+                                    }),
                             ),
                     ),
                     Err(message) => view.child(
@@ -1786,6 +1866,133 @@ impl Dashboard {
                             .text_color(cx.theme().danger)
                             .child(format!("{} {message}", t("发送失败："))),
                     ),
+                },
+            )
+            .when_some(
+                {
+                    let diag = cx.global::<crate::diagnostics::Diagnostics>();
+                    let hide = matches!(
+                        diag.upload_state(),
+                        crate::diagnostics::UploadState::Sent(_)
+                    );
+                    (!hide).then(|| diag.saved_record()).flatten()
+                },
+                |view, record| {
+                    let diag = cx.global::<crate::diagnostics::Diagnostics>();
+                    let updated = diag.has_updated_since_saved();
+                    let activity = diag.follow_up_activity();
+                    let busy = diag.busy();
+                    let can_send = diag.can_send() && !self.engine.is_demo();
+                    let code_for_copy = record.code.clone();
+                    let code_for_resend = record.code.clone();
+                    let copied = diag.copied_code().as_deref() == Some(record.code.as_str());
+                    let is_resolved = matches!(
+                        &activity,
+                        crate::diagnostics::FollowUpActivity::Verified(check)
+                            if check.verdict == VerificationVerdict::LooksResolved
+                    );
+                    view.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(format!(
+                                        "{} · {}",
+                                        t(if updated {
+                                            "上次诊断（已更新，可复检）"
+                                        } else {
+                                            "上次诊断"
+                                        }),
+                                        record.code
+                                    )),
+                            )
+                            .when_some(
+                                match activity {
+                                    crate::diagnostics::FollowUpActivity::VerifyingLocalFix => {
+                                        Some(t("正在本机实时探测设备与家庭桥状态…"))
+                                    }
+                                    crate::diagnostics::FollowUpActivity::Verified(check) => {
+                                        Some(check.summary_text())
+                                    }
+                                    _ => None,
+                                },
+                                |card, text| {
+                                    card.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(text),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("desktop-copy-prev-code")
+                                            .label(t(if copied {
+                                                "已复制"
+                                            } else {
+                                                "复制上次诊断码"
+                                            }))
+                                            .on_click(move |_, _, cx| {
+                                                crate::diagnostics::copy_code(
+                                                    code_for_copy.clone(),
+                                                    cx,
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("desktop-local-check")
+                                            .label(t("本地复检"))
+                                            .disabled(busy)
+                                            .on_click(|_, _, cx| {
+                                                crate::diagnostics::verify_saved_fix(cx)
+                                            }),
+                                    )
+                                    .when(is_resolved, |row| {
+                                        row.child(
+                                            Button::new("desktop-resolved-clear")
+                                                .primary()
+                                                .label(t("已解决 · 清除"))
+                                                .disabled(busy)
+                                                .on_click(|_, _, cx| {
+                                                    crate::diagnostics::confirm_saved_resolved(cx)
+                                                }),
+                                        )
+                                    })
+                                    .when(!is_resolved, |row| {
+                                        row.child(
+                                            Button::new("desktop-resend-followup")
+                                                .label(t("关联此码重发"))
+                                                .disabled(!can_send)
+                                                .on_click(move |_, _, cx| {
+                                                    crate::diagnostics::send_with_follow_up(
+                                                        Some(code_for_resend.clone()),
+                                                        cx,
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("desktop-dismiss-saved")
+                                                .label(t("清除记录"))
+                                                .disabled(busy)
+                                                .on_click(|_, _, cx| {
+                                                    crate::diagnostics::dismiss_saved_record(cx)
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    )
                 },
             )
             .child(
@@ -1886,16 +2093,33 @@ impl Dashboard {
     }
     fn feedback_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.session.borrow().feedback_category;
+        let link_saved = self.session.borrow().feedback_link_saved;
+        let show_manual = self.session.borrow().feedback_show_manual_code;
         let text_value = self.feedback_input.read(cx).value().to_string();
         let char_count = text_value.chars().count().min(MAX_FEEDBACK_MESSAGE_CHARS);
         let has_content = selected.is_some() || !text_value.trim().is_empty();
         let diag = cx.global::<crate::diagnostics::Diagnostics>();
         let upload_state = diag.feedback_upload_state();
         let copied_code = diag.feedback_copied_code();
-        let can_submit = has_content && diag.can_send() && !self.engine.is_demo();
-        let button_label = diag.feedback_button_label();
+        let saved_record = diag.saved_record();
+        let updated = diag.has_updated_since_saved();
+        let activity = diag.follow_up_activity();
+        let hints = diag.local_environment_hints();
+        let busy = diag.busy();
+        let active_parent =
+            self.active_follow_up_code(saved_record.as_ref().map(|r| r.code.as_str()), cx);
+        let normalized_parent = active_parent.as_deref().and_then(normalize_report_code);
+        let manual_valid =
+            self.manual_code_valid(saved_record.as_ref().map(|r| r.code.as_str()), cx);
+        let can_submit = (has_content || normalized_parent.is_some())
+            && manual_valid
+            && diag.can_send()
+            && !self.engine.is_demo();
+        let button_label = diag.feedback_button_label(normalized_parent.as_deref());
+        let en = mijialan_core::localization::english();
+        let guide_hint = FeedbackCategory::placeholder(selected, en);
 
-        div()
+        let mut root = div()
             .flex()
             .flex_col()
             .gap_4()
@@ -1913,7 +2137,199 @@ impl Dashboard {
                     .child(t(
                         "选择问题类型或填写现象描述，当前零隐私技术快照将一并发送。",
                     )),
-            )
+            );
+
+        if let Some(record) = &saved_record {
+            let code = record.code.clone();
+            let copy_target = code.clone();
+            let copied = copied_code.as_deref() == Some(code.as_str());
+            let current_ver = crate::diagnostics::application_info().version;
+            let subtitle = if updated && !record.app_version.is_empty() && !current_ver.is_empty() {
+                format!("v{} → v{current_ver}", record.app_version)
+            } else if !record.app_version.is_empty() {
+                format!("v{}", record.app_version)
+            } else {
+                String::new()
+            };
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(
+                                        format!(
+                                            "{} · {code}",
+                                            t(if updated {
+                                                "更新后复检"
+                                            } else {
+                                                "上次诊断"
+                                            })
+                                        ),
+                                    ))
+                                    .when(!subtitle.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(subtitle),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("wide-copy-saved-code")
+                                            .label(t(if copied { "已复制" } else { "复制" }))
+                                            .on_click(move |_, _, cx| {
+                                                crate::diagnostics::copy_feedback_code(
+                                                    copy_target.clone(),
+                                                    cx,
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("wide-dismiss-saved-code")
+                                            .label(t("清除记录"))
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.session.borrow_mut().feedback_link_saved =
+                                                    false;
+                                                crate::diagnostics::dismiss_saved_record(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .when_some(
+                        match &activity {
+                            crate::diagnostics::FollowUpActivity::VerifyingLocalFix => {
+                                Some(t("正在本机实时探测设备与家庭桥状态…"))
+                            }
+                            crate::diagnostics::FollowUpActivity::Verified(check) => {
+                                Some(check.summary_text())
+                            }
+                            _ => None,
+                        },
+                        |card, msg| {
+                            card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(msg),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new("wide-local-check")
+                                    .label(t("本地复检"))
+                                    .disabled(busy)
+                                    .on_click(|_, _, cx| crate::diagnostics::verify_saved_fix(cx)),
+                            )
+                            .child(
+                                Button::new("wide-resolved-clear")
+                                    .label(t("已解决 · 清除"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.session.borrow_mut().feedback_link_saved = false;
+                                        crate::diagnostics::confirm_saved_resolved(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Switch::new("wide-link-saved-report")
+                            .checked(link_saved)
+                            .label(if en {
+                                format!("Issue persists · Link {code} when sending")
+                            } else {
+                                format!("仍有问题 · 本次发送关联 {code}")
+                            })
+                            .on_click(cx.listener(|this, on, _, cx| {
+                                this.session.borrow_mut().feedback_link_saved = *on;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        } else if let crate::diagnostics::FollowUpActivity::ConfirmedResolved(code) = &activity {
+            root = root.child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if en {
+                        format!("Marked {code} resolved and cleared the local baseline.")
+                    } else {
+                        format!("已标记 {code} 解决，并已清除本机复检基线。")
+                    }),
+            );
+        }
+
+        for (idx, hint) in hints.iter().enumerate() {
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border);
+            let mut header = div().flex().items_center().justify_between().gap_2().child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(hint.title()),
+            );
+            match &hint.kind {
+                LocalEnvironmentHintKind::TokenRejected { .. } => {
+                    header = header.child(
+                        Button::new(SharedString::from(format!("wide-hint-reimport-{idx}")))
+                            .label(t("去重新导入"))
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::Login, cx))),
+                    );
+                }
+                LocalEnvironmentHintKind::NetworkIsolation { .. } => {
+                    header = header.child(
+                        Button::new(SharedString::from(format!("wide-hint-rescan-{idx}")))
+                            .label(t("重新扫描"))
+                            .disabled(self.busy > 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                    );
+                }
+                LocalEnvironmentHintKind::ProtocolAdaptationNeeded { .. } => {}
+            }
+            card = card.child(header).child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint.detail()),
+            );
+            root = root.child(card);
+        }
+
+        root = root
             .child(
                 div()
                     .flex()
@@ -1925,27 +2341,23 @@ impl Dashboard {
                             .font_weight(FontWeight::MEDIUM)
                             .child(t("问题类型")),
                     )
-                    .child(
-                        div().flex().flex_wrap().gap_2().children(
-                            FeedbackCategory::ALL.into_iter().map(|cat| {
-                                let is_on = selected == Some(cat);
-                                let label_text = if mijialan_core::localization::english() {
-                                    cat.en_label()
-                                } else {
-                                    cat.zh_label()
-                                };
-                                Button::new(SharedString::from(format!(
-                                    "wide-feedback-cat:{}",
-                                    cat.as_str()
-                                )))
-                                .when(is_on, |b| b.primary())
-                                .label(label_text)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        FeedbackCategory::ALL.into_iter().map(|cat| {
+                            let is_on = selected == Some(cat);
+                            let label_text = if en { cat.en_label() } else { cat.zh_label() };
+                            Button::new(SharedString::from(format!(
+                                "wide-feedback-cat:{}",
+                                cat.as_str()
+                            )))
+                            .when(is_on, |b| b.primary())
+                            .label(label_text)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.toggle_feedback_category(cat, cx);
-                                }))
-                            }),
-                        ),
-                    ),
+                                },
+                            ))
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -1970,16 +2382,80 @@ impl Dashboard {
                                     .child(format!("{char_count}/{MAX_FEEDBACK_MESSAGE_CHARS}")),
                             ),
                     )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(guide_hint),
+                    )
                     .child(Input::new(&self.feedback_input).h(px(108.))),
-            )
+            );
+
+        if saved_record.is_none() {
+            if show_manual {
+                root = root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t("关联旧诊断码")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.feedback_parent_input)),
+                                )
+                                .child(
+                                    Button::new("wide-cancel-manual-code")
+                                        .label(t("取消"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut s = this.session.borrow_mut();
+                                            s.feedback_show_manual_code = false;
+                                            s.feedback_manual_code.clear();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(!manual_valid, |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(t("请输入形如 MJ-XXXX-XXXX 的 8 位诊断码。")),
+                            )
+                        }),
+                );
+            } else {
+                root = root.child(
+                    Button::new("wide-show-manual-code")
+                        .label(t("更新后问题仍在？关联之前的诊断码…"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.borrow_mut().feedback_show_manual_code = true;
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        root
             .when_some(
                 match upload_state {
-                    crate::diagnostics::UploadState::Sent(receipt) => Some(Ok(receipt.code)),
+                    crate::diagnostics::UploadState::Sent(receipt) => Some(Ok(receipt)),
                     crate::diagnostics::UploadState::Failed(message) => Some(Err(message)),
                     _ => None,
                 },
                 |view, outcome| match outcome {
-                    Ok(code) => {
+                    Ok(receipt) => {
+                        let code = receipt.code;
                         let copied = copied_code.as_deref() == Some(code.as_str());
                         let copy_target = code.clone();
                         view.child(
@@ -2022,11 +2498,27 @@ impl Dashboard {
                                                 }),
                                         ),
                                 )
+                                .when_some(receipt.parent_code, |card, parent| {
+                                    card.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if en {
+                                                format!(
+                                                    "Linked to previous code {parent} for before/after comparison."
+                                                )
+                                            } else {
+                                                format!(
+                                                    "已关联原诊断码 {parent}，便于对比更新前后状态。"
+                                                )
+                                            }),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(t("如需进一步联系支持，可附上此诊断码。")),
+                                        .child(t("本机已记录异常基线，更新后续版本后可回到此处点击「本地复检」验证；如需联系开发者，请在 GitHub Issue 中附上该诊断码。")),
                                 ),
                         )
                     }
@@ -2188,8 +2680,13 @@ impl Render for Dashboard {
                 let mut s = self.session.borrow_mut();
                 s.feedback_category = None;
                 s.feedback_message.clear();
+                s.feedback_link_saved = false;
+                s.feedback_show_manual_code = false;
+                s.feedback_manual_code.clear();
             }
             self.feedback_input
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.feedback_parent_input
                 .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
         let current_fb = self.feedback_input.read(cx).value().to_string();

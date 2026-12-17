@@ -24,16 +24,47 @@ fn vocabulary() -> &'static Value {
             .expect("checked-in capability vocabulary")
     })
 }
-pub fn first_line(text: &str) -> Option<&str> {
-    let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
-    (!line.eq_ignore_ascii_case("null")).then_some(line)
+pub fn first_line(text: &str) -> Option<String> {
+    let raw = text.lines().find(|line| !line.trim().is_empty())?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let mut normalized = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            let mut saw_tab = ch == '\t';
+            while let Some(&next) = chars.peek() {
+                if next.is_whitespace() {
+                    if next == '\t' {
+                        saw_tab = true;
+                    }
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if saw_tab
+                && normalized.chars().last().is_some_and(chinese)
+                && chars.peek().copied().is_some_and(chinese)
+            {
+                // Drop stray tab indentation typed in the middle of a Chinese label.
+            } else {
+                normalized.push(' ');
+            }
+        } else {
+            normalized.push(ch);
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
 }
 fn chinese(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 pub fn comment(text: &str) -> Option<String> {
-    let mut name = first_line(text)?.to_owned();
-    if let Some((i, _)) = name.char_indices().find(|(i, c)| {
+    let mut name = first_line(text)?;
+    let mut had_colon_explanation = false;
+    if let Some((i, c)) = name.char_indices().find(|(i, c)| {
         "（(【[：:，,。".contains(*c)
             || "；;".contains(*c) && {
                 let rest = &name[i + c.len_utf8()..];
@@ -42,13 +73,25 @@ pub fn comment(text: &str) -> Option<String> {
             }
     }) && name[..i].chars().any(char::is_alphabetic)
     {
+        had_colon_explanation = "：:".contains(c);
         name.truncate(i);
     }
     if let Some((i, _)) = name
         .char_indices()
         .find(|(i, c)| *c == ' ' && name[..*i].chars().filter(|c| chinese(*c)).count() >= 2)
     {
-        name.truncate(i);
+        let prefix = name[..i].to_owned();
+        let rest = name[i + 1..].trim();
+        let rest_first = rest.chars().next();
+        if rest.is_empty()
+            || rest_first.is_some_and(|c| c.is_numeric() || !c.is_alphabetic())
+            || had_colon_explanation
+            || rest.starts_with(&prefix)
+        {
+            name = prefix;
+        } else if prefix.chars().last().is_some_and(chinese) && rest_first.is_some_and(chinese) {
+            name = format!("{prefix}{rest}");
+        }
     }
     let values: Vec<_> = name
         .char_indices()
@@ -63,7 +106,7 @@ pub fn comment(text: &str) -> Option<String> {
     {
         name.truncate(values[0]);
     }
-    first_line(&name).map(str::to_owned)
+    first_line(&name)
 }
 fn generic(text: &str) -> bool {
     [
@@ -179,6 +222,10 @@ fn service_part(service: &str, description: &str, english: bool) -> Option<Strin
             "air-purifier-favorite" | "air-fresh-favorite" => "最爱",
             "water-use-details" => "用水",
             "ptc-bath-heater" => "浴霸",
+            "speaker" => "扬声器",
+            "microphone" => "麦克风",
+            "intelligent-speaker" => "智能音箱",
+            "play-control" => "播放控制",
             _ => return None,
         }
         .into(),
@@ -205,6 +252,12 @@ fn property_title(service: &str, name: &str, fallback: &str, english: bool) -> S
     }
     if name == "mode" && service == "indicator-light" {
         return pair("指示灯勿扰模式", "Indicator Do Not Disturb");
+    }
+    if name == "speed-level" && service == "curtain" {
+        return pair("开合速度", "Opening Speed");
+    }
+    if name == "mute" && service == "microphone" {
+        return pair("麦克风静音", "Microphone Mute");
     }
     if let Some(prefix) = prefix {
         let suffix = match name {
@@ -272,14 +325,14 @@ pub(crate) fn apply(spec: &mut Specification, document: &Value, reviewed: bool) 
                         continue;
                     }
                     let name = urn_name(&raw["type"]);
-                    let description =
-                        first_line(raw["description"].as_str().unwrap_or(&name)).unwrap_or(&name);
+                    let description = first_line(raw["description"].as_str().unwrap_or(""))
+                        .unwrap_or_else(|| name.clone());
                     let specific = comment(
                         raw[if english { "description" } else { "comment" }]
                             .as_str()
                             .unwrap_or(""),
                     );
-                    let fallback = specific.as_deref().unwrap_or(description);
+                    let fallback = specific.as_deref().unwrap_or(&description);
                     let mut title = if action {
                         crate::spec::action_label(&name, english)
                             .unwrap_or(fallback)

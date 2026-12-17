@@ -17,7 +17,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -132,6 +132,8 @@ struct Shared {
     announced: bool,
     trace: Arc<Mutex<Trace>>,
     controller_departed: AtomicBool,
+    recent_tcp_connections: AtomicUsize,
+    failed_requests: AtomicUsize,
 }
 impl Shared {
     fn save_identity(&self, identity: &Identity) -> Result<()> {
@@ -277,6 +279,7 @@ impl HomeKit {
                 bindings: BTreeMap::new(),
                 names: BTreeMap::new(),
                 warnings: Vec::new(),
+                omitted_services: BTreeMap::new(),
             }),
             stop: AtomicBool::new(false),
             dirty: AtomicBool::new(true),
@@ -290,6 +293,8 @@ impl HomeKit {
             announced: announce,
             trace: self.trace.clone(),
             controller_departed: AtomicBool::new(true),
+            recent_tcp_connections: AtomicUsize::new(0),
+            failed_requests: AtomicUsize::new(0),
         });
         shared.save_identity(&shared.identity.lock().unwrap())?;
         shared.refresh()?;
@@ -333,6 +338,9 @@ impl HomeKit {
                 while !worker.stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            worker
+                                .recent_tcp_connections
+                                .fetch_add(1, Ordering::Relaxed);
                             let mut connections = worker.connections.lock().unwrap();
                             if connections.len() >= 32 {
                                 continue;
@@ -553,9 +561,13 @@ impl HomeKit {
     ) -> crate::diagnostics::BridgeDiagnostics {
         let running = self.running.lock().unwrap();
         if let Some(shared) = running.as_ref() {
-            let (paired, state_number) = {
+            let (paired, state_number, controller_count) = {
                 let identity = shared.identity.lock().unwrap();
-                (!identity.pairings.is_empty(), identity.state_number)
+                (
+                    !identity.pairings.is_empty(),
+                    identity.state_number,
+                    identity.pairings.len(),
+                )
             };
             let structure_revision = shared.layout.lock().unwrap().version;
             let database = shared.database.read().unwrap();
@@ -576,6 +588,11 @@ impl HomeKit {
                         Err(status) => json!({"aid":aid,"iid":iid,"status":status}),
                     })
                     .collect(),
+                controller_count: Some(controller_count),
+                recent_tcp_connections: shared.recent_tcp_connections.load(Ordering::Relaxed),
+                failed_requests: shared.failed_requests.load(Ordering::Relaxed),
+                published_services: database.published_services(),
+                omitted_services: database.omitted_services.clone(),
             }
         } else {
             crate::diagnostics::BridgeDiagnostics {
@@ -1071,14 +1088,45 @@ impl Connection {
         }
         if r.target == "/characteristics" && r.method == "PUT" {
             let body: Value = serde_json::from_slice(&r.body)?;
-            let mut results = Vec::new();
             let items = body["characteristics"]
                 .as_array()
                 .ok_or_else(|| anyhow!("missing characteristics"))?;
             if items.len() > 2048 {
                 bail!("too many writes");
             }
-            for item in items {
+            // Match native CharacteristicProtocol:
+            // 0 = turning On/Active on (goes first so brightness/speed lands on a powered device),
+            // 2 = turning On/Active off (goes last, and suppresses companion operating writes in the
+            // same service so "Turn Off" scenes never switch modes or power the device back on),
+            // 1 = everything else.
+            let mut contexts: Vec<Option<(u64, String)>> = Vec::with_capacity(items.len());
+            let mut ranks: Vec<u8> = Vec::with_capacity(items.len());
+            let mut service_power_ranks: BTreeMap<(u64, u64), u8> = BTreeMap::new();
+            {
+                let database = shared.database.read().unwrap();
+                for item in items {
+                    let context = item["aid"]
+                        .as_u64()
+                        .zip(item["iid"].as_u64())
+                        .and_then(|(aid, iid)| database.service_info(aid, iid));
+                    let rank = power_rank(
+                        item.get("value"),
+                        context.as_ref().map(|(_, kind)| kind.as_str()),
+                    );
+                    if let (Some(aid), Some((service_iid, _))) = (item["aid"].as_u64(), &context)
+                        && rank != 1
+                    {
+                        service_power_ranks.insert((aid, *service_iid), rank);
+                    }
+                    contexts.push(context);
+                    ranks.push(rank);
+                }
+            }
+            let mut order: Vec<usize> = (0..items.len()).collect();
+            order.sort_by_key(|&index| (ranks[index], index));
+            let mut ordered_results: Vec<Option<Value>> = vec![None; items.len()];
+            for index in order {
+                let item = &items[index];
                 let (Some(aid), Some(iid)) = (item["aid"].as_u64(), item["iid"].as_u64()) else {
                     continue;
                 };
@@ -1092,6 +1140,13 @@ impl Connection {
                         database.attribute(aid, iid).cloned(),
                     )
                 };
+                let suppressed_by_power_off =
+                    contexts[index]
+                        .as_ref()
+                        .is_some_and(|(service_iid, char_type)| {
+                            service_power_ranks.get(&(aid, *service_iid)) == Some(&2)
+                                && is_suppressed_during_power_off(char_type)
+                        });
                 let mut status = 0;
                 if let Some(binding) = binding {
                     if let Some(value) = item.get("value") {
@@ -1100,7 +1155,12 @@ impl Connection {
                             .ok_or(-70409)
                             .and_then(|a| mapping::validate_write(a, value))
                             .and_then(|requested| {
-                                shared.accept_write((aid, iid), binding, requested)
+                                shared.accept_write(
+                                    (aid, iid),
+                                    binding,
+                                    requested,
+                                    suppressed_by_power_off,
+                                )
                             });
                         match result {
                             Err(error) => status = error,
@@ -1161,9 +1221,13 @@ impl Connection {
                         }
                     }
                 }
-                results.push(json!({"aid":aid,"iid":iid,"status":status}));
+                ordered_results[index] = Some(json!({"aid":aid,"iid":iid,"status":status}));
             }
+            let results: Vec<Value> = ordered_results.into_iter().flatten().collect();
             let errors = results.iter().any(|v| v["status"] != 0);
+            if errors {
+                shared.failed_requests.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(if errors {
                 json_response(207, json!({"characteristics":results}))
             } else {
@@ -1172,6 +1236,35 @@ impl Connection {
         }
         Ok(json_response(404, json!({"status":-70409})))
     }
+}
+
+fn power_rank(value: Option<&Value>, char_type: Option<&str>) -> u8 {
+    let (Some(value), Some(kind)) = (value, char_type) else {
+        return 1;
+    };
+    if kind != "25" && kind != "B0" {
+        return 1;
+    }
+    if let Some(on) = value.as_bool() {
+        return if on { 0 } else { 2 };
+    }
+    if let Some(n) = value.as_i64() {
+        return if n != 0 { 0 } else { 2 };
+    }
+    if let Some(n) = value.as_u64() {
+        return if n != 0 { 0 } else { 2 };
+    }
+    if let Some(n) = value.as_f64() {
+        return if n != 0. { 0 } else { 2 };
+    }
+    1
+}
+
+/// Companion operating writes (speed, target mode, brightness, thresholds, swing) are suppressed
+/// when the same PUT request turns their service off; power (`25`/`B0`), display units (`36`),
+/// child lock (`A7`) and naming (`E3`) stay.
+fn is_suppressed_during_power_off(char_type: &str) -> bool {
+    !matches!(char_type, "25" | "B0" | "36" | "A7" | "E3")
 }
 
 fn serve(mut stream: TcpStream, shared: &Arc<Shared>, id: u64, verified: &mut bool) -> Result<()> {

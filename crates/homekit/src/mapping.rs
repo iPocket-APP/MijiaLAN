@@ -76,6 +76,7 @@ pub enum Transform {
         auto: Value,
         manual: Value,
     },
+    RotationDirection,
     PurifierMode {
         auto: Value,
         manual: Value,
@@ -126,6 +127,118 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub(crate) fn source_label(&self) -> String {
+        let prop_id = if self.key.is_empty() {
+            String::new()
+        } else {
+            format!("p:{}", self.key.replace('.', ":"))
+        };
+        let suffix = match &self.transform {
+            Transform::Direct => "direct".into(),
+            Transform::Active => "active".into(),
+            Transform::Working(state) => format!("working({state})"),
+            Transform::Percent => "percent".into(),
+            Transform::Brightness { scaled, .. } => {
+                if *scaled {
+                    "percent".into()
+                } else {
+                    "direct".into()
+                }
+            }
+            Transform::Mired => "mired".into(),
+            Transform::Option(v) | Transform::MomentaryOption(v) => {
+                return format!("{prop_id}={v}");
+            }
+            Transform::FanSpeed { .. } => "fanSpeed".into(),
+            Transform::FanLevel { levels, mode, .. } => {
+                let vals: Vec<_> = levels.iter().map(Value::to_string).collect();
+                let mut text = format!("fanLevel([{}]", vals.join(", "));
+                if let Some((m_key, m_val)) = mode {
+                    text.push_str(&format!(", mode: p:{}={m_val}", m_key.replace('.', ":")));
+                }
+                text.push(')');
+                text
+            }
+            Transform::Gear { levels, auto } => {
+                let vals: Vec<_> = levels.iter().map(Value::to_string).collect();
+                let auto_s = auto
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "nil".into());
+                format!("gear([{}], auto: {auto_s})", vals.join(", "))
+            }
+            Transform::FanAuto { auto, manual } => {
+                format!("fanAuto(auto: {auto}, manual: {manual})")
+            }
+            Transform::RotationDirection => "rotationDirection".into(),
+            Transform::PurifierMode { .. } => "purifierMode".into(),
+            Transform::Toggle { off, on } => format!("toggle(off: {off}, on: {on})"),
+            Transform::Mode {
+                selected,
+                off,
+                state,
+            } => format!("mode({selected}, state: {state}, off: {off})"),
+            Transform::ClimateTarget { modes, .. } => {
+                let find = |n: u8| {
+                    modes
+                        .iter()
+                        .find(|(k, _)| *k == n)
+                        .map(|(_, v)| v.to_string())
+                        .unwrap_or_else(|| "nil".into())
+                };
+                format!(
+                    "climateTarget(auto: {}, heat: {}, cool: {})",
+                    find(0),
+                    find(1),
+                    find(2)
+                )
+            }
+            Transform::ClimateCurrent { mode, heat, cool } => {
+                let h = heat
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "nil".into());
+                let c = cool
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "nil".into());
+                format!(
+                    "climateCurrent(mode: p:{}, heat: {h}, cool: {c})",
+                    mode.replace('.', ":")
+                )
+            }
+            Transform::Position { opening, closing } => {
+                let o = opening
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "nil".into());
+                let c = closing
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "nil".into());
+                format!("position(opening: {o}, closing: {c})")
+            }
+            Transform::Running { .. } => "running".into(),
+            Transform::Fixed(v) => return format!("constant({v})"),
+            Transform::Action(siid, aiid) => return format!("action(a:{siid}:{aiid})"),
+            Transform::KettleMenu(menu) => return format!("kettleMenu({menu})"),
+            Transform::Cleaning { start, dock } => {
+                return format!(
+                    "cleaning(start: a:{}:{}, dock: a:{}:{}, status: {prop_id})",
+                    start.0, start.1, dock.0, dock.1
+                );
+            }
+            Transform::Mapped(_) => "mapped".into(),
+            Transform::FilterChange => "filterChange".into(),
+            Transform::AirQuality => "airQuality".into(),
+        };
+        if prop_id.is_empty() {
+            suffix
+        } else {
+            format!("{prop_id} {suffix}")
+        }
+    }
+
     pub fn read(&self, engine: &Engine, stale: bool) -> Result<Value, i32> {
         match &self.transform {
             Transform::Fixed(value) => return Ok(value.clone()),
@@ -210,10 +323,14 @@ impl Binding {
             Transform::Percent | Transform::Brightness { scaled: true, .. } => {
                 let [min, max, _] = property.range.ok_or(-70402)?;
                 let raw = value.as_f64().filter(|v| v.is_finite()).ok_or(-70402)?;
-                if !min.is_finite() || !max.is_finite() || max <= min || raw < min || raw > max {
+                if !min.is_finite() || !max.is_finite() || max <= min || raw > max {
                     return Err(-70402);
                 }
-                json!((raw - min) / (max - min) * 100.)
+                if raw < min && !(raw == 0. && property.validate_reading(value).is_ok()) {
+                    return Err(-70402);
+                }
+                let scaled = ((raw - min) / (max - min) * 100.).round().clamp(0., 100.);
+                json!(scaled)
             }
             Transform::Mired => {
                 let mired = (1_000_000.
@@ -413,8 +530,98 @@ pub struct Database {
     pub bindings: BTreeMap<(u64, u64), Binding>,
     pub names: BTreeMap<(u64, u64), String>,
     pub warnings: Vec<String>,
+    pub omitted_services: BTreeMap<String, usize>,
 }
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedServiceSummary {
+    #[serde(rename = "type")]
+    pub service_type: String,
+    pub primary: bool,
+    pub sources: Vec<String>,
+}
+
+fn service_type_name(code: &str) -> &'static str {
+    match code {
+        "3E" => "Accessory Information",
+        "43" => "Lightbulb",
+        "47" => "Outlet",
+        "49" => "Switch",
+        "40" | "B7" => "Fan v2",
+        "BB" => "Air Purifier",
+        "BC" => "Heater Cooler",
+        "BD" => "Humidifier Dehumidifier",
+        "8C" => "Window Covering",
+        "8A" => "Temperature Sensor",
+        "82" => "Humidity Sensor",
+        "8D" => "Air Quality Sensor",
+        "BA" => "Filter Maintenance",
+        _ => "Service",
+    }
+}
+
 impl Database {
+    pub(crate) fn published_services(&self) -> BTreeMap<String, Vec<PublishedServiceSummary>> {
+        let mut by_device: BTreeMap<String, Vec<PublishedServiceSummary>> = BTreeMap::new();
+        for accessory in &self.accessories {
+            let Some(aid) = accessory["aid"].as_u64().filter(|&id| id > 1) else {
+                continue;
+            };
+            let mut did: Option<String> = None;
+            let mut services = Vec::new();
+            for service in accessory["services"].as_array().into_iter().flatten() {
+                let kind = service["type"].as_str().unwrap_or_default();
+                if kind == "3E" {
+                    continue;
+                }
+                let primary = service["primary"].as_bool().unwrap_or(false);
+                let mut sources = Vec::new();
+                for characteristic in service["characteristics"].as_array().into_iter().flatten() {
+                    let Some(iid) = characteristic["iid"].as_u64() else {
+                        continue;
+                    };
+                    if let Some(binding) = self.bindings.get(&(aid, iid)) {
+                        if did.is_none() {
+                            did = Some(binding.did.clone());
+                        }
+                        let source = binding.source_label();
+                        if !source.is_empty() && sources.len() < 32 {
+                            sources.push(source);
+                        }
+                    }
+                }
+                services.push(PublishedServiceSummary {
+                    service_type: service_type_name(kind).into(),
+                    primary,
+                    sources,
+                });
+            }
+            if let Some(did) = did
+                && !services.is_empty()
+            {
+                by_device.insert(did, services);
+            }
+        }
+        by_device
+    }
+
+    pub(crate) fn service_info(&self, aid: u64, iid: u64) -> Option<(u64, String)> {
+        let accessory = self
+            .accessories
+            .iter()
+            .find(|a| a["aid"].as_u64() == Some(aid))?;
+        for service in accessory["services"].as_array()? {
+            let service_iid = service["iid"].as_u64()?;
+            for characteristic in service["characteristics"].as_array().into_iter().flatten() {
+                if characteristic["iid"].as_u64() == Some(iid) {
+                    let kind = characteristic["type"].as_str()?.to_owned();
+                    return Some((service_iid, kind));
+                }
+            }
+        }
+        None
+    }
     pub(crate) fn control_values(
         &self,
         states: &[DeviceState],
@@ -487,11 +694,7 @@ impl Database {
                                 .as_str()
                                 .unwrap_or_default()
                                 .into(),
-                            source: format!(
-                                "p:{} {:?}",
-                                binding.key.replace('.', ":"),
-                                binding.transform
-                            ),
+                            source: binding.source_label(),
                             status,
                         });
                     }
@@ -756,6 +959,7 @@ fn build_states(engine: &Engine, layout: &mut Layout, states: Vec<DeviceState>) 
         bindings: BTreeMap::new(),
         names: BTreeMap::new(),
         warnings: Vec::new(),
+        omitted_services: BTreeMap::new(),
     };
     let config = engine.store.config();
     let included: BTreeSet<_> = config
@@ -792,6 +996,9 @@ fn build_states(engine: &Engine, layout: &mut Layout, states: Vec<DeviceState>) 
         };
         *layout = candidate_layout;
         if omitted_services > 0 {
+            database
+                .omitted_services
+                .insert(state.device.did.clone(), omitted_services);
             database.warnings.push(if mijialan_core::localization::english() {
                 format!("Some extra Home controls for {} exceed the bridge limit; use the client for those controls.", state.device.name)
             } else {
@@ -816,6 +1023,21 @@ pub fn maps_to_home(state: &DeviceState) -> bool {
         > 1
 }
 
+/// Categories Apple Home has no safe or meaningful HAP bridge representation for: smart speakers
+/// reject LAN MIoT property reads, HAP restricts Television services to standalone accessories, and
+/// cameras, doorbells, multi-mode hubs and locks have no LAN primary control service.
+const UNSUPPORTED_HOME_CATEGORIES: &[&str] = &[
+    "speaker",
+    "television",
+    "stb",
+    "tv-box",
+    "split-tv",
+    "camera",
+    "video-doorbell",
+    "gateway",
+    "lock",
+];
+
 fn plan_device<'a>(
     state: &'a DeviceState,
     layout: &'a mut Layout,
@@ -838,6 +1060,9 @@ fn plan_device<'a>(
         service_indices: BTreeMap::new(),
         omitted_services: 0,
     };
+    if UNSUPPORTED_HOME_CATEGORIES.contains(&state.spec.kind.as_str()) {
+        return builder;
+    }
     let props = &state.spec.properties;
     let power = controls::power(state);
     let native = native(&mut builder, state);
@@ -847,14 +1072,28 @@ fn plan_device<'a>(
         let service_type = match kind {
             "light" => "43",
             "fan" => "B7",
-            "air-purifier" => "BB",
+            "air-purifier" | "air-fresh" => "BB",
+            "switch" => "49",
             _ => "47",
         };
+        let multi_switch = kind == "switch"
+            && props
+                .iter()
+                .filter(|p| {
+                    p.service == "switch" && p.name == "on" && p.writable && !p.vendor_defined
+                })
+                .count()
+                > 1;
+        let primary_name = if multi_switch {
+            power.label()
+        } else {
+            &state.device.name
+        };
         let s = builder
-            .service("primary", service_type, &state.device.name)
+            .service("primary", service_type, primary_name)
             .expect("primary service is added before optional services");
         builder.primary(s);
-        let active = ["fan", "air-purifier"].contains(&kind);
+        let active = ["fan", "air-purifier", "air-fresh"].contains(&kind);
         builder.characteristic(
             s,
             "primary:power",
@@ -869,10 +1108,12 @@ fn plan_device<'a>(
             true,
             if active { Some([0., 1., 1.]) } else { None },
         );
-        if kind == "air-purifier" {
+        if kind == "air-purifier" || kind == "air-fresh" {
             controls::purifier(&mut builder, s, state, power);
         } else if kind == "fan" {
             controls::fan(&mut builder, s, state, power);
+        } else if kind == "light" {
+            controls::add_light_characteristics(&mut builder, s, state, power, true, "primary");
         } else if service_type == "47" {
             builder.characteristic(
                 s,
@@ -885,31 +1126,11 @@ fn plan_device<'a>(
                 None,
             );
         }
-        for p in props {
-            if !p.writable {
-                continue;
-            }
-            if kind == "light" && p.name == "brightness" {
-                builder.brightness(s, "primary:brightness", p, power);
-            }
-            if kind == "light"
-                && p.name == "color-temperature"
-                && let Some([min, max, _]) = p.range.filter(|r| r[0] > 0.)
-            {
-                builder.characteristic(
-                    s,
-                    "primary:ct",
-                    "CE",
-                    "uint32",
-                    Some(p),
-                    Transform::Mired,
-                    true,
-                    Some([(1_000_000. / max).round(), (1_000_000. / min).round(), 1.]),
-                );
-            }
-        }
     }
     let reviewed = mijialan_core::Specification::bundled(&state.device.model).is_some();
+    if !reviewed {
+        controls::add_secondary_native_services(&mut builder, state);
+    }
     for p in props
         .iter()
         .filter(|p| p.readable && !p.writable && (reviewed || !p.vendor_defined))

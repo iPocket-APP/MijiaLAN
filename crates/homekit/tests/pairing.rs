@@ -1458,3 +1458,117 @@ fn real_tcp_configured_name_notifications_and_utf8_byte_limit() {
     assert_eq!(bridge.info().uri, info.uri);
     bridge.stop();
 }
+
+#[test]
+fn real_tcp_scene_power_off_suppresses_companion_speed_and_mode_writes() {
+    use mijialan_core::{Device, Specification, Store, Token};
+    let model = "dmaker.fan.p28";
+    let fixture = support::MiotDevice::with_readings(
+        model,
+        Specification::bundled(model).unwrap(),
+        [
+            ("2.1".into(), json!(true)),
+            ("2.2".into(), json!(1)),
+            ("2.3".into(), json!(0)),
+            ("2.6".into(), json!(60)),
+        ]
+        .into(),
+    );
+    let store = Arc::new(Store::memory());
+    store
+        .put(
+            Device {
+                did: "77".into(),
+                name: "Living Room Fan".into(),
+                model: model.into(),
+                host: Ipv4Addr::LOCALHOST,
+                room: String::new(),
+                port: fixture.port,
+                bridged: true,
+            },
+            &Token::parse(support::TOKEN).unwrap(),
+        )
+        .unwrap();
+    let engine = Arc::new(Engine::new(store, false));
+    engine.refresh("77").unwrap();
+
+    let bridge = HomeKit::new(engine.clone());
+    bridge
+        .start_at((Ipv4Addr::LOCALHOST, 0).into(), false)
+        .unwrap();
+    let info = bridge.info();
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let controller = ControllerKeypair::from_seed("scene-controller".into(), [29; 32]);
+    let mut setup = PairSetupClient::new(&info.code, controller.clone()).unwrap();
+    let (_, m2) = request(&mut stream, "POST", "/pair-setup", &setup.start());
+    let m3 = send(setup.handle(&m2).unwrap());
+    let (_, m4) = request(&mut stream, "POST", "/pair-setup", &m3);
+    let m5 = send(setup.handle(&m4).unwrap());
+    let (_, m6) = request(&mut stream, "POST", "/pair-setup", &m5);
+    let accessory = match setup.handle(&m6).unwrap() {
+        PairSetupStep::Done(v) => v,
+        _ => panic!(),
+    };
+    let mut session = verify(&mut stream, &controller, &accessory);
+    let (status, body) = encrypted_request(&mut stream, &mut session, "GET", "/accessories", &[]);
+    assert_eq!(status, 200);
+    let database: Value = serde_json::from_slice(&body).unwrap();
+    let fan_acc = database["accessories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["aid"].as_u64() != Some(1))
+        .unwrap();
+    let aid = fan_acc["aid"].as_u64().unwrap();
+    let fan_service = fan_acc["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["type"] == "B7")
+        .unwrap();
+    let chars = fan_service["characteristics"].as_array().unwrap();
+    let active_iid = chars.iter().find(|c| c["type"] == "B0").unwrap()["iid"]
+        .as_u64()
+        .unwrap();
+    let speed_iid = chars.iter().find(|c| c["type"] == "29").unwrap()["iid"]
+        .as_u64()
+        .unwrap();
+
+    // Home "Turn Off" scene sends RotationSpeed=50 and Active=0 in one PUT.
+    let body = json!({
+        "characteristics": [
+            {"aid": aid, "iid": speed_iid, "value": 50},
+            {"aid": aid, "iid": active_iid, "value": 0}
+        ]
+    })
+    .to_string();
+    let (status, _) = encrypted_request(
+        &mut stream,
+        &mut session,
+        "PUT",
+        "/characteristics",
+        body.as_bytes(),
+    );
+    assert_eq!(status, 204);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while engine.state("77").unwrap().values["2.1"] != json!(false)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(engine.state("77").unwrap().values["2.1"], json!(false));
+    let cmds = fixture.commands.lock().unwrap();
+    assert_eq!(
+        cmds.len(),
+        1,
+        "only power-off must reach the device, got {cmds:?}"
+    );
+    assert_eq!(cmds[0]["params"][0]["siid"], 2);
+    assert_eq!(cmds[0]["params"][0]["piid"], 1);
+    assert_eq!(cmds[0]["params"][0]["value"], json!(false));
+    bridge.stop();
+}

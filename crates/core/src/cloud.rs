@@ -1,5 +1,8 @@
 //! Xiaomi QR import and optional, encrypted session reuse.
-use crate::{Device, Engine, Error, Result, Token};
+use crate::{
+    Device, Engine, Error, Result, Token,
+    store::{DeviceMeta, SkippedDeviceRecord},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rand::RngCore;
 use reqwest::{Url, blocking::Client, redirect::Policy};
@@ -456,50 +459,61 @@ impl Session {
                 Err(Error::CloudSessionExpired) => return Err(Error::CloudSessionExpired),
                 result => result.unwrap_or(Value::Null),
             };
+            let mut skipped_records = Vec::new();
             for item in list {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(Error::Validation("导入已取消".into()));
                 }
-                let name = item["name"].as_str().unwrap_or("未命名设备");
-                let did = item["did"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| item["did"].to_string());
-                let token = item["token"].as_str().and_then(|t| Token::parse(t).ok());
-                let host = item["localip"]
-                    .as_str()
-                    .and_then(|h| h.parse::<Ipv4Addr>().ok())
-                    .filter(|h| !h.is_unspecified() && !h.is_multicast() && !h.is_broadcast());
-                let (Some(token), Some(host), Some(model)) = (token, host, item["model"].as_str())
-                else {
-                    report.skipped.push(name.into());
-                    continue;
-                };
-                let mut room = String::new();
-                for home in rooms["homelist"].as_array().into_iter().flatten() {
-                    for r in home["roomlist"].as_array().into_iter().flatten() {
-                        if r["dids"]
-                            .as_array()
-                            .is_some_and(|dids| dids.iter().any(|d| d.as_str() == Some(&did)))
-                        {
-                            room = r["name"].as_str().unwrap_or_default().into();
+                match classify_cloud_device(item) {
+                    Ok(parsed) => {
+                        let mut room = String::new();
+                        for home in rooms["homelist"].as_array().into_iter().flatten() {
+                            for r in home["roomlist"].as_array().into_iter().flatten() {
+                                if r["dids"].as_array().is_some_and(|dids| {
+                                    dids.iter().any(|d| d.as_str() == Some(&parsed.did))
+                                }) {
+                                    room = r["name"].as_str().unwrap_or_default().into();
+                                }
+                            }
                         }
+                        let did = parsed.did.clone();
+                        engine.import(
+                            Device {
+                                did: parsed.did,
+                                name: parsed.name,
+                                model: parsed.model,
+                                host: parsed.host,
+                                room,
+                                port: crate::packet::PORT,
+                                bridged,
+                            },
+                            &parsed.token,
+                        )?;
+                        let _ = engine.store.set_device_meta(
+                            &did,
+                            DeviceMeta {
+                                cloud_pid: parsed.cloud_pid,
+                                added_via: Some("cloud".into()),
+                                spec_type: parsed.spec_type,
+                            },
+                        );
+                        report.imported += 1;
+                    }
+                    Err(skipped) => {
+                        if skipped.unsupported_lan && !skipped.did.is_empty() {
+                            let _ = engine.remove(&skipped.did);
+                        }
+                        if !skipped.model.is_empty() {
+                            skipped_records.push(SkippedDeviceRecord {
+                                model: skipped.model,
+                                reason: skipped.reason_code.to_owned(),
+                            });
+                        }
+                        report.skipped.push(skipped.name);
                     }
                 }
-                engine.import(
-                    Device {
-                        did,
-                        name: name.into(),
-                        model: model.into(),
-                        host,
-                        room,
-                        port: crate::packet::PORT,
-                        bridged,
-                    },
-                    &token,
-                )?;
-                report.imported += 1;
             }
+            let _ = engine.store.update(|c| c.skipped = skipped_records);
             report.region = region.into();
             return Ok(report);
         }
@@ -541,6 +555,112 @@ pub struct ImportReport {
     pub imported: usize,
     pub skipped: Vec<String>,
     pub region: String,
+}
+
+#[derive(Debug)]
+pub struct ParsedCloudDevice {
+    pub did: String,
+    pub name: String,
+    pub model: String,
+    pub host: Ipv4Addr,
+    pub token: Token,
+    pub cloud_pid: Option<u32>,
+    pub spec_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedCloudDevice {
+    pub did: String,
+    pub name: String,
+    pub model: String,
+    pub reason_code: &'static str,
+    pub unsupported_lan: bool,
+}
+
+fn json_id_string(value: &Value) -> String {
+    if let Some(s) = value.as_str() {
+        s.trim().to_owned()
+    } else if let Some(n) = value.as_i64() {
+        n.to_string()
+    } else if let Some(n) = value.as_u64() {
+        n.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn json_pid(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| value.as_i64().and_then(|n| u32::try_from(n).ok()))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+}
+
+/// Classifies one Xiaomi cloud `home/device_list` item, filtering non-LAN protocols (`pid` 3/6/15/16/17,
+/// `blt.*`, `group.*`, and gateway subdevices) before validating LAN token and IPv4 address.
+pub fn classify_cloud_device(
+    item: &Value,
+) -> std::result::Result<ParsedCloudDevice, SkippedCloudDevice> {
+    let name = item["name"].as_str().unwrap_or("未命名设备").to_owned();
+    let did = json_id_string(&item["did"]);
+    let model = item["model"].as_str().unwrap_or_default().trim().to_owned();
+    let parent = json_id_string(&item["parent_id"]);
+    let pid = json_pid(&item["pid"]);
+
+    let skip = |reason_code: &'static str, unsupported_lan: bool| SkippedCloudDevice {
+        did: did.clone(),
+        name: name.clone(),
+        model: model.clone(),
+        reason_code,
+        unsupported_lan,
+    };
+
+    if did.starts_with("blt.") || pid == Some(6) {
+        return Err(skip("bluetooth", true));
+    }
+    if did.starts_with("group.") {
+        return Err(skip("cloudGroup", true));
+    }
+    if pid == Some(16) {
+        return Err(skip("bluetoothMesh", true));
+    }
+    if pid == Some(15) {
+        return Err(skip("infraredVirtual", true));
+    }
+    if pid == Some(17) {
+        return Err(skip("virtualGroup", true));
+    }
+    if (!parent.is_empty() && parent != "0") || pid == Some(3) {
+        return Err(skip("gatewaySubdevice", true));
+    }
+    let Some(token) = item["token"].as_str().and_then(|t| Token::parse(t).ok()) else {
+        return Err(skip("missingToken", false));
+    };
+    let Some(host) = item["localip"]
+        .as_str()
+        .and_then(|h| h.parse::<Ipv4Addr>().ok())
+        .filter(|h| !h.is_unspecified() && !h.is_multicast() && !h.is_broadcast())
+    else {
+        return Err(skip("missingLocalIP", false));
+    };
+    if model.is_empty() {
+        return Err(skip("other", false));
+    }
+    let spec_type = item["spec_type"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(ParsedCloudDevice {
+        did,
+        name,
+        model,
+        host,
+        token,
+        cloud_pid: pid,
+        spec_type,
+    })
 }
 
 #[cfg(test)]

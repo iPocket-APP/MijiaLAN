@@ -36,6 +36,22 @@ fn yes() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDeviceRecord {
+    pub model: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub devices: Vec<Device>,
@@ -53,6 +69,10 @@ pub struct Config {
     pub homekit_names: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub homekit_excluded_services: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_meta: BTreeMap<String, DeviceMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedDeviceRecord>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -65,6 +85,8 @@ impl Default for Config {
             setup_guide_dismissed: false,
             homekit_names: BTreeMap::new(),
             homekit_excluded_services: BTreeMap::new(),
+            device_meta: BTreeMap::new(),
+            skipped: Vec::new(),
         }
     }
 }
@@ -321,8 +343,28 @@ impl Store {
         Ok(())
     }
     pub fn remove(&self, did: &str) -> Result<()> {
-        self.update(|c| c.devices.retain(|d| d.did != did))?;
+        self.update(|c| {
+            c.devices.retain(|d| d.did != did);
+            c.device_meta.remove(did);
+        })?;
         self.vault.set(&format!("token:{did}"), None)
+    }
+    pub fn device_meta(&self, did: &str) -> Option<DeviceMeta> {
+        self.config.lock().unwrap().device_meta.get(did).cloned()
+    }
+    pub fn set_device_meta(&self, did: &str, meta: DeviceMeta) -> Result<()> {
+        self.update(|c| {
+            let entry = c.device_meta.entry(did.to_owned()).or_default();
+            if meta.cloud_pid.is_some() {
+                entry.cloud_pid = meta.cloud_pid;
+            }
+            if meta.added_via.is_some() {
+                entry.added_via = meta.added_via;
+            }
+            if meta.spec_type.is_some() {
+                entry.spec_type = meta.spec_type;
+            }
+        })
     }
     fn persist(&self, config: &Config) -> Result<()> {
         let Some(root) = &self.root else {

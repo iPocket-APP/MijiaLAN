@@ -47,11 +47,14 @@ impl Shared {
 
     /// Actions return their outcome. Property writes can acknowledge once queued so Apple Home
     /// can continue a slider gesture while the device is still confirming the previous position.
+    /// When `suppressed_by_power_off` is true, companion operating writes bundled in the same PUT
+    /// as a service power-off are validated and acknowledged without reaching the device.
     pub(super) fn accept_write(
         self: &Arc<Self>,
         address: Address,
         binding: Binding,
         value: Value,
+        suppressed_by_power_off: bool,
     ) -> Result<Option<Value>, i32> {
         if !binding.writable {
             return Err(-70404);
@@ -63,6 +66,12 @@ impl Shared {
             self.read(&database, address.0, address.1).ok()
         };
         let shown = || current().filter(|actual| dimmed_off || mapping::equivalent(actual, &value));
+        if suppressed_by_power_off {
+            if !self.engine.is_demo() && !self.engine.is_online(&binding.did) {
+                return Err(-70402);
+            }
+            return Ok(None);
+        }
         if matches!(binding.transform, Transform::Fixed(_)) || self.engine.is_demo() {
             binding.write(&self.engine, &value)?;
             return Ok(shown());

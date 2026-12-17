@@ -10,6 +10,8 @@ use std::{
 type PropertyId = (u32, u32);
 const PROPERTIES_PER_REQUEST: usize = 15;
 const USER_ACK_TIMEOUT: i64 = -9999;
+const CLOCK_MAX_AGE: Duration = Duration::from_secs(120);
+const PROPERTY_RETRY_DELAYS_SECS: [u64; 4] = [60, 120, 300, 600];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +30,10 @@ pub struct ClientDiagnostics {
     pub suppressed_properties: usize,
     pub read_backoff_seconds: u64,
     pub last_fallback: Option<PropertyFallback>,
+    pub reads: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub firmware: Option<String>,
 }
 
 #[derive(Default)]
@@ -45,10 +51,16 @@ pub struct MiioClient {
     next_id: u32,
     last_hello: Option<SystemTime>,
     last_authenticated_reply: Option<SystemTime>,
+    last_authenticated_instant: Option<Instant>,
     batch_limit: usize,
     unanswered: BTreeMap<PropertyId, Instant>,
     property_retry_at: Option<Instant>,
+    consecutive_property_backoffs: usize,
     last_fallback: Option<PropertyFallback>,
+    reads: u64,
+    failures: u64,
+    timeouts: u64,
+    firmware: Option<String>,
 }
 
 impl MiioClient {
@@ -64,10 +76,16 @@ impl MiioClient {
             next_id: 100,
             last_hello: None,
             last_authenticated_reply: None,
+            last_authenticated_instant: None,
             batch_limit: PROPERTIES_PER_REQUEST,
             unanswered: BTreeMap::new(),
             property_retry_at: None,
+            consecutive_property_backoffs: 0,
             last_fallback: None,
+            reads: 0,
+            failures: 0,
+            timeouts: 0,
+            firmware: None,
         }
     }
     pub fn set_timeout(&mut self, timeout: Duration) {
@@ -89,6 +107,10 @@ impl MiioClient {
                 .property_retry_at
                 .map_or(0, |until| until.saturating_duration_since(now).as_secs()),
             last_fallback: self.last_fallback.clone(),
+            reads: self.reads,
+            failures: self.failures,
+            timeouts: self.timeouts,
+            firmware: self.firmware.clone(),
         }
     }
 
@@ -96,6 +118,31 @@ impl MiioClient {
         self.batch_limit = PROPERTIES_PER_REQUEST;
         self.unanswered.clear();
         self.property_retry_at = None;
+        self.consecutive_property_backoffs = 0;
+    }
+
+    pub fn is_backing_off_property_reads(&self) -> bool {
+        self.property_retry_at
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    fn schedule_property_retry_backoff(&mut self) {
+        let index = self
+            .consecutive_property_backoffs
+            .min(PROPERTY_RETRY_DELAYS_SECS.len() - 1);
+        self.consecutive_property_backoffs = self.consecutive_property_backoffs.saturating_add(1);
+        self.property_retry_at =
+            Some(Instant::now() + Duration::from_secs(PROPERTY_RETRY_DELAYS_SECS[index]));
+    }
+
+    pub(crate) fn note_read_outcome(&mut self, error: Option<&Error>) {
+        self.reads = self.reads.saturating_add(1);
+        if let Some(error) = error {
+            self.failures = self.failures.saturating_add(1);
+            if matches!(error, Error::Timeout | Error::NoEncryptedReply) {
+                self.timeouts = self.timeouts.saturating_add(1);
+            }
+        }
     }
 
     fn socket(&self) -> Result<UdpSocket> {
@@ -212,6 +259,7 @@ impl MiioClient {
             }
             self.clock = Some((header, Instant::now()));
             self.last_authenticated_reply = Some(SystemTime::now());
+            self.last_authenticated_instant = Some(Instant::now());
             if let Some(error) = json.get("error") {
                 return Err(Error::Device {
                     code: error["code"].as_i64().unwrap_or(-1),
@@ -226,7 +274,15 @@ impl MiioClient {
     }
 
     pub fn info(&mut self) -> Result<Value> {
-        self.call("miIO.info", json!([]))
+        let result = self.call("miIO.info", json!([]))?;
+        if let Some(fw) = result["fw_ver"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.firmware = Some(fw.to_owned());
+        }
+        Ok(result)
     }
 
     pub fn get_properties(&mut self, did: &str, properties: &[(u32, u32)]) -> Result<Vec<Value>> {
@@ -243,9 +299,8 @@ impl MiioClient {
             return Ok(batch);
         }
         let now = Instant::now();
-        let backing_off = || Error::Response("属性读取正在退避，请稍后重试".into());
         if self.property_retry_at.is_some_and(|until| until > now) {
-            return Err(backing_off());
+            return Err(Error::PropertyReadBackoff);
         }
         self.property_retry_at = None;
         self.unanswered.retain(|_, until| *until > now);
@@ -260,18 +315,24 @@ impl MiioClient {
             }
         }
         if requested.is_empty() {
-            return Err(backing_off());
+            return Err(Error::PropertyReadBackoff);
         }
         let mut fallback = None;
         let mut first_failure = None;
+        let mut silent_drop = false;
         let mut unanswered = Vec::new();
         let mut answered = false;
         let mut start = 0;
+        let batch_attempts = if self.consecutive_property_backoffs > 0 {
+            1
+        } else {
+            2
+        };
         while start < requested.len() {
             let end = (start + self.batch_limit).min(requested.len());
             let chunk = &requested[start..end];
             start = end;
-            let error = match self.read_chunk(did, chunk, 2) {
+            let error = match self.read_chunk(did, chunk, batch_attempts) {
                 Ok(items) => {
                     answered = true;
                     batch.items.extend(items);
@@ -286,6 +347,18 @@ impl MiioClient {
                     ..
                 }
             );
+            if matches!(error, Error::NoEncryptedReply)
+                && self
+                    .last_authenticated_instant
+                    .is_some_and(|at| at.elapsed() <= CLOCK_MAX_AGE)
+            {
+                silent_drop = true;
+                for &property in chunk {
+                    batch.failures.insert(property, error.to_string());
+                }
+                first_failure.get_or_insert(error);
+                break;
+            }
             let transport_failure = matches!(
                 error,
                 Error::Timeout | Error::NoEncryptedReply | Error::Io(_) | Error::Checksum
@@ -352,20 +425,33 @@ impl MiioClient {
             self.last_fallback = Some(stats);
         }
         if answered {
-            let deadline = Instant::now() + Duration::from_secs(600);
-            self.unanswered
-                .extend(unanswered.into_iter().map(|p| (p, deadline)));
+            let has_available_value = batch
+                .items
+                .iter()
+                .any(|item| item["code"].as_i64() == Some(0) && item.get("value").is_some());
+            if !batch.items.is_empty() && !has_available_value {
+                // Every requested property returned a negative code (e.g. -4003 / -4004 across the whole spec):
+                // back off background polling instead of hammering an unsupported LAN table every few seconds.
+                self.schedule_property_retry_backoff();
+            } else {
+                self.consecutive_property_backoffs = 0;
+                let deadline = Instant::now() + Duration::from_secs(600);
+                self.unanswered
+                    .extend(unanswered.into_iter().map(|p| (p, deadline)));
+            }
             return Ok(batch);
         }
-        let error = first_failure.unwrap_or_else(backing_off);
-        if matches!(
-            error,
-            Error::Device {
-                code: USER_ACK_TIMEOUT,
-                ..
-            }
-        ) {
-            self.property_retry_at = Some(Instant::now() + Duration::from_secs(60));
+        let error = first_failure.unwrap_or(Error::PropertyReadBackoff);
+        if silent_drop
+            || matches!(
+                error,
+                Error::Device {
+                    code: USER_ACK_TIMEOUT,
+                    ..
+                }
+            )
+        {
+            self.schedule_property_retry_backoff();
         }
         Err(error)
     }
@@ -426,19 +512,50 @@ impl MiioClient {
             .as_array()
             .filter(|v| v.len() == 1)
             .ok_or_else(|| Error::Response("写入返回结果数量不符".into()))?;
-        if items[0]["siid"].as_u64() != Some(siid as u64)
-            || items[0]["piid"].as_u64() != Some(piid as u64)
+        let Some(fields) = items[0].as_object() else {
+            return Err(Error::Response("写入响应缺少返回码".into()));
+        };
+        if fields.get("siid").and_then(Value::as_u64) != Some(siid as u64)
+            || fields.get("piid").and_then(Value::as_u64) != Some(piid as u64)
         {
             return Err(Error::Response("写入结果与请求属性不匹配".into()));
         }
-        match items[0]["code"].as_i64() {
-            Some(0 | 1) => Ok(()),
-            Some(code) => Err(Error::Device {
-                code,
-                message: "设备拒绝写入".into(),
-            }),
-            None => Err(Error::Response("写入响应缺少返回码".into())),
+        if let Some(raw_code) = fields.get("code") {
+            match raw_code.as_i64() {
+                Some(0 | 1) => return Ok(()),
+                Some(code) => {
+                    return Err(Error::Device {
+                        code,
+                        message: "设备拒绝写入".into(),
+                    });
+                }
+                None => return Err(Error::Response("写入响应缺少返回码".into())),
+            }
         }
+        // Some LAN firmware acknowledges `set_properties` by echoing the written property without a `code` field.
+        // Accept such an entry only when it has no `error` and its `did`/`value` (if present) match the request.
+        if fields.get("error").is_some_and(|v| !v.is_null()) {
+            return Err(Error::Response("写入响应缺少返回码".into()));
+        }
+        if let Some(reply_did) = fields.get("did").filter(|v| !v.is_null()) {
+            let matches_did = reply_did.as_str().is_some_and(|s| s == did)
+                || reply_did.as_i64().is_some_and(|n| n.to_string() == did)
+                || reply_did.as_u64().is_some_and(|n| n.to_string() == did);
+            if !matches_did {
+                return Err(Error::Response("写入结果与请求属性不匹配".into()));
+            }
+        }
+        if let Some(reply_val) = fields.get("value").filter(|v| !v.is_null()) {
+            let same_val = reply_val == &value
+                || reply_val
+                    .as_f64()
+                    .zip(value.as_f64())
+                    .is_some_and(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() < 1e-5);
+            if !same_val {
+                return Err(Error::Response("写入响应缺少返回码".into()));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -23,6 +23,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("设备返回错误 {code}：{message}")]
     Device { code: i64, message: String },
+    #[error("属性读取正在退避，请稍后重试")]
+    PropertyReadBackoff,
     #[error("响应错误：{0}")]
     Response(String),
     #[error("{}", if crate::localization::english() { "Xiaomi Home login expired. Scan again to import devices." } else { "米家登录已过期，请重新扫码导入。" })]

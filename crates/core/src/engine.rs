@@ -1,6 +1,9 @@
 use crate::{
     Device, Error, MiioClient, Property, Result, Specification, Store, Token,
-    client::ClientDiagnostics, legacy::Profile, spec, store::Config,
+    client::ClientDiagnostics,
+    legacy::Profile,
+    spec::{self, ValidationFailureReason},
+    store::{Config, DeviceMeta},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,6 +34,83 @@ pub struct ProbeDiagnostics {
     pub next_retry_at: Option<SystemTime>,
     pub active_probes: usize,
     pub lan: Option<ClientDiagnostics>,
+    pub firmware: Option<String>,
+    pub read_method: Option<&'static str>,
+    pub probe_failure: Option<&'static str>,
+    pub token_rejected: bool,
+    pub reading_codes: BTreeMap<String, i64>,
+    pub validation_failures: BTreeMap<String, ValidationFailureReason>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalIpv4Interface {
+    pub name: String,
+    pub address: u32,
+    pub netmask: u32,
+    pub is_tunnel: bool,
+}
+
+fn is_routable_local_ipv4(address: u32) -> bool {
+    if address == 0 {
+        return false;
+    }
+    if (address & 0xFF00_0000) == 0x7F00_0000 {
+        return false;
+    }
+    if (address & 0xFFFF_0000) == 0xA9FE_0000 {
+        return false;
+    }
+    true
+}
+
+/// Reads active local IPv4 interfaces in memory to compute zero-privacy subnet relationships.
+/// Raw IP addresses and interface names are never serialized into uploaded diagnostic payloads.
+pub fn active_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
+    let Ok(addrs) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for iface in addrs {
+        if iface.is_loopback() {
+            continue;
+        }
+        let if_addrs::IfAddr::V4(v4) = iface.addr else {
+            continue;
+        };
+        let ip = u32::from(v4.ip);
+        if !is_routable_local_ipv4(ip) {
+            continue;
+        }
+        let raw_mask = u32::from(v4.netmask);
+        let netmask = if raw_mask == 0 { 0xFFFF_FF00 } else { raw_mask };
+        let lower = iface.name.to_ascii_lowercase();
+        let is_tunnel = lower.starts_with("utun")
+            || lower.starts_with("ppp")
+            || lower.starts_with("ipsec")
+            || lower.starts_with("tun")
+            || lower.starts_with("tap")
+            || lower.starts_with("wg")
+            || lower.starts_with("tailscale")
+            || lower.contains("wintun")
+            || lower.contains("clash")
+            || lower.contains("mihomo");
+        result.push(LocalIpv4Interface {
+            name: iface.name,
+            address: ip,
+            netmask,
+            is_tunnel,
+        });
+    }
+    result
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryDiagnostics {
+    pub outcome: &'static str,
+    pub responding_count: Option<usize>,
+    pub matched_dids: Option<BTreeSet<String>>,
+    pub changed_dids: BTreeSet<String>,
+    pub failure_kind: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,12 +118,14 @@ pub struct OfflineProbe {
     pub hello: bool,
     pub authenticated_reply: bool,
     pub error: Option<String>,
+    pub failure_kind: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CommandRecord {
     pub at: SystemTime,
     pub method: &'static str,
+    pub source: &'static str,
     pub address: String,
     pub outcome: &'static str,
     pub error: Option<String>,
@@ -56,6 +138,7 @@ pub struct Engine {
     probe_requests: Mutex<BTreeSet<String>>,
     probes: Mutex<BTreeMap<String, ProbeDiagnostics>>,
     commands: Mutex<BTreeMap<String, VecDeque<CommandRecord>>>,
+    rediscovery: Mutex<Option<DiscoveryDiagnostics>>,
     demo: bool,
 }
 
@@ -98,6 +181,7 @@ impl Engine {
             probe_requests: Mutex::new(BTreeSet::new()),
             probes: Mutex::new(BTreeMap::new()),
             commands: Mutex::new(BTreeMap::new()),
+            rediscovery: Mutex::new(None),
             demo,
         }
     }
@@ -326,6 +410,25 @@ impl Engine {
             bridged: true,
         };
         self.import(device.clone(), &token)?;
+        let _ = self.store.set_device_meta(
+            &device.did,
+            DeviceMeta {
+                cloud_pid: None,
+                added_via: Some("manual".into()),
+                spec_type: self
+                    .state(&device.did)
+                    .map(|s| s.spec.spec_type)
+                    .filter(|s| !s.is_empty()),
+            },
+        );
+        if let Some(fw) = client.diagnostics().firmware {
+            self.probes
+                .lock()
+                .unwrap()
+                .entry(device.did.clone())
+                .or_default()
+                .firmware = Some(fw);
+        }
         self.clients
             .lock()
             .unwrap()
@@ -399,12 +502,76 @@ impl Engine {
                 let now = SystemTime::now();
                 probe.last_read = Some(now);
                 probe.last_seen = Some(now);
+                probe.token_rejected = false;
+                probe.probe_failure = None;
             }
         }
         result
     }
     pub fn probe_diagnostics(&self) -> BTreeMap<String, ProbeDiagnostics> {
         self.probes.lock().unwrap().clone()
+    }
+
+    pub fn discovery_diagnostics(&self) -> Option<DiscoveryDiagnostics> {
+        if self.demo {
+            return Some(DiscoveryDiagnostics {
+                outcome: "preview",
+                ..Default::default()
+            });
+        }
+        self.rediscovery.lock().unwrap().clone()
+    }
+
+    pub fn record_discovery_failure(&self, failure_kind: &'static str) {
+        *self.rediscovery.lock().unwrap() = Some(DiscoveryDiagnostics {
+            outcome: "failed",
+            failure_kind: Some(failure_kind),
+            ..Default::default()
+        });
+    }
+
+    /// True when a previously imported device has finished probing as unreachable, has never answered
+    /// over LAN miIO, was not verified via manual LAN handshake or explicit Wi-Fi `pid`, and has a purely GATT-backed spec.
+    pub fn is_unsupported_bluetooth_mesh(&self, did: &str) -> bool {
+        let Some(state) = self.state(did) else {
+            return false;
+        };
+        if state.online || state.error.is_none() || !state.spec.is_bluetooth_gatt_only {
+            return false;
+        }
+        let probes = self.probes.lock().unwrap();
+        if probes.get(did).and_then(|p| p.last_seen).is_some() {
+            return false;
+        }
+        if let Some(meta) = self.store.device_meta(did) {
+            if meta.added_via.as_deref() == Some("manual") {
+                return false;
+            }
+            if matches!(meta.cloud_pid, Some(0 | 8)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_token_rejected(&self, did: &str) -> bool {
+        let Some(state) = self.state(did) else {
+            return false;
+        };
+        if state.online {
+            return false;
+        }
+        if self
+            .probes
+            .lock()
+            .unwrap()
+            .get(did)
+            .is_some_and(|p| p.token_rejected)
+        {
+            return true;
+        }
+        let raw = state.error.as_deref().unwrap_or_default();
+        raw.contains("Token") || raw.contains("凭据") || raw.contains("校验")
     }
 
     pub fn command_diagnostics(&self) -> BTreeMap<String, VecDeque<CommandRecord>> {
@@ -415,6 +582,7 @@ impl Engine {
         &self,
         did: &str,
         method: &'static str,
+        source: &'static str,
         address: String,
         result: &Result<()>,
         success: &'static str,
@@ -430,6 +598,7 @@ impl Engine {
         records.push_back(CommandRecord {
             at: SystemTime::now(),
             method,
+            source,
             address,
             outcome: if result.is_ok() { success } else { "failed" },
             error: result.as_ref().err().map(ToString::to_string),
@@ -465,6 +634,7 @@ impl Engine {
             hello: false,
             authenticated_reply: false,
             error: None,
+            failure_kind: None,
         };
         let result = (|| {
             let token = self.store.token(&device.did)?;
@@ -474,9 +644,25 @@ impl Engine {
             probe.hello = true;
             let result = client.call_with_attempts("miIO.info", json!([]), 1);
             probe.authenticated_reply = client.diagnostics().last_authenticated_reply.is_some();
+            if let Ok(ref info) = result
+                && let Some(fw) = info["fw_ver"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                self.probes
+                    .lock()
+                    .unwrap()
+                    .entry(device.did.clone())
+                    .or_default()
+                    .firmware = Some(fw.to_owned());
+            }
             result.map(|_| ())
         })();
-        probe.error = result.err().map(|error| error.to_string());
+        if let Err(ref error) = result {
+            probe.failure_kind = probe_failure_kind(error);
+            probe.error = Some(error.to_string());
+        }
         probe
     }
 
@@ -528,9 +714,30 @@ impl Engine {
                 }
             };
             let profile = Profile::for_model(&device.model);
+            let read_method: &'static str = if profile.is_some() {
+                "legacyMiio"
+            } else {
+                "get_properties"
+            };
             let mut errors = BTreeMap::new();
+            let mut reading_codes = BTreeMap::new();
+            let mut validation_failures = BTreeMap::new();
             let values = if let Some(profile) = profile {
-                profile.read(&mut client, &spec)?
+                let raw_values = profile.read(&mut client, &spec)?;
+                let mut validated = BTreeMap::new();
+                for (key, value) in raw_values {
+                    if let Some(prop) = spec.properties.iter().find(|p| p.key() == key)
+                        && let Err(reason) = prop.validate_reading(&value)
+                    {
+                        validation_failures.insert(key.clone(), reason);
+                        errors.insert(
+                            key.clone(),
+                            reason.message(&prop.format, json_value_type(&value)),
+                        );
+                    }
+                    validated.insert(key, value);
+                }
+                validated
             } else {
                 let props: Vec<_> = spec
                     .properties
@@ -552,37 +759,101 @@ impl Engine {
                 }
                 for item in response.items {
                     let key = format!("{}.{}", item["siid"], item["piid"]);
+                    if let Some(code) = item["code"].as_i64() {
+                        reading_codes.insert(key.clone(), code);
+                    }
                     if item["code"].as_i64() == Some(0) && item.get("value").is_some() {
-                        values.insert(key.clone(), item["value"].clone());
-                        errors.remove(&key);
+                        let val = item["value"].clone();
+                        let mut valid = true;
+                        if let Some(prop) = spec.properties.iter().find(|p| p.key() == key)
+                            && let Err(reason) = prop.validate_reading(&val)
+                        {
+                            validation_failures.insert(key.clone(), reason);
+                            errors.insert(
+                                key.clone(),
+                                reason.message(&prop.format, json_value_type(&val)),
+                            );
+                            valid = false;
+                        }
+                        values.insert(key.clone(), val);
+                        if valid {
+                            errors.remove(&key);
+                        }
                     } else if !values.contains_key(&key) {
                         errors.insert(key, format!("设备返回 {}", item["code"]));
                     }
                 }
                 values
             };
+            {
+                let mut probes = self.probes.lock().unwrap();
+                let entry = probes.entry(did.into()).or_default();
+                entry.read_method = Some(read_method);
+                entry.reading_codes = reading_codes.clone();
+                entry.validation_failures = validation_failures.clone();
+            }
             if values.is_empty() {
+                if let Some(current) = self.states.write().unwrap().get_mut(did) {
+                    current.errors = errors;
+                }
                 return Err(Error::Response("设备没有返回可用属性".into()));
             }
             let revision = self.state(did).map_or(1, |s| s.revision + 1);
-            Ok(DeviceState {
-                device,
-                spec,
-                values,
-                errors,
-                online: true,
-                error: None,
-                revision,
-            })
+            Ok((
+                DeviceState {
+                    device,
+                    spec,
+                    values,
+                    errors,
+                    online: true,
+                    error: None,
+                    revision,
+                },
+                read_method,
+                reading_codes,
+                validation_failures,
+            ))
         })();
-        self.probes
-            .lock()
-            .unwrap()
-            .entry(did.into())
-            .or_default()
-            .lan = Some(client.diagnostics());
+        match &result {
+            Ok(_) => client.note_read_outcome(None),
+            Err(Error::PropertyReadBackoff) => {}
+            Err(error) => client.note_read_outcome(Some(error)),
+        }
+        let client_diag = client.diagnostics();
+        let backing_off_reads = client.is_backing_off_property_reads();
+        {
+            let mut probes = self.probes.lock().unwrap();
+            let entry = probes.entry(did.into()).or_default();
+            if let Some(fw) = client_diag.firmware.clone() {
+                entry.firmware = Some(fw);
+            }
+            entry.lan = Some(client_diag);
+            match &result {
+                Ok((_, read_method, codes, validations)) => {
+                    entry.read_method = Some(*read_method);
+                    entry.reading_codes = codes.clone();
+                    entry.validation_failures = validations.clone();
+                    entry.probe_failure = None;
+                    entry.token_rejected = false;
+                }
+                Err(Error::PropertyReadBackoff) => {}
+                Err(Error::NoEncryptedReply) if backing_off_reads => {
+                    entry.probe_failure = None;
+                    entry.token_rejected = false;
+                }
+                Err(error) => {
+                    entry.probe_failure = probe_failure_kind(error);
+                    if matches!(
+                        error,
+                        Error::Checksum | Error::NoEncryptedReply | Error::InvalidToken
+                    ) {
+                        entry.token_rejected = true;
+                    }
+                }
+            }
+        }
         match result {
-            Ok(mut state) => {
+            Ok((mut state, _, _, _)) => {
                 let mut states = self.states.write().unwrap();
                 let current = states
                     .get_mut(did)
@@ -594,6 +865,18 @@ impl Engine {
                 state.revision = current.revision + 1;
                 *current = state.clone();
                 Ok(state)
+            }
+            Err(Error::PropertyReadBackoff) => self.state(did).ok_or(Error::PropertyReadBackoff),
+            Err(error @ Error::NoEncryptedReply) if backing_off_reads => {
+                // Device answered hello and recently authenticated miIO.info, then silently dropped get_properties
+                // (e.g. isa.camera.hlzoom). Keep it reachable while backing off property reads so polling does not loop.
+                if let Some(current) = self.states.write().unwrap().get_mut(did) {
+                    current.online = true;
+                    current.error = Some(error.to_string());
+                    current.revision += 1;
+                    return Ok(current.clone());
+                }
+                Err(error)
             }
             Err(error) => {
                 self.mark_unavailable(did, &error);
@@ -627,7 +910,7 @@ impl Engine {
         let mut client = client.as_ref().map(|c| c.lock().unwrap());
         if let Some(client) = client.as_mut() {
             let result = send_property(client, &state.device, property, &value);
-            self.record_command(did, "property", key.into(), &result, "accepted");
+            self.record_command(did, "property", "mac", key.into(), &result, "accepted");
             result?;
         }
         if let Some(state) = self.states.write().unwrap().get_mut(did) {
@@ -721,7 +1004,7 @@ impl Engine {
             } else {
                 "accepted"
             };
-            self.record_command(did, "property", key, &result, success);
+            self.record_command(did, "property", "appleHome", key, &result, success);
             result
         });
         if !readings.is_empty() {
@@ -794,14 +1077,28 @@ impl Engine {
             }
         };
         if state.spec.kind != "vacuum" {
-            self.record_command(did, "action", format!("{siid}.{aiid}"), &result, "accepted");
+            self.record_command(
+                did,
+                "action",
+                "mac",
+                format!("{siid}.{aiid}"),
+                &result,
+                "accepted",
+            );
             return result;
         }
         if let Err(error) = result {
             // An action with an ambiguous reply is never sent again.
             let _ = self.refresh(did);
             let result = Err(error);
-            self.record_command(did, "action", format!("{siid}.{aiid}"), &result, "accepted");
+            self.record_command(
+                did,
+                "action",
+                "mac",
+                format!("{siid}.{aiid}"),
+                &result,
+                "accepted",
+            );
             return result;
         }
         let status = crate::vacuum::status_property(&state.spec);
@@ -828,6 +1125,7 @@ impl Engine {
                 self.record_command(
                     did,
                     "action",
+                    "mac",
                     format!("{siid}.{aiid}"),
                     &Ok(()),
                     "confirmed",
@@ -836,7 +1134,14 @@ impl Engine {
             }
         }
         let result = Err(Error::Response("设备已接受动作，但尚未确认状态变化".into()));
-        self.record_command(did, "action", format!("{siid}.{aiid}"), &result, "accepted");
+        self.record_command(
+            did,
+            "action",
+            "mac",
+            format!("{siid}.{aiid}"),
+            &result,
+            "accepted",
+        );
         result
     }
 
@@ -909,7 +1214,14 @@ impl Engine {
                 "养生壶已接受指令，但尚未确认菜单状态".into(),
             ))
         })();
-        self.record_command(did, "action", format!("2.{action}"), &result, "confirmed");
+        self.record_command(
+            did,
+            "action",
+            "appleHome",
+            format!("2.{action}"),
+            &result,
+            "confirmed",
+        );
         result
     }
 
@@ -979,6 +1291,13 @@ impl Engine {
             }
         })?;
         let changed_ids: BTreeSet<_> = changed.iter().map(|d| d.did.clone()).collect();
+        *self.rediscovery.lock().unwrap() = Some(DiscoveryDiagnostics {
+            outcome: "completed",
+            responding_count: Some(devices.len()),
+            matched_dids: Some(seen.clone()),
+            changed_dids: changed_ids.clone(),
+            failure_kind: None,
+        });
         for device in changed {
             self.clients.lock().unwrap().remove(&device.did);
             if let Some(state) = self.states.write().unwrap().get_mut(&device.did) {
@@ -991,6 +1310,11 @@ impl Engine {
             .filter(|did| changed_ids.contains(did) || states.get(did).is_some_and(|s| !s.online))
             .collect::<Vec<_>>();
         drop(states);
+        for did in &retry {
+            if let Some(client) = self.clients.lock().unwrap().get(did).cloned() {
+                client.lock().unwrap().reset_read_backoff();
+            }
+        }
         self.probe_requests.lock().unwrap().extend(retry);
         Ok(())
     }
@@ -1082,11 +1406,18 @@ impl Engine {
                         && !engine.store.config().devices.is_empty()
                     {
                         let engine = engine.clone();
-                        discovery = Some(std::thread::spawn(move || {
-                            if let Ok(found) = crate::discovery::discover(Duration::from_secs(2)) {
-                                let _ = engine.update_discovered_hosts(&found);
-                            }
-                        }));
+                        discovery = Some(std::thread::spawn(
+                            move || match crate::discovery::discover(Duration::from_secs(2)) {
+                                Ok(found) => {
+                                    let _ = engine.update_discovered_hosts(&found);
+                                }
+                                Err(error) => {
+                                    engine.record_discovery_failure(
+                                        probe_failure_kind(&error).unwrap_or("ioError"),
+                                    );
+                                }
+                            },
+                        ));
                         discovery_due = Instant::now() + Duration::from_secs(300);
                     }
                     let devices = engine.store.config().devices;
@@ -1166,6 +1497,7 @@ fn read_property(
             properties: vec![property.clone()],
             actions: Vec::new(),
             compatibility: Vec::new(),
+            ..Default::default()
         };
         return Ok(profile.read(client, &spec)?.remove(&property.key()));
     }
@@ -1189,5 +1521,41 @@ pub fn numeric(value: f64, format: &str) -> Value {
         json!(value.round() as i64)
     } else {
         Value::Null
+    }
+}
+
+fn json_value_type(value: &Value) -> &'static str {
+    match value {
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Null => "null",
+    }
+}
+
+pub(crate) fn probe_failure_kind(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::Timeout => Some("timeout"),
+        Error::NoEncryptedReply => Some("helloWithoutEncryptedReply"),
+        Error::Checksum => Some("checksumMismatch"),
+        Error::InvalidToken => Some("invalidToken"),
+        Error::Io(io) => {
+            let msg = io.to_string().to_ascii_lowercase();
+            if msg.contains("unreachable")
+                || msg.contains("no route")
+                || msg.contains("host is down")
+            {
+                Some("hostUnreachable")
+            } else if msg.contains("permission") || msg.contains("denied") {
+                Some("permissionDenied")
+            } else {
+                Some("networkError")
+            }
+        }
+        Error::Device { .. } => Some("deviceError"),
+        Error::Response(_) => Some("badResponse"),
+        _ => None,
     }
 }

@@ -50,6 +50,11 @@ pub(super) fn read(
         Transform::FanAuto { auto, .. } | Transform::PurifierMode { auto, .. } => {
             json!(u8::from(equivalent(value, auto)))
         }
+        Transform::RotationDirection => json!(if as_bool(value).map_err(|_| -70402)? {
+            1
+        } else {
+            0
+        }),
         Transform::Toggle { on, .. } => json!(equivalent(value, on)),
         Transform::Mode {
             selected, state, ..
@@ -188,6 +193,11 @@ pub(super) fn writes(
             Some(0) => vec![],
             _ => return Err(-70410),
         },
+        Transform::RotationDirection => match value.as_i64() {
+            Some(0) => vec![set(json!(false))],
+            Some(1) => vec![set(json!(true))],
+            _ => return Err(-70410),
+        },
         Transform::Toggle { off, on } => vec![set(if as_bool(value)? {
             on.clone()
         } else {
@@ -288,10 +298,38 @@ pub(super) fn child_lock(b: &mut Builder<'_>, service: usize) {
     }
 }
 pub(super) fn fan(b: &mut Builder<'_>, s: usize, state: &DeviceState, power: &Property) {
+    add_fan_characteristics(b, s, state, power, power.siid, true, "primary");
+    child_lock(b, s);
+}
+
+fn service_property<'a>(state: &'a DeviceState, siid: u32, name: &str) -> Option<&'a Property> {
+    state
+        .spec
+        .properties
+        .iter()
+        .find(|p| p.siid == siid && p.name == name)
+}
+
+fn add_fan_characteristics(
+    b: &mut Builder<'_>,
+    s: usize,
+    state: &DeviceState,
+    power: &Property,
+    siid: u32,
+    allow_cross_service: bool,
+    key_prefix: &str,
+) {
     let props = &state.spec.properties;
     let levels = props
         .iter()
-        .filter(|p| p.service == state.spec.kind && p.name == "fan-level")
+        .filter(|p| {
+            p.name == "fan-level"
+                && (if allow_cross_service {
+                    p.service == state.spec.kind
+                } else {
+                    p.siid == siid && p.service == "fan"
+                })
+        })
         .find_map(|p| {
             gears(p)
                 .filter(|(_, auto)| auto.is_none())
@@ -307,13 +345,14 @@ pub(super) fn fan(b: &mut Builder<'_>, s: usize, state: &DeviceState, power: &Pr
                 && p.range.is_some_and(|[lo, hi, step]| {
                     (lo == 0. || lo == 1.) && hi == 100. && step == 1.
                 })
+                && (allow_cross_service || p.siid == siid)
         })
         .collect();
-    speeds.sort_by_key(|p| p.service != state.spec.kind);
+    speeds.sort_by_key(|p| (p.siid != siid, p.service != state.spec.kind));
     if let Some(speed) = speeds.first() {
         b.characteristic(
             s,
-            "primary:speed",
+            &format!("{key_prefix}:speed"),
             "29",
             "float",
             Some(speed),
@@ -328,7 +367,7 @@ pub(super) fn fan(b: &mut Builder<'_>, s: usize, state: &DeviceState, power: &Pr
         let step = 100. / levels.len() as f64;
         b.characteristic(
             s,
-            "primary:speed",
+            &format!("{key_prefix}:speed"),
             "29",
             "float",
             Some(p),
@@ -341,12 +380,17 @@ pub(super) fn fan(b: &mut Builder<'_>, s: usize, state: &DeviceState, power: &Pr
             Some([0., 100., step]),
         );
     }
-    if let Some(swing) = props.iter().find(|p| {
-        p.service == "fan" && p.name == "horizontal-swing" && p.format == "bool" && p.writable
-    }) {
+    let swing = service_property(state, siid, "horizontal-swing").or_else(|| {
+        allow_cross_service.then(|| {
+            props
+                .iter()
+                .find(|p| p.service == "fan" && p.name == "horizontal-swing")
+        })?
+    });
+    if let Some(swing) = swing.filter(|p| p.format == "bool" && p.writable) {
         b.characteristic(
             s,
-            "primary:swing",
+            &format!("{key_prefix}:swing"),
             "B6",
             "uint8",
             Some(swing),
@@ -355,15 +399,20 @@ pub(super) fn fan(b: &mut Builder<'_>, s: usize, state: &DeviceState, power: &Pr
             Some([0., 1., 1.]),
         );
     }
-    if let Some(mode) = props
-        .iter()
-        .find(|p| p.service == "fan" && p.name == "mode" && p.readable && p.writable)
+    let mode = service_property(state, siid, "mode").or_else(|| {
+        allow_cross_service.then(|| {
+            props
+                .iter()
+                .find(|p| p.service == "fan" && p.name == "mode")
+        })?
+    });
+    if let Some(mode) = mode.filter(|p| p.readable && p.writable)
         && let Some(auto) = option(mode, &["auto", "automatic", "smart", "smartwind"])
         && let Some(manual) = mode.choices.iter().find(|c| c.value != auto)
     {
         b.characteristic(
             s,
-            "primary:target",
+            &format!("{key_prefix}:target"),
             "BF",
             "uint8",
             Some(mode),
@@ -377,13 +426,150 @@ pub(super) fn fan(b: &mut Builder<'_>, s: usize, state: &DeviceState, power: &Pr
         b.consumed.remove(&mode.key());
         b.consumed.insert(format!("{}={auto}", mode.key()));
     }
-    child_lock(b, s);
+    if let Some(reverse) = service_property(state, siid, "wind-reverse")
+        .filter(|p| p.format == "bool" && p.readable && p.writable && !p.vendor_defined)
+    {
+        b.characteristic(
+            s,
+            &format!("{key_prefix}:direction"),
+            "28",
+            "int",
+            Some(reverse),
+            Transform::RotationDirection,
+            true,
+            Some([0., 1., 1.]),
+        );
+    }
 }
+
+pub(super) fn add_light_characteristics(
+    b: &mut Builder<'_>,
+    s: usize,
+    state: &DeviceState,
+    power: &Property,
+    fallback_to_first_light: bool,
+    key_prefix: &str,
+) {
+    let props = &state.spec.properties;
+    let brightness = service_property(state, power.siid, "brightness").or_else(|| {
+        fallback_to_first_light.then(|| {
+            props
+                .iter()
+                .find(|p| p.service == "light" && p.name == "brightness")
+        })?
+    });
+    if let Some(p) = brightness.filter(|p| p.writable && p.choices.is_empty() && p.range.is_some())
+    {
+        b.brightness(s, &format!("{key_prefix}:brightness"), p, power);
+    }
+    let color_temp = service_property(state, power.siid, "color-temperature").or_else(|| {
+        fallback_to_first_light.then(|| {
+            props
+                .iter()
+                .find(|p| p.service == "light" && p.name == "color-temperature")
+        })?
+    });
+    if let Some(p) = color_temp.filter(|p| p.writable && p.choices.is_empty())
+        && let Some([min, max, _]) = p.range.filter(|r| r[0] > 0. && r[1] >= r[0])
+    {
+        b.characteristic(
+            s,
+            &format!("{key_prefix}:ct"),
+            "CE",
+            "uint32",
+            Some(p),
+            Transform::Mired,
+            true,
+            Some([(1_000_000. / max).round(), (1_000_000. / min).round(), 1.]),
+        );
+    }
+}
+
+/// Composite devices such as ceiling fan-lights (`category == "light"` with a secondary `fan` service)
+/// or dual-zone dimmable lamps get native Home services for their secondary parts instead of flat switches.
+pub(super) fn add_secondary_native_services(b: &mut Builder<'_>, state: &DeviceState) {
+    let props = &state.spec.properties;
+    if state.spec.kind != "fan" {
+        for on in props.iter().filter(|p| {
+            p.service == "fan"
+                && p.name == "on"
+                && p.format == "bool"
+                && p.readable
+                && p.writable
+                && !p.vendor_defined
+        }) {
+            if b.consumed.contains(&on.key()) {
+                continue;
+            }
+            let key = format!("fan:{}", on.key());
+            let Some(s) = b.service(&key, "B7", on.label()) else {
+                continue;
+            };
+            if b.services.len() == 2 {
+                b.primary(s);
+            }
+            b.characteristic(
+                s,
+                &format!("{key}:power"),
+                "B0",
+                "uint8",
+                Some(on),
+                Transform::Active,
+                true,
+                Some([0., 1., 1.]),
+            );
+            add_fan_characteristics(b, s, state, on, on.siid, false, &key);
+        }
+    }
+    if state.spec.kind == "light" {
+        for on in props.iter().filter(|p| {
+            ["light", "night-light", "ambient-light"].contains(&p.service.as_str())
+                && p.name == "on"
+                && p.format == "bool"
+                && p.readable
+                && p.writable
+                && !p.vendor_defined
+        }) {
+            if b.consumed.contains(&on.key()) {
+                continue;
+            }
+            let has_dimming = service_property(state, on.siid, "brightness")
+                .is_some_and(|p| p.writable && p.choices.is_empty() && p.range.is_some());
+            let has_ct = service_property(state, on.siid, "color-temperature").is_some_and(|p| {
+                p.writable
+                    && p.choices.is_empty()
+                    && p.range.is_some_and(|r| r[0] > 0. && r[1] >= r[0])
+            });
+            if !has_dimming && !has_ct {
+                continue;
+            }
+            let key = format!("light:{}", on.key());
+            let Some(s) = b.service(&key, "43", on.label()) else {
+                continue;
+            };
+            if b.services.len() == 2 {
+                b.primary(s);
+            }
+            b.characteristic(
+                s,
+                &format!("{key}:power"),
+                "25",
+                "bool",
+                Some(on),
+                Transform::Direct,
+                true,
+                None,
+            );
+            add_light_characteristics(b, s, state, on, false, &key);
+        }
+    }
+}
+
 pub(super) fn purifier(b: &mut Builder<'_>, s: usize, state: &DeviceState, power: &Property) {
     let props = &state.spec.properties;
     let mode = props
         .iter()
-        .find(|p| p.service == "air-purifier" && p.name == "mode" && p.readable && p.writable);
+        .find(|p| p.service == state.spec.kind && p.name == "mode" && p.readable && p.writable);
     b.characteristic(
         s,
         "primary:current",
@@ -400,8 +586,8 @@ pub(super) fn purifier(b: &mut Builder<'_>, s: usize, state: &DeviceState, power
         Some([0., 2., 1.]),
     );
     if let Some(mode) = mode
-        && let Some(auto) = option(mode, &["auto", "automatic"])
-        && let Some(manual) = option(mode, &["favorite"]).or_else(|| {
+        && let Some(auto) = option(mode, &["auto", "automatic", "smart", "smartwind"])
+        && let Some(manual) = option(mode, &["favorite", "favourite", "manual"]).or_else(|| {
             mode.choices
                 .iter()
                 .find(|c| c.value != auto)
@@ -435,7 +621,8 @@ pub(super) fn purifier(b: &mut Builder<'_>, s: usize, state: &DeviceState, power
         p.readable
             && p.writable
             && (["favorite-level", "favorite-fan-level"].contains(&p.name.as_str())
-                || p.service == "air-purifier-favorite" && p.name == "fan-level")
+                || ["air-purifier-favorite", "air-fresh-favorite"].contains(&p.service.as_str())
+                    && p.name == "fan-level")
     }) {
         let levels = if (2..=20).contains(&p.choices.len())
             && p.choices.windows(2).all(|w| {
@@ -460,7 +647,7 @@ pub(super) fn purifier(b: &mut Builder<'_>, s: usize, state: &DeviceState, power
             continue;
         };
         let step = 100. / levels.len() as f64;
-        let mode = mode.and_then(|m| option(m, &["favorite"]).map(|v| (m.key(), v)));
+        let mode = mode.and_then(|m| option(m, &["favorite", "favourite"]).map(|v| (m.key(), v)));
         b.characteristic(
             s,
             "primary:speed",
@@ -541,6 +728,10 @@ fn daily(service: &str, name: &str) -> bool {
         "switch-sensor",
         "occupancy-sensor",
         "speaker",
+        "microphone",
+        "intelligent-speaker",
+        "play-control",
+        "clock",
         "camera-control",
     ]
     .contains(&service)
@@ -554,6 +745,7 @@ fn daily(service: &str, name: &str) -> bool {
             "effect",
             "linkage",
             "power-on-state",
+            "flex-switch",
             "screen",
             "volume",
             "language",
@@ -686,14 +878,19 @@ pub(super) fn extras(b: &mut Builder<'_>, state: &DeviceState, reviewed: bool) {
         .filter(|p| p.writable && (reviewed || !p.vendor_defined && daily(&p.service, &p.name)))
         .enumerate()
         .map(|(i, p)| {
-            let rank = if p.service == state.spec.kind && p.name == "mode" {
-                1
-            } else if p.name.contains("swing") {
+            let rank = if (p.service == state.spec.kind
+                || (state.spec.kind == "outlet" && p.service == "switch"))
+                && p.name == "on"
+            {
+                0
+            } else if p.service == state.spec.kind && p.name == "mode" {
                 2
-            } else if p.service == state.spec.kind {
+            } else if p.name.contains("swing") {
                 3
-            } else {
+            } else if p.service == state.spec.kind {
                 4
+            } else {
+                5
             };
             (if reviewed { 0 } else { rank }, i, Control::Property(p))
         })
@@ -701,7 +898,11 @@ pub(super) fn extras(b: &mut Builder<'_>, state: &DeviceState, reviewed: bool) {
     for (i, a) in state.spec.actions.iter().enumerate().filter(|(_, a)| {
         a.inputs.is_empty() && (reviewed || !a.vendor_defined && daily(&a.service, &a.name))
     }) {
-        candidates.push((0, state.spec.properties.len() + i, Control::Action(a)));
+        candidates.push((
+            if reviewed { 0 } else { 1 },
+            state.spec.properties.len() + i,
+            Control::Action(a),
+        ));
     }
     candidates.sort_by_key(|(rank, i, _)| (*rank, *i));
     let mut budget = if reviewed { usize::MAX } else { 10 };
