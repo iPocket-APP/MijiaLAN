@@ -704,6 +704,25 @@ struct DeviceImportCard: View {
                     ProgressView().controlSize(.small)
                     Text(L10n.tr("正在导入设备信息…", "Importing device information…"))
                     cancelButton
+                case .selectingHome(let homes, let totalDevices):
+                    Text(L10n.tr("检测到多个米家家庭", "Multiple Homes Found")).font(.headline)
+                    Text(L10n.tr("请选择当前局域网所在的家庭，避免导入异地设备。", "Choose the household on this LAN to avoid importing remote devices."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    VStack(spacing: 8) {
+                        ForEach(homes) { home in
+                            Button(L10n.tr("\(home.name)（\(home.deviceCount) 台）", "\(home.name) (\(home.deviceCount) devices)")) {
+                                model.confirmImportHome(homeID: home.id)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .frame(maxWidth: .infinity)
+                        }
+                        Button(L10n.tr("导入全部家庭（共 \(totalDevices) 台）", "Import all homes (\(totalDevices) devices)")) {
+                            model.confirmImportHome(homeID: nil)
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                    }
+                    cancelButton
                 case .needsScan:
                     Label(L10n.tr("米家登录已过期", "Xiaomi Home Login Expired"), systemImage: "exclamationmark.circle").foregroundStyle(.orange)
                     importButton(L10n.tr("重新扫码", "Scan Again"))
@@ -725,7 +744,7 @@ struct DeviceImportCard: View {
     private var canChooseRegion: Bool {
         switch model.importState {
         case .idle, .completed, .needsScan, .failed: true
-        case .loadingQR, .waitingForScan, .fetching: false
+        case .loadingQR, .waitingForScan, .fetching, .selectingHome: false
         }
     }
 

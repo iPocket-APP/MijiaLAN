@@ -298,6 +298,7 @@ extension DiagnosticReport {
         enum Kind: Equatable, Sendable {
             case tokenRejected(count: Int, models: [String])
             case networkIsolation(differentSubnetCount: Int, utunActive: Bool)
+            case lanDiscoveryBlocked(discoveryFailed: Bool, hasOnlineDevices: Bool)
             case protocolAdaptationNeeded(models: [String])
         }
 
@@ -307,6 +308,7 @@ extension DiagnosticReport {
             switch kind {
             case .tokenRejected: "tokenRejected"
             case .networkIsolation: "networkIsolation"
+            case .lanDiscoveryBlocked: "lanDiscoveryBlocked"
             case .protocolAdaptationNeeded: "protocolAdaptationNeeded"
             }
         }
@@ -315,13 +317,14 @@ extension DiagnosticReport {
             switch kind {
             case .tokenRejected: "key.slash.fill"
             case .networkIsolation: "network.badge.shield.half.filled"
+            case .lanDiscoveryBlocked: "dot.radiowaves.left.and.right"
             case .protocolAdaptationNeeded: "wrench.and.screwdriver.fill"
             }
         }
 
         var isSelfServiceActionable: Bool {
             switch kind {
-            case .tokenRejected, .networkIsolation: true
+            case .tokenRejected, .networkIsolation, .lanDiscoveryBlocked: true
             case .protocolAdaptationNeeded: false
             }
         }
@@ -334,6 +337,10 @@ extension DiagnosticReport {
                 utun
                     ? L10n.tr("检测到跨网段或 VPN 代理隧道", "Subnet mismatch or active VPN tunnel")
                     : L10n.tr("部分离线设备与本机不在同一网段", "Offline devices on a different subnet")
+            case .lanDiscoveryBlocked(let failed, _):
+                failed
+                    ? L10n.tr("局域网广播发现失败", "LAN broadcast discovery failed")
+                    : L10n.tr("局域网广播发现无响应", "LAN broadcast discovery received no replies")
             case .protocolAdaptationNeeded(let models):
                 L10n.tr("检测到 \(models.count) 款在线型号存在协议读数异常", "\(models.count) online model(s) reported protocol errors")
             }
@@ -356,6 +363,17 @@ extension DiagnosticReport {
                     return L10n.tr("本机开启了 VPN/代理隧道（utun），部分代理规则会拦截局域网 UDP 54321 通信。",
                                    "A VPN/proxy tunnel (utun) is active and may intercept local UDP 54321 traffic to offline devices.")
                 }
+            case .lanDiscoveryBlocked(let failed, let hasOnline):
+                if failed {
+                    return L10n.tr("无法发送局域网广播，请检查系统「本地网络」权限/防火墙和 Wi-Fi 连接后重新扫描。",
+                                   "Failed to broadcast on the LAN. Check Local Network / firewall permission and Wi-Fi connection, then rescan.")
+                } else if hasOnline {
+                    return L10n.tr("部分设备可单播直连，但局域网广播未收到响应。请检查系统「本地网络」权限、防火墙及路由器 AP/访客隔离。",
+                                   "Some devices respond directly, yet LAN broadcast discovery received no replies. Check Local Network permission, firewall, and router AP isolation.")
+                } else {
+                    return L10n.tr("局域网广播未收到任何响应，请检查「本地网络」权限、防火墙设置及路由器 AP/访客隔离。",
+                                   "No devices replied to LAN broadcast discovery. Check Local Network permission, firewall rules, and router AP isolation.")
+                }
             case .protocolAdaptationNeeded(let models):
                 let list = models.prefix(3).joined(separator: ", ")
                 return L10n.tr("型号 \(list) 在线但返回了固件属性错误，建议发送下方匿名诊断供后续版本适配。",
@@ -367,7 +385,8 @@ extension DiagnosticReport {
     @MainActor
     static func localEnvironmentHints(
         model: AppModel,
-        interfaces: [LocalIPv4Interface]? = nil
+        interfaces: [LocalIPv4Interface]? = nil,
+        discovery: AppModel.RediscoveryEvidence? = nil
     ) -> [LocalEnvironmentHint] {
         let snapshots = Array(model.devices.snapshots.values)
         guard !snapshots.isEmpty || !model.config.devices.isEmpty else { return [] }
@@ -381,7 +400,7 @@ extension DiagnosticReport {
             hints.append(LocalEnvironmentHint(kind: .tokenRejected(count: rejectedSnapshots.count, models: models)))
         }
 
-        // 2. Network / subnet / VPN isolation when at least one non-tokenRejected device is offline.
+        // 2. Network / subnet / VPN isolation and LAN broadcast discovery block when at least one non-tokenRejected device is offline.
         let nonTokenOffline = snapshots.filter { !$0.isOnline && $0.health.state != .tokenRejected }
         if !nonTokenOffline.isEmpty {
             let resolvedInterfaces = interfaces ?? (model.usesPreviewDevices ? [] : activeIPv4Interfaces())
@@ -390,6 +409,15 @@ extension DiagnosticReport {
                 if net.differentSubnetCount > 0 || net.utunActive {
                     hints.append(LocalEnvironmentHint(
                         kind: .networkIsolation(differentSubnetCount: net.differentSubnetCount, utunActive: net.utunActive)
+                    ))
+                }
+            }
+            if let disc = discovery ?? (model.usesPreviewDevices ? nil : model.rediscoveryEvidence) {
+                let failed = disc.outcome == "failed"
+                let zeroReplies = disc.outcome == "completed" && disc.respondingDevices == 0
+                if failed || zeroReplies {
+                    hints.append(LocalEnvironmentHint(
+                        kind: .lanDiscoveryBlocked(discoveryFailed: failed, hasOnlineDevices: snapshots.contains(where: \.isOnline))
                     ))
                 }
             }
@@ -470,7 +498,10 @@ extension DiagnosticReport {
         "deviceOffline",
         "deviceOnDifferentSubnet",
         "vpnOrTunnelInterfaceActive",
+        "vpnTunnelActive",
         "lanBroadcastZeroResponses",
+        "lanDiscoveryBlocked",
+        "importedOfflineInCloud",
         "noConfiguredDevices",
     ]
 

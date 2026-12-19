@@ -231,7 +231,7 @@ struct ControlCenterFeedback: View {
                                     }
                                     .controlSize(.mini)
                                 }
-                            case .networkIsolation:
+                            case .networkIsolation, .lanDiscoveryBlocked:
                                 Button(L10n.tr("重新扫描", "Rescan")) {
                                     model.rediscoverNow()
                                 }

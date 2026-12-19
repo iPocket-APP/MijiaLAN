@@ -2,7 +2,7 @@ import Foundation
 
 public struct LANFailureEvidence: Equatable, Encodable, Sendable {
     public enum Kind: String, Encodable, Sendable {
-        case timeout, hostUnreachable, unexpectedDevice, helloWithoutEncryptedReply, checksumMismatch
+        case timeout, hostUnreachable, portRefused, permissionDenied, unexpectedDevice, helloWithoutEncryptedReply, checksumMismatch
         case invalidToken, malformedPacket, badResponse, socket, unsupportedLegacyOperation, propertyReadBackoff, deviceError, other
     }
     public let kind: Kind
@@ -18,6 +18,8 @@ public struct LANFailureEvidence: Equatable, Encodable, Sendable {
         kind = switch miio {
         case .timeout: .timeout
         case .hostUnreachable: .hostUnreachable
+        case .portRefused: .portRefused
+        case .permissionDenied: .permissionDenied
         case .unexpectedDevice: .unexpectedDevice
         case .propertyReadBackoff: .propertyReadBackoff
         case .noEncryptedReply: .helloWithoutEncryptedReply

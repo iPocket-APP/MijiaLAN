@@ -125,7 +125,55 @@ struct ConnectionIssue {
             )
             return
         }
-        self.init(health: snapshot?.health)
+        guard let snapshot else {
+            self.init(health: nil)
+            return
+        }
+        if snapshot.health.state == .offline {
+            if let issue = Self.specificOfflineIssue(lastError: snapshot.health.lastError) {
+                self = issue
+                return
+            }
+            if snapshot.health.lastSeen == nil, snapshot.device.cloudOnlineAtImport == false {
+                self.init(
+                    title: L10n.tr("云端离线", "Offline in Cloud"),
+                    message: L10n.tr(
+                        "导入时在米家云端即显示离线（可能已断电或未联网）。通电联网后可重试。",
+                        "This device was already offline in Xiaomi Home when imported (powered off or disconnected). Power it on and retry."
+                    ),
+                    needsAttention: false
+                )
+                return
+            }
+        }
+        self.init(health: snapshot.health)
+    }
+
+    private static func specificOfflineIssue(lastError: String?) -> ConnectionIssue? {
+        guard let error = lastError else { return nil }
+        if error.localizedCaseInsensitiveContains("Operation not permitted")
+            || error.contains("本地网络")
+            || error.localizedCaseInsensitiveContains("Local network access was denied") {
+            return ConnectionIssue(
+                title: L10n.tr("本地网络受限", "Local Network Blocked"),
+                message: L10n.tr(
+                    "请前往「系统设置 → 隐私与安全性 → 本地网络」允许 MijiaLAN，或检查防火墙设置。",
+                    "Allow MijiaLAN in System Settings → Privacy & Security → Local Network, or check your firewall."
+                ),
+                needsAttention: true
+            )
+        }
+        if error.contains("54321") || error.localizedCaseInsensitiveContains("refused LAN port") {
+            return ConnectionIssue(
+                title: L10n.tr("端口拒绝连接", "LAN Port Refused"),
+                message: L10n.tr(
+                    "该 IP 设备在线但未开放局域网控制端口（54321），可能不支持局域网直连或 IP 已变更。",
+                    "A device is online at this IP but refused LAN port 54321. It may not support direct LAN control or the IP changed."
+                ),
+                needsAttention: false
+            )
+        }
+        return nil
     }
 
     init(health: LANDeviceHealth?) {
@@ -135,23 +183,29 @@ struct ConnectionIssue {
             needsAttention = true
             return
         }
-        needsAttention = [.tokenRejected, .unsupported].contains(health.state)
         switch health.state {
         case .tokenRejected:
+            needsAttention = true
             title = L10n.tr("需要重新导入", "Re-import Required")
             message = L10n.tr("设备有回应，但保存的访问凭据无法通过验证。可在设置中重新导入设备。", "The device responds, but its saved credentials could not be verified. Re-import it in Settings.")
         case .unsupported:
+            needsAttention = true
             title = L10n.tr("接口待适配", "Not Supported Yet")
             message = L10n.tr("设备已连接，当前接口还不能通过局域网控制。", "The device is reachable, but this interface cannot be controlled over the LAN yet.")
         case .unknown:
+            needsAttention = false
             title = L10n.tr("检测中", "Checking")
             message = L10n.tr("正在检查设备连接，状态会自动更新。", "Checking the connection. Status will update automatically.")
         default:
-            if health.lastError?.localizedCaseInsensitiveContains("No route to host") == true ||
+            if let issue = Self.specificOfflineIssue(lastError: health.lastError) {
+                self = issue
+            } else if health.lastError?.localizedCaseInsensitiveContains("No route to host") == true ||
                 health.lastError?.contains("这个 IP 上没有设备") == true || health.lastError?.contains("No device at this IP") == true {
+                needsAttention = false
                 title = L10n.tr("无法连接", "Cannot Connect")
                 message = L10n.tr("当前网络无法到达这台设备。请检查设备供电、Wi-Fi 和路由器连接。", "This device cannot be reached from the current network. Check its power, Wi-Fi, and router connection.")
             } else {
+                needsAttention = false
                 title = L10n.tr("无响应", "No Response")
                 message = L10n.tr("设备没有回应，可能已离线或 IP 地址改变。可以重试，或重新扫描局域网。", "The device did not respond. It may be offline or have a new IP address. Retry or scan the LAN again.")
             }

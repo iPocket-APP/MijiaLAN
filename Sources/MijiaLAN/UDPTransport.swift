@@ -44,28 +44,153 @@ public struct UDPMiioTransport: MiioTransport {
         }
     }
 
+    struct BroadcastInterface: Equatable, Sendable {
+        var name: String
+        var interfaceIndex: UInt32
+        var localAddress: String
+        var broadcastAddress: String?
+        var isTunnel: Bool
+        var isVirtual: Bool
+    }
+
+    public static func isRoutableLocalIPv4(_ address: UInt32) -> Bool {
+        if address == 0 { return false }
+        // Exclude 127.0.0.0/8 loopback and 169.254.0.0/16 IPv4 link-local self-assigned addresses.
+        if (address & 0xFF00_0000) == 0x7F00_0000 { return false }
+        if (address & 0xFFFF_0000) == 0xA9FE_0000 { return false }
+        return true
+    }
+
+    public static func isTunnelInterfaceName(_ name: String, flags: Int32 = 0) -> Bool {
+        let lower = name.lowercased()
+        let tunnelPrefixes = ["utun", "ppp", "ipsec", "tun", "tap", "wg", "tailscale"]
+        let tunnelNeedles = [
+            "wintun", "clash", "mihomo", "flclash", "sing-box", "singbox",
+            "wireguard", "openvpn", "zerotier", "nekobox", "nekoray", "v2ray",
+        ]
+        return tunnelPrefixes.contains { lower.hasPrefix($0) }
+            || tunnelNeedles.contains { lower.contains($0) }
+            || lower == "meta"
+            || lower.hasPrefix("meta ")
+            || lower.hasPrefix("meta-")
+            || lower.hasPrefix("meta_")
+            || (flags & IFF_POINTOPOINT) != 0
+    }
+
+    public static func isVirtualInterfaceName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let virtualPrefixes = [
+            "bridge", "vmnet", "vmenet", "vboxnet", "vnic",
+            "docker", "br-", "virbr", "anpi", "awdl", "llw", "feth", "veth",
+        ]
+        let virtualNeedles = ["vethernet", "hyper-v", "vmware", "virtualbox", "wsl"]
+        let isSoftAP = lower.hasPrefix("ap") && lower.count > 2 && lower.dropFirst(2).allSatisfy(\.isNumber)
+        return virtualPrefixes.contains { lower.hasPrefix($0) }
+            || virtualNeedles.contains { lower.contains($0) }
+            || isSoftAP
+    }
+
+    static func activeBroadcastInterfaces() -> [BroadcastInterface] {
+        var result: [BroadcastInterface] = []
+        var list: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&list) == 0, let first = list {
+            defer { freeifaddrs(list) }
+            for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
+                let entry = pointer.pointee
+                let flags = Int32(entry.ifa_flags)
+                guard (flags & IFF_UP) != 0,
+                      (flags & IFF_RUNNING) != 0,
+                      (flags & IFF_LOOPBACK) == 0,
+                      let address = entry.ifa_addr,
+                      address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+                let addrIn = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let ip = UInt32(bigEndian: addrIn.sin_addr.s_addr)
+                guard isRoutableLocalIPv4(ip),
+                      let localAddress = UDPSocket.hostString(address) else { continue }
+                let name = String(cString: entry.ifa_name)
+                let index = if_nametoindex(entry.ifa_name)
+                let broadcastAddress: String?
+                if (flags & IFF_BROADCAST) != 0, let broadcast = entry.ifa_dstaddr {
+                    broadcastAddress = UDPSocket.hostString(broadcast)
+                } else {
+                    broadcastAddress = nil
+                }
+                result.append(BroadcastInterface(
+                    name: name,
+                    interfaceIndex: index,
+                    localAddress: localAddress,
+                    broadcastAddress: broadcastAddress,
+                    isTunnel: isTunnelInterfaceName(name, flags: flags),
+                    isVirtual: isVirtualInterfaceName(name)
+                ))
+            }
+        }
+        return result
+    }
+
+    static func selectBroadcastInterfaces(from candidates: [BroadcastInterface]) -> [BroadcastInterface] {
+        let nonTunnel = candidates.filter { !$0.isTunnel }
+        let physical = nonTunnel.filter { !$0.isVirtual }
+        let chosen = physical.isEmpty ? nonTunnel : physical
+        var seen: Set<String> = []
+        var result: [BroadcastInterface] = []
+        for iface in chosen where seen.insert(iface.localAddress).inserted {
+            result.append(iface)
+        }
+        return result
+    }
+
     public func broadcast(_ packet: Data, port: UInt16, duration: TimeSpan, rounds: Int) async throws -> [MiioDatagram] {
         try await Self.run {
-            let socket = try UDPSocket(broadcast: true)
-            let targets = Self.broadcastAddresses()
+            let selected = Self.selectBroadcastInterfaces(from: Self.activeBroadcastInterfaces())
+            var bindings: [(socket: UDPSocket, targets: [String])] = []
+            for iface in selected {
+                guard let socket = try? UDPSocket(
+                    broadcast: true,
+                    bindHost: iface.localAddress,
+                    boundInterfaceIndex: iface.interfaceIndex
+                ) else { continue }
+                var targets: [String] = []
+                if let broadcast = iface.broadcastAddress, broadcast != "255.255.255.255" {
+                    targets.append(broadcast)
+                }
+                targets.append("255.255.255.255")
+                bindings.append((socket, targets))
+            }
+            if bindings.isEmpty {
+                let fallback = try UDPSocket(broadcast: true)
+                bindings.append((fallback, ["255.255.255.255"]))
+            }
+            let sockets = bindings.map(\.socket)
             let total = duration.timeInterval
             let rounds = max(1, rounds)
             let start = Date()
             var replies: [MiioDatagram] = []
             for round in 0..<rounds {
                 var sentAny = false
-                for target in targets {
-                    // One interface without a route must not stop the others.
-                    if (try? socket.send(packet, to: target, port: port)) != nil { sentAny = true }
+                var sawPermissionDenied = false
+                for binding in bindings {
+                    for target in binding.targets {
+                        // One interface without a route must not stop the others.
+                        do {
+                            try binding.socket.send(packet, to: target, port: port)
+                            sentAny = true
+                        } catch MiioError.permissionDenied {
+                            sawPermissionDenied = true
+                        } catch {}
+                    }
                 }
                 if round == 0 && !sentAny {
+                    if sawPermissionDenied { throw MiioError.permissionDenied }
                     throw MiioError.socket(L10n.tr("无法发送局域网广播（检查「本地网络」权限和 Wi-Fi 连接）", "Could not broadcast on the LAN. Check Local Network access and your Wi-Fi connection."))
                 }
                 let roundEnd = start.addingTimeInterval(total * Double(round + 1) / Double(rounds))
                 while true {
                     let remaining = roundEnd.timeIntervalSinceNow
-                    guard remaining > 0, let datagram = try socket.receive(timeout: remaining) else { break }
-                    replies.append(datagram)
+                    guard remaining > 0 else { break }
+                    let batch = try UDPSocket.receiveReady(from: sockets, timeout: remaining)
+                    if batch.isEmpty && roundEnd.timeIntervalSinceNow <= 0 { break }
+                    replies.append(contentsOf: batch)
                 }
             }
             return replies
@@ -105,12 +230,16 @@ public struct UDPMiioTransport: MiioTransport {
 final class UDPSocket: @unchecked Sendable {
     private let fd: Int32
 
-    init(broadcast: Bool = false, bindHost: String? = nil, bindPort: UInt16 = 0) throws {
+    init(broadcast: Bool = false, bindHost: String? = nil, bindPort: UInt16 = 0, boundInterfaceIndex: UInt32? = nil) throws {
         fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { throw MiioError.socket(Self.errnoText()) }
         if broadcast {
             var on: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, socklen_t(MemoryLayout<Int32>.size))
+        }
+        if let idx = boundInterfaceIndex, idx > 0 {
+            var index = idx
+            _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size))
         }
         if let bindHost {
             var address = try Self.address(bindHost, port: bindPort)
@@ -149,8 +278,10 @@ final class UDPSocket: @unchecked Sendable {
             }
         }
         guard sent == data.count else {
+            if [EPERM, EACCES].contains(errno) { throw MiioError.permissionDenied }
             // An on-link IP whose ARP lookup failed, which is what a powered-off or moved device looks like.
             if [EHOSTUNREACH, EHOSTDOWN].contains(errno) { throw MiioError.hostUnreachable }
+            if [ECONNREFUSED, ECONNRESET].contains(errno) { throw MiioError.portRefused }
             throw MiioError.socket(Self.errnoText())
         }
     }
@@ -170,11 +301,53 @@ final class UDPSocket: @unchecked Sendable {
         let count = withUnsafeMutablePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, capacity, 0, $0, &length) }
         }
-        guard count >= 0 else { throw MiioError.socket(Self.errnoText()) }
+        guard count >= 0 else {
+            if [ECONNREFUSED, ECONNRESET].contains(errno) { throw MiioError.portRefused }
+            throw MiioError.socket(Self.errnoText())
+        }
         let (host, port) = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { (Self.hostString($0), Self.port($0)) }
         }
         return MiioDatagram(host: host ?? "", port: port, data: Data(buffer[0..<count]))
+    }
+
+    /// Waits on all broadcast sockets in parallel and drains every ready datagram without letting a single
+    /// ICMP Port Unreachable (`ECONNREFUSED` / `ECONNRESET`) abort the rest of the discovery round.
+    static func receiveReady(from sockets: [UDPSocket], timeout: TimeInterval) throws -> [MiioDatagram] {
+        guard !sockets.isEmpty else { return [] }
+        var descriptors = sockets.map { pollfd(fd: $0.fd, events: Int16(POLLIN), revents: 0) }
+        let milliseconds = Int32(max(1, min(timeout * 1000, 60_000)))
+        let ready = poll(&descriptors, nfds_t(descriptors.count), milliseconds)
+        if ready == 0 || (ready < 0 && errno == EINTR) { return [] }
+        guard ready > 0 else { throw MiioError.socket(Self.errnoText()) }
+
+        var datagrams: [MiioDatagram] = []
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        let capacity = buffer.count
+        for (idx, descriptor) in descriptors.enumerated() where (descriptor.revents & Int16(POLLIN | POLLERR)) != 0 {
+            let sock = sockets[idx]
+            while true {
+                var address = sockaddr_storage()
+                var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let count = withUnsafeMutablePointer(to: &address) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        recvfrom(sock.fd, &buffer, capacity, MSG_DONTWAIT, $0, &length)
+                    }
+                }
+                if count >= 0 {
+                    let (host, port) = withUnsafePointer(to: &address) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { (Self.hostString($0), Self.port($0)) }
+                    }
+                    datagrams.append(MiioDatagram(host: host ?? "", port: port, data: Data(buffer[0..<count])))
+                    continue
+                }
+                let err = errno
+                if [EAGAIN, EWOULDBLOCK, EINTR].contains(err) { break }
+                if [ECONNREFUSED, ECONNRESET].contains(err) { continue }
+                break
+            }
+        }
+        return datagrams
     }
 
     static func address(_ host: String, port: UInt16) throws -> sockaddr_in {

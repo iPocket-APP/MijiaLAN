@@ -507,7 +507,7 @@ public actor LANMiotAPI: MiCloudAPI {
             record(did, .tokenRejected, error: error)
             return
         }
-        if miio == .hostUnreachable || miio == .unexpectedDevice {
+        if miio == .hostUnreachable || miio == .portRefused || miio == .permissionDenied || miio == .unexpectedDevice {
             record(did, .offline, error: error)
             return
         }

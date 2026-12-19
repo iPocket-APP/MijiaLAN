@@ -118,6 +118,7 @@ enum DiagnosticReport {
         var address: UInt32
         var netmask: UInt32
         var isTunnel: Bool
+        var isVirtual: Bool = false
     }
 
     enum SubnetRelation: String, Equatable, Sendable {
@@ -426,12 +427,15 @@ enum DiagnosticReport {
         )
         let offlineSnapshots = sortedSnapshots.filter { !$0.isOnline }
         let hasOfflineOrMissing = !offlineSnapshots.isEmpty || !sortedMissing.isEmpty
+        let hasNonTokenOffline = offlineSnapshots.contains { $0.health.state != .tokenRejected }
         let codes = uploadFindingCodes(
             rawFindings: rawFindings,
             pairing: pairing,
             paired: paired,
             networkSummary: networkSummary,
+            discovery: discovery,
             hasOfflineOrMissingDevices: hasOfflineOrMissing,
+            hasNonTokenOfflineDevices: hasNonTokenOffline,
             hasAnyConfiguredDevices: !allConfiguredDevices.isEmpty
         )
         let offlineModels = Array(Set(offlineSnapshots.map { sanitizeModelIdentifier($0.device.model) })).sorted()
@@ -479,11 +483,7 @@ enum DiagnosticReport {
     }
 
     nonisolated private static func isRoutableLocalIPv4(_ address: UInt32) -> Bool {
-        if address == 0 { return false }
-        // Exclude 127.0.0.0/8 loopback and 169.254.0.0/16 IPv4 link-local self-assigned addresses.
-        if (address & 0xFF00_0000) == 0x7F00_0000 { return false }
-        if (address & 0xFFFF_0000) == 0xA9FE_0000 { return false }
-        return true
+        UDPMiioTransport.isRoutableLocalIPv4(address)
     }
 
     /// Reads active local IPv4 interface masks in memory to compute zero-privacy subnet relationships.
@@ -519,14 +519,9 @@ enum DiagnosticReport {
             }
 
             let name = String(cString: current.pointee.ifa_name)
-            let lower = name.lowercased()
-            let isTunnel = lower.hasPrefix("utun")
-                || lower.hasPrefix("ppp")
-                || lower.hasPrefix("ipsec")
-                || lower.hasPrefix("tun")
-                || lower.hasPrefix("tap")
-                || (flags & IFF_POINTOPOINT) != 0
-            result.append(LocalIPv4Interface(name: name, address: ip, netmask: mask, isTunnel: isTunnel))
+            let isTunnel = UDPMiioTransport.isTunnelInterfaceName(name, flags: flags)
+            let isVirtual = UDPMiioTransport.isVirtualInterfaceName(name)
+            result.append(LocalIPv4Interface(name: name, address: ip, netmask: mask, isTunnel: isTunnel, isVirtual: isVirtual))
         }
         return result
     }
@@ -535,7 +530,9 @@ enum DiagnosticReport {
         devices: [LocalDevice],
         interfaces: [LocalIPv4Interface]
     ) -> NetworkEnvironmentSummary {
-        let lanInterfaces = interfaces.filter { !$0.isTunnel }
+        let nonTunnel = interfaces.filter { !$0.isTunnel }
+        let physical = nonTunnel.filter { !$0.isVirtual }
+        let lanInterfaces = physical.isEmpty ? nonTunnel : physical
         let utunActive = interfaces.contains { $0.isTunnel }
         var validHosts: [UInt32] = []
         var subnetByDeviceID: [String: SubnetRelation] = [:]
@@ -628,7 +625,9 @@ enum DiagnosticReport {
         pairing: HomeKitBridgeController.PairingDiagnostics?,
         paired: Bool,
         networkSummary: NetworkEnvironmentSummary?,
+        discovery: AppModel.RediscoveryEvidence? = nil,
         hasOfflineOrMissingDevices: Bool,
+        hasNonTokenOfflineDevices: Bool = false,
         hasAnyConfiguredDevices: Bool
     ) -> [String] {
         var codes: [String] = []
@@ -660,6 +659,10 @@ enum DiagnosticReport {
             if networkSummary.utunActive, hasOfflineOrMissingDevices {
                 appendCode("vpnTunnelActive")
             }
+        }
+        if hasNonTokenOfflineDevices, let discovery,
+           discovery.outcome == "failed" || (discovery.outcome == "completed" && discovery.respondingDevices == 0) {
+            appendCode("lanDiscoveryBlocked")
         }
 
         for item in rawFindings {
@@ -1028,9 +1031,12 @@ enum DiagnosticReport {
         }
 
         let hasOfflineOrMissing = sortedSnapshots.contains { !$0.isOnline } || !sortedMissing.isEmpty
+        let hasNonTokenOffline = sortedSnapshots.contains { !$0.isOnline && $0.health.state != .tokenRejected }
         let findingCodes = uploadFindingCodes(
             rawFindings: rawFindings, pairing: pairing, paired: bridge.paired,
-            networkSummary: networkSummary, hasOfflineOrMissingDevices: hasOfflineOrMissing,
+            networkSummary: networkSummary, discovery: discovery,
+            hasOfflineOrMissingDevices: hasOfflineOrMissing,
+            hasNonTokenOfflineDevices: hasNonTokenOffline,
             hasAnyConfiguredDevices: !allConfiguredDevices.isEmpty
         )
         if !findingCodes.isEmpty {
@@ -1318,6 +1324,9 @@ enum DiagnosticReport {
             if s.isUnsupportedBluetoothMesh {
                 found.append(base.merging(["kind": "bluetoothMeshUnsupported",
                                            "specType": s.schema.type]) { $1 })
+            }
+            if !s.isOnline, s.health.lastSeen == nil, s.device.cloudOnlineAtImport == false {
+                found.append(base.merging(["kind": "importedOfflineInCloud"]) { $1 })
             }
             if !s.isOnline, subnetByDeviceID[s.id] == .differentSubnet {
                 found.append(base.merging(["kind": "deviceOnDifferentSubnet"]) { $1 })

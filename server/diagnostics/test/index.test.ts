@@ -684,4 +684,45 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		const followUpFilterJson = (await followUpFilterRes.json()) as { reports: { code: string }[] };
 		expect(followUpFilterJson.reports.map((r) => r.code)).toEqual([followUpReceipt.code]);
 	});
+
+	it("accepts Windows real OS versions and new LAN discovery / skip reason enums", async () => {
+		const payload = validReportPayload({
+			platform: "windows",
+			macOS: "10.0.22631",
+			findings: ["lanDiscoveryBlocked", "importedOfflineInCloud"],
+			lanDiscovery: {
+				outcome: "failed",
+				failureKind: "permissionDenied",
+			},
+			skippedDevices: [
+				{ model: "xiaomi.router.rd08", reason: "unsupportedLanCategory", count: 1 },
+				{ model: "yeelink.light.lamp4", reason: "otherHome", count: 3 },
+			],
+			devices: [
+				{
+					...validReportPayload().devices[0]!,
+					health: "offline",
+					lan: {
+						probeFailure: "portRefused",
+						discoveryMatched: false,
+						subnetRelation: "sameSubnet",
+					},
+					readings: [],
+					homeKitReadFailures: [],
+				},
+			],
+			devicesWithoutSpecs: [],
+		});
+		const res = await postReport(payload, "198.51.100.199");
+		expect(res.status).toBe(201);
+		const receipt = (await res.json()) as { code: string };
+		const detailRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/api/reports/${receipt.code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		expect(detailRes.status).toBe(200);
+		const detail = (await detailRes.json()) as { macos: string; payload: { macOS: string } };
+		expect(detail.macos).toBe("Windows 10.0.22631");
+		expect(detail.payload.macOS).toBe("10.0.22631");
+	});
 });

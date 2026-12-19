@@ -24,6 +24,7 @@ final class AppModel: ObservableObject {
         case loadingQR
         case waitingForScan(QRLoginTicket, expiresAt: Date, renewingLogin: Bool)
         case fetching
+        case selectingHome(homes: [CloudImportHome], totalDevices: Int)
         case completed(importedCount: Int, summary: String)
         case needsScan
         case failed(String)
@@ -53,6 +54,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var loginStorageError: String?
     @Published private var rememberedSession: MiSession?
     @Published private var sessionToRemember: MiSession?
+    private var pendingImport: (result: CloudImportResult, scannedSession: MiSession?)?
     @Published private var rememberedSessionExpired = false
     var canRememberImportedLogin: Bool { sessionToRemember != nil }
     var canReuseRememberedLogin: Bool { reusableSession != nil }
@@ -359,7 +361,7 @@ final class AppModel: ObservableObject {
                 if let savedSession {
                     do {
                         let result = try await CloudTokenImport.fetch(session: savedSession, transport: transport, tryOtherRegions: false)
-                        try finishImport(result, scannedSession: nil)
+                        try handleFetchedImport(result, scannedSession: nil)
                         return
                     } catch MiCloudError.sessionExpired {
                         try Task.checkCancellation()
@@ -376,7 +378,7 @@ final class AppModel: ObservableObject {
                 try Task.checkCancellation()
                 importState = .fetching
                 let result = try await CloudTokenImport.fetch(session: session, transport: transport, tryOtherRegions: savedSession == nil)
-                try finishImport(result, scannedSession: session)
+                try handleFetchedImport(result, scannedSession: session)
             } catch MiCloudError.sessionExpired {
                 guard !Task.isCancelled else { return }
                 // A newly scanned session was also rejected. Let the user retry.
@@ -396,7 +398,18 @@ final class AppModel: ObservableObject {
         importTask?.cancel()
         importTask = nil
         sessionToRemember = nil
+        pendingImport = nil
         importState = .idle
+    }
+
+    func confirmImportHome(homeID: String?) {
+        guard let pending = pendingImport else { return }
+        pendingImport = nil
+        do {
+            try finishImport(pending.result.filtered(homeID: homeID), scannedSession: pending.scannedSession, selectedHomeID: homeID)
+        } catch {
+            importState = .failed(Self.describe(error))
+        }
     }
 
     func rememberImportedLogin() {
@@ -424,7 +437,17 @@ final class AppModel: ObservableObject {
         loginStorageError = nil
     }
 
-    private func finishImport(_ result: CloudImportResult, scannedSession: MiSession?) throws {
+    private func handleFetchedImport(_ result: CloudImportResult, scannedSession: MiSession?) throws {
+        try Task.checkCancellation()
+        if result.homes.count > 1 {
+            pendingImport = (result: result, scannedSession: scannedSession)
+            importState = .selectingHome(homes: result.homes, totalDevices: result.devices.count)
+            return
+        }
+        try finishImport(result, scannedSession: scannedSession)
+    }
+
+    private func finishImport(_ result: CloudImportResult, scannedSession: MiSession?, selectedHomeID: String? = nil) throws {
         try Task.checkCancellation()
         try updateConfiguration { next in
             next.merge(result.devices)
@@ -434,6 +457,12 @@ final class AppModel: ObservableObject {
             let unsupported = Set(result.skipped.filter { CloudTokenImport.isUnsupportedLANReason($0.reason) }.map(\.did))
             if !unsupported.isEmpty {
                 next.devices.removeAll { unsupported.contains($0.did) }
+            }
+            if selectedHomeID != nil {
+                let otherHomeIDs = Set(result.skipped.filter { $0.reason == "属于其他米家家庭，本次未导入" }.map(\.did))
+                if !otherHomeIDs.isEmpty {
+                    next.devices.removeAll { otherHomeIDs.contains($0.did) && $0.addedVia != "manual" }
+                }
             }
             let imported = Set(next.devices.map(\.did))
             next.skipped = result.skipped.filter { !imported.contains($0.did) }

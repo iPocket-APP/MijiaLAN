@@ -703,6 +703,157 @@ struct DiagnosticReportTests {
         }
     }
 
+    @Test("portRefused, importedOfflineInCloud, and lanDiscoveryBlocked surface clearly in diagnostics and local hints")
+    @MainActor
+    func portRefusedCloudOfflineAndDiscoveryBlocked() throws {
+        #expect(LANFailureEvidence(MiioError.portRefused).kind == .portRefused)
+
+        let dev = LocalDevice(
+            did: "offline-1",
+            name: "炸锅",
+            model: "careli.fryer.maf07c",
+            host: "192.168.31.20",
+            token: "00112233445566778899aabbccddeeff",
+            cloudOnlineAtImport: false
+        )
+        let schema = try #require(DeviceSchema.load(model: dev.model, specType: nil, archive: .standard))
+        let snap = DeviceSnapshot(
+            device: dev,
+            schema: schema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: schema, model: dev.model),
+            health: LANDeviceHealth(state: .offline, lastError: MiioError.timeout.localizedDescription)
+        )
+        let findings = DiagnosticReport.findings(snapshots: [snap], failures: [:], commands: [:], lan: [:], home: [:])
+        #expect(findings.contains { $0["kind"] as? String == "importedOfflineInCloud" })
+
+        let seed = LocalHomeConfig(devices: [dev]).encoded()!
+        let storage = SecretVault.Storage.memory()
+        let vault = SecretVault(storage: storage)
+        _ = vault.set(seed, for: AppModel.configAccount)
+        let suite = "com.mijialan.tests.ephem.disc.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: storage,
+            ephemeralDefaultsSuite: suite
+        )
+        defer { model.shutdown() }
+        let disc = AppModel.RediscoveryEvidence(at: Date(), outcome: "completed", respondingDevices: 0)
+        let hints = DiagnosticReport.localEnvironmentHints(model: model, interfaces: [], discovery: disc)
+        #expect(hints.contains { $0.kind == .lanDiscoveryBlocked(discoveryFailed: false, hasOnlineDevices: false) })
+
+        let data = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [snap],
+            retryStates: [:],
+            hidden: [],
+            failures: [],
+            bridge: .init(status: "running", paired: false, accessories: 0, keepsMacAwake: true),
+            discovery: disc
+        ))
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let codes = json["findings"] as? [String] ?? []
+        #expect(codes.contains("importedOfflineInCloud"))
+        #expect(codes.contains("lanDiscoveryBlocked"))
+    }
+
+    @Test("Virtual interfaces are excluded from LAN subnet checks unless none are physical")
+    func virtualInterfacesExcludedFromSubnetEvaluation() throws {
+        let phys = DiagnosticReport.LocalIPv4Interface(
+            name: "en0",
+            address: try #require(DiagnosticReport.parseIPv4Address("192.168.31.10")),
+            netmask: try #require(DiagnosticReport.parseIPv4Address("255.255.255.0")),
+            isTunnel: false,
+            isVirtual: false
+        )
+        let vm = DiagnosticReport.LocalIPv4Interface(
+            name: "bridge100",
+            address: try #require(DiagnosticReport.parseIPv4Address("192.168.64.1")),
+            netmask: try #require(DiagnosticReport.parseIPv4Address("255.255.255.0")),
+            isTunnel: false,
+            isVirtual: true
+        )
+        let dev = LocalDevice(
+            did: "vm-dev",
+            name: "设备",
+            model: "yeelink.light.lamp4",
+            host: "192.168.64.5",
+            token: "00112233445566778899aabbccddeeff"
+        )
+        let withPhysical = DiagnosticReport.evaluateNetworkEnvironment(devices: [dev], interfaces: [phys, vm])
+        #expect(withPhysical.ipv4Interfaces == 1)
+        #expect(withPhysical.subnetByDeviceID["vm-dev"] == .differentSubnet)
+
+        let virtualOnly = DiagnosticReport.evaluateNetworkEnvironment(devices: [dev], interfaces: [vm])
+        #expect(virtualOnly.ipv4Interfaces == 1)
+        #expect(virtualOnly.subnetByDeviceID["vm-dev"] == .sameSubnet)
+    }
+
+    @Test("ConnectionIssue prioritizes checking, tokenRejected, permissionDenied, and portRefused over cloudOffline")
+    func connectionIssuePrecedence() throws {
+        let dev = LocalDevice(
+            did: "issue-1",
+            name: "台灯",
+            model: "yeelink.light.lamp4",
+            host: "192.168.31.20",
+            token: "00112233445566778899aabbccddeeff",
+            cloudOnlineAtImport: false
+        )
+        let schema = try #require(DeviceSchema.load(model: dev.model, specType: nil, archive: .standard))
+        let caps = DeviceCapabilityCatalog.capabilities(schema: schema, model: dev.model)
+        func issue(state: LANDeviceHealth.State, error: String?) -> ConnectionIssue {
+            ConnectionIssue(snapshot: DeviceSnapshot(
+                device: dev, schema: schema, capabilities: caps,
+                health: LANDeviceHealth(state: state, lastError: error)
+            ))
+        }
+        L10n.$overrideLanguage.withValue(.zhHans) {
+            #expect(issue(state: .unknown, error: nil).title == "检测中")
+            #expect(issue(state: .tokenRejected, error: MiioError.checksumMismatch.localizedDescription).title == "需要重新导入")
+            #expect(issue(state: .offline, error: MiioError.permissionDenied.localizedDescription).title == "本地网络受限")
+            #expect(issue(state: .offline, error: MiioError.portRefused.localizedDescription).title == "端口拒绝连接")
+            #expect(issue(state: .offline, error: MiioError.timeout.localizedDescription).title == "云端离线")
+        }
+    }
+
+    @Test("confirmImportHome removes previously imported cloud devices from other homes while keeping manual devices")
+    func confirmImportHomeRemovesOtherHomeCloudDevicesOnly() async throws {
+        let suite = "com.mijialan.tests.multihome.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let storage = SecretVault.Storage.memory()
+        let vault = SecretVault(storage: storage)
+        let token = "00112233445566778899aabbccddeeff"
+        let seed = LocalHomeConfig(devices: [
+            LocalDevice(did: "2", name: "老家云端灯", model: "yeelink.light.lamp4", host: "192.168.2.10", token: token, addedVia: "cloud"),
+            LocalDevice(did: "3", name: "老家手动灯", model: "yeelink.light.lamp4", host: "192.168.2.11", token: token, addedVia: "manual"),
+        ]).encoded()!
+        let session = MiSession(userId: "123456789", cUserId: "fixture", ssecurity: "AAAAAAAAAAAAAAAAAAAAAA==",
+                                serviceToken: "remembered-session", region: "cn")
+        #expect(vault.set(seed, for: AppModel.configAccount))
+        #expect(vault.set(try JSONEncoder().encode(session), for: AppModel.rememberedSessionAccount))
+
+        let transport = MultiHomeStubTransport(token: token)
+        let model = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: storage,
+            cloudTransport: transport,
+            ephemeralDefaultsSuite: suite
+        )
+        defer { model.shutdown() }
+
+        let task = model.startCloudImport()
+        await task.value
+        guard case .selectingHome(let homes, let total) = model.importState else {
+            Issue.record("Expected selectingHome, got \(model.importState)")
+            return
+        }
+        #expect(homes.count == 2)
+        #expect(total == 3)
+
+        model.confirmImportHome(homeID: "home-a")
+        let remaining = Set(model.config.devices.map(\.did))
+        #expect(remaining == Set(["1", "3"]))
+    }
+
     @Test("Local fix verification diffs baseline findings, protocol models, and three-state verdicts without network calls")
     func localFixEvaluationAndCodeNormalization() {
         #expect(DiagnosticReport.normalizeReportCode("  mj-7k4p 9x2a ") == "MJ-7K4P-9X2A")
@@ -1005,5 +1156,31 @@ private struct OverRangeMiioTransport: MiioTransport {
 
     func broadcast(_ packet: Data, port: UInt16, duration: TimeSpan, rounds: Int) async throws -> [MiioDatagram] {
         []
+    }
+}
+
+private actor MultiHomeStubTransport: MiHTTPTransport {
+    let token: String
+    init(token: String) { self.token = token }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try #require(request.url)
+        let body: String
+        switch url.path {
+        case "/app/home/device_list":
+            let list: [JSONValue] = [
+                .object(["did": .string("1"), "name": .string("主家灯"), "model": .string("yeelink.light.lamp4"),
+                         "token": .string(token), "localip": .string("192.168.1.10"), "isOnline": .bool(true)]),
+                .object(["did": .string("2"), "name": .string("老家云端灯"), "model": .string("yeelink.light.lamp4"),
+                         "token": .string(token), "localip": .string("192.168.2.10"), "isOnline": .bool(false)]),
+                .object(["did": .string("3"), "name": .string("老家手动灯"), "model": .string("yeelink.light.lamp4"),
+                         "token": .string(token), "localip": .string("192.168.2.11"), "isOnline": .bool(true)]),
+            ]
+            body = JSONValue.object(["code": .number(0), "result": .object(["list": .array(list)])]).compactJSONString
+        default:
+            body = #"{"code":0,"result":{"homelist":[{"id":"home-a","name":"主家","roomlist":[{"id":"r1","name":"客厅","dids":["1"]}]},{"id":"home-b","name":"老家","dids":["2","3"]}]}}"#
+        }
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [:]))
+        return (Data(body.utf8), response)
     }
 }

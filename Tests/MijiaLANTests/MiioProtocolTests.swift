@@ -211,6 +211,58 @@ struct UDPTransportTests {
             try await transport.exchange(MiioPacket.hello, host: "127.0.0.1", port: server.localPort, timeout: .milliseconds(200))
         }
     }
+
+    @Test("Broadcast interface filters exclude tunnels, prefer physical NICs, and fall back when all are virtual")
+    func broadcastInterfaceSelection() {
+        #expect(UDPMiioTransport.isTunnelInterfaceName("utun3"))
+        #expect(UDPMiioTransport.isTunnelInterfaceName("Meta"))
+        #expect(UDPMiioTransport.isTunnelInterfaceName("meta-tun"))
+        #expect(UDPMiioTransport.isTunnelInterfaceName("FlClash"))
+        #expect(UDPMiioTransport.isTunnelInterfaceName("sing-box"))
+        #expect(UDPMiioTransport.isTunnelInterfaceName("Tailscale1"))
+        #expect(!UDPMiioTransport.isTunnelInterfaceName("en0"))
+        #expect(!UDPMiioTransport.isTunnelInterfaceName("eth0"))
+
+        #expect(UDPMiioTransport.isVirtualInterfaceName("bridge100"))
+        #expect(UDPMiioTransport.isVirtualInterfaceName("vmnet8"))
+        #expect(UDPMiioTransport.isVirtualInterfaceName("vnic0"))
+        #expect(UDPMiioTransport.isVirtualInterfaceName("awdl0"))
+        #expect(UDPMiioTransport.isVirtualInterfaceName("ap1"))
+        #expect(UDPMiioTransport.isVirtualInterfaceName("vEthernet (WSL)"))
+        #expect(!UDPMiioTransport.isVirtualInterfaceName("en0"))
+        #expect(!UDPMiioTransport.isVirtualInterfaceName("en1"))
+        #expect(!UDPMiioTransport.isVirtualInterfaceName("eth0"))
+        #expect(!UDPMiioTransport.isVirtualInterfaceName("ap"))
+
+        let tunnel = UDPMiioTransport.BroadcastInterface(name: "utun4", interfaceIndex: 10, localAddress: "198.18.0.1", broadcastAddress: nil, isTunnel: true, isVirtual: false)
+        let virtual = UDPMiioTransport.BroadcastInterface(name: "bridge100", interfaceIndex: 11, localAddress: "192.168.64.1", broadcastAddress: "192.168.64.255", isTunnel: false, isVirtual: true)
+        let physA = UDPMiioTransport.BroadcastInterface(name: "en0", interfaceIndex: 5, localAddress: "192.168.31.10", broadcastAddress: "192.168.31.255", isTunnel: false, isVirtual: false)
+        let physDup = UDPMiioTransport.BroadcastInterface(name: "en0", interfaceIndex: 5, localAddress: "192.168.31.10", broadcastAddress: "192.168.31.255", isTunnel: false, isVirtual: false)
+        let physB = UDPMiioTransport.BroadcastInterface(name: "en5", interfaceIndex: 6, localAddress: "192.168.32.10", broadcastAddress: "192.168.32.255", isTunnel: false, isVirtual: false)
+
+        let selected = UDPMiioTransport.selectBroadcastInterfaces(from: [tunnel, virtual, physA, physDup, physB])
+        #expect(selected.map(\.localAddress) == ["192.168.31.10", "192.168.32.10"])
+
+        let fallback = UDPMiioTransport.selectBroadcastInterfaces(from: [tunnel, virtual])
+        #expect(fallback.map(\.localAddress) == ["192.168.64.1"])
+    }
+
+    @Test("receiveReady collects datagrams from multiple sockets in parallel")
+    func receiveReadyMultipleSockets() throws {
+        let sockA = try UDPSocket(bindHost: "127.0.0.1", bindPort: 0)
+        let sockB = try UDPSocket(bindHost: "127.0.0.1", bindPort: 0)
+        let sender = try UDPSocket()
+        try sender.send(Data("a".utf8), to: "127.0.0.1", port: sockA.localPort)
+        try sender.send(Data("b".utf8), to: "127.0.0.1", port: sockB.localPort)
+
+        var received = Set<Data>()
+        let deadline = Date().addingTimeInterval(1.0)
+        while received.count < 2, Date() < deadline {
+            let batch = try UDPSocket.receiveReady(from: [sockA, sockB], timeout: max(0.01, deadline.timeIntervalSinceNow))
+            for item in batch { received.insert(item.data) }
+        }
+        #expect(received == Set([Data("a".utf8), Data("b".utf8)]))
+    }
 }
 
 extension Data {

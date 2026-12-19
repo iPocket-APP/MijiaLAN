@@ -333,7 +333,7 @@ public enum CapabilityHomeKitMapper {
     /// link-mode selectors or internal camera toggles as loose Home switches).
     static let unsupportedHomeCategories: Set<String> = [
         "speaker", "television", "stb", "tv-box", "split-tv",
-        "camera", "video-doorbell", "gateway", "lock",
+        "camera", "video-doorbell", "gateway", "control-panel", "lock",
     ]
 
     /// The percentage speed, wherever the vendor put it: dmaker fans keep it in their own service, and some

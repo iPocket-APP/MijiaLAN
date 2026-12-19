@@ -211,6 +211,10 @@ public enum CapabilityNames {
             L10n.tr("云端灯组", "Cloud-based light group.")
         case "网关子设备（Zigbee / 蓝牙 Mesh）":
             L10n.tr("网关子设备（Zigbee / 蓝牙 Mesh）", "Gateway subdevice (Zigbee or Bluetooth Mesh).")
+        case "该设备品类不支持局域网直连控制":
+            L10n.tr("该设备品类不支持局域网直连控制", "This device category does not support direct LAN control.")
+        case "属于其他米家家庭，本次未导入":
+            L10n.tr("属于其他米家家庭，本次未导入", "Belongs to another Xiaomi Home household and was not imported.")
         case "云端没有给出局域网 token":
             L10n.tr("云端没有给出局域网 token", "The cloud did not provide a LAN token.")
         case "云端没有局域网 IP（设备可能离线）":

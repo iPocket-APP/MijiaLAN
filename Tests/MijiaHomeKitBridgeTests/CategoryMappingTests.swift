@@ -853,8 +853,8 @@ struct CategoryMappingTests {
         #expect(value(p, main, "A8", s) == .uint8(0))
     }
 
-    @Test("Cameras, video doorbells, multi-mode hubs and locks are excluded from Apple Home",
-          arguments: ["camera", "video-doorbell", "gateway", "lock"])
+    @Test("Cameras, video doorbells, multi-mode hubs, control panels and locks are excluded from Apple Home",
+          arguments: ["camera", "video-doorbell", "gateway", "control-panel", "lock"])
     func unsupportedSecurityAndHubCategoriesExcludedFromHome(category: String) throws {
         let spec = #"""
         {"type": "urn:miot-spec-v2:device:\#(category):0000A01C:xiaomi-v1:1", "services": [

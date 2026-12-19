@@ -147,6 +147,10 @@ public enum MiioError: LocalizedError, Equatable, Sendable {
     case noEncryptedReply
     /// Nothing answers ARP at that IP (`EHOSTUNREACH` / `EHOSTDOWN`).
     case hostUnreachable
+    /// The host is reachable but actively refused or reset UDP 54321 (`ECONNREFUSED` / `ECONNRESET`).
+    case portRefused
+    /// OS denied local network socket access (`EPERM` / `EACCES`).
+    case permissionDenied
     /// The address answered with a different miIO device ID than the one saved for it.
     case unexpectedDevice
     /// Recent property requests all failed with an authenticated -9999 reply. This read made no new request.
@@ -166,6 +170,8 @@ public enum MiioError: LocalizedError, Equatable, Sendable {
         case .timeout: return L10n.tr("设备没有响应（离线、IP 变了，或不在同一局域网）", "No response. The device may be offline, have a new IP, or be on another network.")
         case .noEncryptedReply: return L10n.tr("设备回应了握手，但不回应加密指令：token 多半不对或已变（重新配网后会变）", "The device responds to the handshake but not encrypted commands. Its token may be incorrect or have changed after setup.")
         case .hostUnreachable: return L10n.tr("这个 IP 上没有设备：可能断电、离线或换了 IP（也可能 App 没有「本地网络」权限）", "No device at this IP. It may be powered off, offline, or using a new IP; Local Network access may also be denied.")
+        case .portRefused: return L10n.tr("设备在线但未开放局域网端口（54321），可能不支持局域网直连", "Device is online but refused LAN port 54321; it may not support direct LAN control.")
+        case .permissionDenied: return L10n.tr("系统拒绝访问本地网络（请前往「系统设置 → 隐私与安全性 → 本地网络」允许 MijiaLAN，或检查防火墙）", "Local network access was denied. Allow MijiaLAN in System Settings → Privacy & Security → Local Network, or check your firewall.")
         case .unexpectedDevice: return L10n.tr("这个 IP 上是另一台设备，请重新扫描局域网。", "A different device answered at this IP. Scan the LAN again.")
         case .propertyReadBackoff: return L10n.tr("设备未应答属性读取（-9999），稍后会自动重试。", "The device did not answer property reads (-9999). Retrying later.")
         case .unsupportedByLegacyDevice: return L10n.tr("这款老设备在局域网里不支持这个操作", "This legacy device does not support this operation over the LAN.")

@@ -17,12 +17,14 @@ public struct LocalDevice: Codable, Equatable, Sendable, Identifiable {
     public var cloudPid: Int?
     /// How this entry entered the configuration (`"cloud"` or `"manual"`).
     public var addedVia: String?
+    /// Xiaomi cloud `isOnline` status captured at import time, when provided by `home/device_list`.
+    public var cloudOnlineAtImport: Bool?
 
     public var id: String { did }
 
     public init(did: String, name: String, model: String, host: String, token: String,
                 mac: String? = nil, specType: String? = nil, roomName: String? = nil,
-                cloudPid: Int? = nil, addedVia: String? = nil) {
+                cloudPid: Int? = nil, addedVia: String? = nil, cloudOnlineAtImport: Bool? = nil) {
         self.did = did
         self.name = name
         self.model = model
@@ -33,6 +35,7 @@ public struct LocalDevice: Codable, Equatable, Sendable, Identifiable {
         self.roomName = roomName
         self.cloudPid = cloudPid
         self.addedVia = addedVia
+        self.cloudOnlineAtImport = cloudOnlineAtImport
     }
 }
 
@@ -71,6 +74,7 @@ public struct LocalHomeConfig: Codable, Equatable, Sendable {
                 device.roomName = device.roomName ?? devices[index].roomName
                 device.cloudPid = device.cloudPid ?? devices[index].cloudPid
                 device.addedVia = device.addedVia ?? devices[index].addedVia
+                device.cloudOnlineAtImport = device.cloudOnlineAtImport ?? devices[index].cloudOnlineAtImport
                 if device.model == devices[index].model {
                     device.specType = device.specType ?? devices[index].specType
                 }

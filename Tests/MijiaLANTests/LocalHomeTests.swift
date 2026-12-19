@@ -269,6 +269,58 @@ struct DeviceImportTests {
         #expect(!CloudTokenImport.isUnsupportedLANReason("云端没有给出局域网 token"))
     }
 
+    @Test("New import skip reasons translate to English and permissionDenied maps cleanly in LAN diagnostics")
+    func importReasonsAndPermissionDeniedEvidence() {
+        let unsupported = L10n.$overrideLanguage.withValue(.en) {
+            CapabilityNames.importReason("该设备品类不支持局域网直连控制")
+        }
+        let otherHome = L10n.$overrideLanguage.withValue(.en) {
+            CapabilityNames.importReason("属于其他米家家庭，本次未导入")
+        }
+        #expect(unsupported == "This device category does not support direct LAN control.")
+        #expect(otherHome == "Belongs to another Xiaomi Home household and was not imported.")
+        #expect(LANFailureEvidence(MiioError.permissionDenied).kind == .permissionDenied)
+    }
+
+    @Test("Cloud import filters non-LAN categories, preserves cloud online status, and supports multi-home selection")
+    func parseCategoriesAndHomes() {
+        let list: JSONValue = .object(["list": .array([
+            .object(["did": .string("1"), "name": .string("主家灯"), "model": .string("yeelink.light.lamp4"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.10"), "isOnline": .bool(true)]),
+            .object(["did": .string("2"), "name": .string("老家灯"), "model": .string("yeelink.light.lamp4"),
+                     "token": .string(tokenA), "localip": .string("192.168.2.10"), "isOnline": .bool(false)]),
+            .object(["did": .string("3"), "name": .string("路由器"), "model": .string("xiaomi.router.rd08"),
+                     "spec_type": .string("urn:miot-spec-v2:device:router:0000A036:xiaomi-rd08:1"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.1")]),
+            .object(["did": .string("4"), "name": .string("中控屏"), "model": .string("xiaomi.controller.oh4w"),
+                     "spec_type": .string("urn:miot-spec-v2:device:control-panel:0000A099:xiaomi-oh4w:1"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.2")]),
+            .object(["did": .string("5"), "name": .string("音箱"), "model": .string("xiaomi.wifispeaker.oh2p"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.3")]),
+            .object(["did": .string("6"), "name": .string("门铃"), "model": .string("xiaomi.camera.cw701"),
+                     "token": .string(tokenA), "localip": .string("192.168.1.4")]),
+        ])])
+        let rooms = [
+            MiRoom(id: "r1", name: "客厅", dids: ["1"], homeId: "home-a", homeName: "主家"),
+            MiRoom(id: "home_b", name: "", dids: ["2"], homeId: "home-b", homeName: "老家"),
+            MiRoom(id: "home_c", name: "", dids: ["3"], homeId: "home-c", homeName: "空家庭"),
+        ]
+        let parsed = CloudTokenImport.parse(list, rooms: rooms, region: "cn")
+        #expect(parsed.devices.map(\.did) == ["1", "2"])
+        #expect(parsed.devices.map(\.cloudOnlineAtImport) == [true, false])
+        #expect(parsed.skipped.map(\.did) == ["3", "4", "5", "6"])
+        #expect(parsed.skipped.allSatisfy { CloudTokenImport.diagnosticReasonCode(for: $0.reason) == "unsupportedLanCategory" })
+        #expect(parsed.skipped.allSatisfy { CloudTokenImport.isUnsupportedLANReason($0.reason) })
+        #expect(parsed.homes == [
+            CloudImportHome(id: "home-a", name: "主家", deviceCount: 1),
+            CloudImportHome(id: "home-b", name: "老家", deviceCount: 1),
+        ])
+
+        let filtered = parsed.filtered(homeID: "home-a")
+        #expect(filtered.devices.map(\.did) == ["1"])
+        #expect(filtered.skipped.contains { $0.did == "2" && CloudTokenImport.diagnosticReasonCode(for: $0.reason) == "otherHome" })
+    }
+
     @Test("An empty device list on one region moves on to the next")
     func regionFallback() async throws {
         let transport = StubCloudTransport { request in

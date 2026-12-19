@@ -1,16 +1,60 @@
 import Foundation
 import MijiaCore
 
+public struct CloudImportHome: Equatable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var deviceCount: Int
+
+    public init(id: String, name: String, deviceCount: Int) {
+        self.id = id
+        self.name = name
+        self.deviceCount = deviceCount
+    }
+}
+
 public struct CloudImportResult: Equatable, Sendable {
     public var devices: [LocalDevice]
     public var skipped: [SkippedDevice]
     /// The server region the devices were found on.
     public var region: String
+    /// Homes containing at least one importable LAN device, preserving cloud order.
+    public var homes: [CloudImportHome]
+    /// Optional mapping from device `did` to its cloud home ID.
+    public var deviceHomeIDs: [String: String]
 
-    public init(devices: [LocalDevice], skipped: [SkippedDevice], region: String) {
+    public init(devices: [LocalDevice], skipped: [SkippedDevice], region: String,
+                homes: [CloudImportHome] = [], deviceHomeIDs: [String: String] = [:]) {
         self.devices = devices
         self.skipped = skipped
         self.region = region
+        self.homes = homes
+        self.deviceHomeIDs = deviceHomeIDs
+    }
+
+    public func filtered(homeID: String?) -> CloudImportResult {
+        guard let homeID else { return self }
+        var kept: [LocalDevice] = []
+        var nextSkipped = skipped
+        for device in devices {
+            if deviceHomeIDs[device.did] == homeID {
+                kept.append(device)
+            } else {
+                nextSkipped.append(SkippedDevice(
+                    did: device.did,
+                    name: device.name,
+                    model: device.model,
+                    reason: "属于其他米家家庭，本次未导入"
+                ))
+            }
+        }
+        return CloudImportResult(
+            devices: kept,
+            skipped: nextSkipped,
+            region: region,
+            homes: homes,
+            deviceHomeIDs: deviceHomeIDs
+        )
     }
 }
 
@@ -66,6 +110,7 @@ public enum CloudTokenImport {
         "虚拟设备组（不支持局域网直连）",
         "云端灯组",
         "网关子设备（Zigbee / 蓝牙 Mesh）",
+        "该设备品类不支持局域网直连控制",
     ]
 
     public static func isUnsupportedLANReason(_ reason: String) -> Bool {
@@ -81,19 +126,62 @@ public enum CloudTokenImport {
         case "虚拟设备组（不支持局域网直连）": "virtualGroup"
         case "云端灯组": "cloudGroup"
         case "网关子设备（Zigbee / 蓝牙 Mesh）": "gatewaySubdevice"
+        case "该设备品类不支持局域网直连控制": "unsupportedLanCategory"
+        case "属于其他米家家庭，本次未导入": "otherHome"
         case "云端没有给出局域网 token": "missingToken"
         case "云端没有局域网 IP（设备可能离线）": "missingLocalIP"
         default: "other"
         }
     }
 
+    /// Identifies device categories that do not support direct local LAN control (UDP 54321 miIO).
+    /// Intentionally keeps `gateway` importable to match existing behavior; HomeKit excludes it separately.
+    public static func unsupportedLANCategory(model: String, specType: String?) -> String? {
+        if let specType, specType.hasPrefix("urn:miot-spec-v2:device:") {
+            let rest = specType.dropFirst("urn:miot-spec-v2:device:".count)
+            let kind = rest.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+            switch kind {
+            case "router", "speaker", "television", "stb", "tv-box", "split-tv",
+                 "camera", "video-doorbell", "control-panel", "lock":
+                return kind
+            default:
+                return nil
+            }
+        }
+        let parts = model.split(separator: ".")
+        let segment = parts.count > 1 ? String(parts[1]) : ""
+        switch segment {
+        case "router": return "router"
+        case "wifispeaker", "speaker": return "speaker"
+        case "tv", "mitv": return "television"
+        case "camera": return "camera"
+        case "doorbell": return "video-doorbell"
+        case "lock": return "lock"
+        case "controller" where model.hasSuffix(".oh4w"): return "control-panel"
+        default: return nil
+        }
+    }
+
     public static func parse(_ result: JSONValue, rooms: [MiRoom], region: String) -> CloudImportResult {
         var roomByDid: [String: String] = [:]
-        for room in rooms where !room.name.isEmpty {
-            for did in room.dids { roomByDid[did] = room.name }
+        var homeByDid: [String: String] = [:]
+        var homeOrder: [(id: String, name: String)] = []
+        var seenHomes: Set<String> = []
+        for room in rooms {
+            let homeID = room.homeId
+            if !homeID.isEmpty, seenHomes.insert(homeID).inserted {
+                let rawName = room.homeName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let homeName = rawName.isEmpty ? L10n.tr("未命名家庭", "Unnamed Home") : rawName
+                homeOrder.append((homeID, homeName))
+            }
+            for did in room.dids {
+                if !room.name.isEmpty { roomByDid[did] = room.name }
+                if !homeID.isEmpty { homeByDid[did] = homeID }
+            }
         }
         var devices: [LocalDevice] = []
         var skipped: [SkippedDevice] = []
+        var homeCounts: [String: Int] = [:]
         for item in result["list"]?.arrayValue ?? [] {
             guard let did = item["did"]?.idString, let model = item["model"]?.stringValue else { continue }
             let name = item["name"]?.stringValue ?? model
@@ -101,6 +189,8 @@ public enum CloudTokenImport {
             let host = item["localip"]?.stringValue ?? ""
             let parent = item["parent_id"]?.idString ?? ""
             let pid = item["pid"]?.idString.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            let specType = item["spec_type"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedSpec = (specType?.isEmpty == false) ? specType : nil
 
             let reason: String?
             if did.hasPrefix("blt.") || pid == 6 {
@@ -115,6 +205,8 @@ public enum CloudTokenImport {
                 reason = "虚拟设备组（不支持局域网直连）"
             } else if !parent.isEmpty || pid == 3 {
                 reason = "网关子设备（Zigbee / 蓝牙 Mesh）"
+            } else if unsupportedLANCategory(model: model, specType: normalizedSpec) != nil {
+                reason = "该设备品类不支持局域网直连控制"
             } else if !MiioToken.isValid(token) {
                 reason = "云端没有给出局域网 token"
             } else if !isIPv4(host) {
@@ -126,17 +218,31 @@ public enum CloudTokenImport {
                 skipped.append(SkippedDevice(did: did, name: name, model: model, reason: reason))
                 continue
             }
+            if let homeID = homeByDid[did] {
+                homeCounts[homeID, default: 0] += 1
+            }
             devices.append(LocalDevice(
                 did: did, name: name, model: model, host: host,
                 token: token.lowercased(),
                 mac: item["mac"]?.stringValue,
-                specType: item["spec_type"]?.stringValue,
+                specType: normalizedSpec,
                 roomName: roomByDid[did],
                 cloudPid: pid,
-                addedVia: "cloud"
+                addedVia: "cloud",
+                cloudOnlineAtImport: item["isOnline"]?.boolValue
             ))
         }
-        return CloudImportResult(devices: devices, skipped: skipped, region: region)
+        let homes = homeOrder.compactMap { entry -> CloudImportHome? in
+            guard let count = homeCounts[entry.id], count > 0 else { return nil }
+            return CloudImportHome(id: entry.id, name: entry.name, deviceCount: count)
+        }
+        return CloudImportResult(
+            devices: devices,
+            skipped: skipped,
+            region: region,
+            homes: homes,
+            deviceHomeIDs: homeByDid
+        )
     }
 
     static func isIPv4(_ text: String) -> Bool {
