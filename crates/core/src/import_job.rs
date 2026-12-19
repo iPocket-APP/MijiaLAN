@@ -11,14 +11,24 @@ pub enum Progress {
     Fetching,
     Waiting(cloud::Ticket),
     Importing,
+    ChooseHome {
+        homes: Vec<cloud::CloudHome>,
+        total_devices: usize,
+    },
     Done(String),
     Failed(String),
+}
+struct PendingImport {
+    snapshot: cloud::CloudImportSnapshot,
+    session_to_remember: Option<cloud::Session>,
+    bridged: bool,
 }
 struct State {
     generation: u64,
     cancel: Arc<AtomicBool>,
     progress: Progress,
     session_to_remember: Option<cloud::Session>,
+    pending_import: Option<PendingImport>,
     saved_region: Option<String>,
     saved_revision: u64,
 }
@@ -38,6 +48,7 @@ impl Default for ImportJob {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Progress::Idle,
             session_to_remember: None,
+            pending_import: None,
             saved_region: None,
             saved_revision: 0,
         }))
@@ -59,6 +70,7 @@ impl ImportJob {
         state.generation += 1;
         state.progress = Progress::Idle;
         state.session_to_remember = None;
+        state.pending_import = None;
     }
     fn set(&self, generation: u64, progress: Progress) {
         let mut state = self.0.lock().unwrap();
@@ -86,6 +98,7 @@ impl ImportJob {
                 offer_remember: true,
             },
             true,
+            true,
         );
     }
 
@@ -98,11 +111,34 @@ impl ImportJob {
                 offer_remember: false,
             },
             false,
+            false,
         );
     }
 
     pub fn reimport(self: &Arc<Self>, engine: Arc<Engine>) {
-        self.start_with_default(engine, Login::Saved, true);
+        self.start_with_default(engine, Login::Saved, true, true);
+    }
+
+    pub fn select_home(&self, engine: &Engine, home_id: Option<String>) {
+        let pending = {
+            let mut state = self.0.lock().unwrap();
+            let Some(pending) = state.pending_import.take() else {
+                return;
+            };
+            state.progress = Progress::Importing;
+            pending
+        };
+        let result = pending
+            .snapshot
+            .apply(engine, home_id.as_deref(), pending.bridged);
+        let mut state = self.0.lock().unwrap();
+        state.progress = match result {
+            Ok(report) => {
+                state.session_to_remember = pending.session_to_remember;
+                Progress::Done(summarize_import_report(&report))
+            }
+            Err(error) => Progress::Failed(error.to_string()),
+        };
     }
 
     pub fn can_remember(&self) -> bool {
@@ -164,8 +200,14 @@ impl ImportJob {
         Ok(())
     }
 
-    fn start_with_default(self: &Arc<Self>, engine: Arc<Engine>, login: Login, bridged: bool) {
-        self.start_with_backend(engine, login, bridged, RealCloud);
+    fn start_with_default(
+        self: &Arc<Self>,
+        engine: Arc<Engine>,
+        login: Login,
+        bridged: bool,
+        allow_home_selection: bool,
+    ) {
+        self.start_with_backend(engine, login, bridged, allow_home_selection, RealCloud);
     }
 
     fn start_with_backend<B: CloudBackend>(
@@ -173,6 +215,7 @@ impl ImportJob {
         engine: Arc<Engine>,
         login: Login,
         bridged: bool,
+        allow_home_selection: bool,
         backend: B,
     ) {
         if engine.is_demo() {
@@ -186,6 +229,7 @@ impl ImportJob {
             state.generation += 1;
             state.cancel = Arc::new(AtomicBool::new(false));
             state.session_to_remember = None;
+            state.pending_import = None;
             state.progress = if matches!(login, Login::Saved) {
                 Progress::Importing
             } else {
@@ -195,7 +239,11 @@ impl ImportJob {
         };
         let job = self.clone();
         std::thread::spawn(move || {
-            let result = (|| -> crate::Result<(String, Option<cloud::Session>)> {
+            enum Finish {
+                Done(String, Option<cloud::Session>),
+                ChooseHome(PendingImport),
+            }
+            let result = (|| -> crate::Result<Finish> {
                 #[cfg(target_os = "linux")]
                 engine.store.vault.prepare_credentials().map_err(|error| {
                     let hint = if crate::localization::english() {
@@ -208,29 +256,28 @@ impl ImportJob {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(crate::Error::Validation("导入已取消".into()));
                 }
-                let summarize = |report: &cloud::ImportReport| {
-                    if crate::localization::english() {
-                        format!(
-                            "Imported {} devices from {}; skipped {} without LAN credentials",
-                            report.imported,
-                            report.region,
-                            report.skipped.len()
-                        )
-                    } else {
-                        format!(
-                            "已从 {} 导入 {} 台设备，跳过 {} 台无局域网凭据的设备",
-                            report.region,
-                            report.imported,
-                            report.skipped.len()
-                        )
+                let finalize = |snapshot: cloud::CloudImportSnapshot,
+                                session_to_remember: Option<cloud::Session>|
+                 -> crate::Result<Finish> {
+                    if allow_home_selection && snapshot.homes.len() > 1 {
+                        return Ok(Finish::ChooseHome(PendingImport {
+                            snapshot,
+                            session_to_remember,
+                            bridged,
+                        }));
                     }
+                    let report = snapshot.apply(&engine, None, bridged)?;
+                    Ok(Finish::Done(
+                        summarize_import_report(&report),
+                        session_to_remember,
+                    ))
                 };
                 let (region, offer_remember, renewing_login, try_other_regions) = match login {
                     Login::Saved => {
                         if let Some(saved) = cloud::Session::load(&engine.store.vault)? {
                             let region = saved.region().to_owned();
-                            match backend.import(&saved, &engine, &cancel, bridged, false) {
-                                Ok(report) => return Ok((summarize(&report), None)),
+                            match backend.fetch_snapshot(&saved, &cancel, false) {
+                                Ok(snapshot) => return finalize(snapshot, None),
                                 Err(crate::Error::CloudSessionExpired) => {
                                     if cancel.load(Ordering::Relaxed) {
                                         return Err(crate::Error::Validation("导入已取消".into()));
@@ -264,23 +311,49 @@ impl ImportJob {
                     return Err(crate::Error::Validation("导入已取消".into()));
                 }
                 job.set(generation, Progress::Importing);
-                let report =
-                    backend.import(&session, &engine, &cancel, bridged, try_other_regions)?;
-                session.set_region(report.region.clone());
-                Ok((summarize(&report), offer_remember.then_some(session)))
+                let snapshot = backend.fetch_snapshot(&session, &cancel, try_other_regions)?;
+                session.set_region(snapshot.region.clone());
+                finalize(snapshot, offer_remember.then_some(session))
             })();
             let mut state = job.0.lock().unwrap();
             if state.generation != generation {
                 return;
             }
             state.progress = match result {
-                Ok((text, session)) => {
+                Ok(Finish::Done(text, session)) => {
                     state.session_to_remember = session;
                     Progress::Done(text)
+                }
+                Ok(Finish::ChooseHome(pending)) => {
+                    let homes = pending.snapshot.homes.clone();
+                    let total_devices = pending.snapshot.devices.len();
+                    state.pending_import = Some(pending);
+                    Progress::ChooseHome {
+                        homes,
+                        total_devices,
+                    }
                 }
                 Err(error) => Progress::Failed(error.to_string()),
             };
         });
+    }
+}
+
+fn summarize_import_report(report: &cloud::ImportReport) -> String {
+    if crate::localization::english() {
+        format!(
+            "Imported {} devices from {}; skipped {} without LAN credentials or excluded",
+            report.imported,
+            report.region,
+            report.skipped.len()
+        )
+    } else {
+        format!(
+            "已从 {} 导入 {} 台设备，跳过 {} 台不可直连或未选中的设备",
+            report.region,
+            report.imported,
+            report.skipped.len()
+        )
     }
 }
 
@@ -292,14 +365,12 @@ trait CloudBackend: Send + 'static {
         region: &str,
         cancelled: &AtomicBool,
     ) -> crate::Result<cloud::Session>;
-    fn import(
+    fn fetch_snapshot(
         &self,
         session: &cloud::Session,
-        engine: &Engine,
         cancelled: &AtomicBool,
-        bridged: bool,
         try_other_regions: bool,
-    ) -> crate::Result<cloud::ImportReport>;
+    ) -> crate::Result<cloud::CloudImportSnapshot>;
 }
 
 struct RealCloud;
@@ -316,15 +387,13 @@ impl CloudBackend for RealCloud {
     ) -> crate::Result<cloud::Session> {
         cloud::wait(ticket, region, cancelled)
     }
-    fn import(
+    fn fetch_snapshot(
         &self,
         session: &cloud::Session,
-        engine: &Engine,
         cancelled: &AtomicBool,
-        bridged: bool,
         try_other_regions: bool,
-    ) -> crate::Result<cloud::ImportReport> {
-        session.import_with_default(engine, cancelled, bridged, try_other_regions)
+    ) -> crate::Result<cloud::CloudImportSnapshot> {
+        session.fetch_import_snapshot(cancelled, try_other_regions)
     }
 }
 
@@ -335,10 +404,19 @@ mod tests {
 
     #[derive(Clone)]
     struct StubCloud {
-        imports: Arc<Mutex<VecDeque<crate::Result<cloud::ImportReport>>>>,
+        snapshots: Arc<Mutex<VecDeque<crate::Result<cloud::CloudImportSnapshot>>>>,
         used_tokens: Arc<Mutex<Vec<(String, String, bool)>>>,
         qr_requests: Arc<Mutex<usize>>,
         on_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    fn empty_snapshot(region: &str) -> cloud::CloudImportSnapshot {
+        cloud::CloudImportSnapshot {
+            region: region.into(),
+            homes: vec![],
+            devices: vec![],
+            skipped: vec![],
+        }
     }
 
     impl CloudBackend for StubCloud {
@@ -366,26 +444,22 @@ mod tests {
             }
             Ok(cloud::Session::fixture(region, "scanned-token"))
         }
-        fn import(
+        fn fetch_snapshot(
             &self,
             session: &cloud::Session,
-            _engine: &Engine,
             _cancelled: &AtomicBool,
-            _bridged: bool,
             try_other_regions: bool,
-        ) -> crate::Result<cloud::ImportReport> {
+        ) -> crate::Result<cloud::CloudImportSnapshot> {
             self.used_tokens.lock().unwrap().push((
                 session.service_token().to_owned(),
                 session.region().to_owned(),
                 try_other_regions,
             ));
-            self.imports.lock().unwrap().pop_front().unwrap_or_else(|| {
-                Ok(cloud::ImportReport {
-                    imported: 1,
-                    skipped: vec![],
-                    region: session.region().to_owned(),
-                })
-            })
+            self.snapshots
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(empty_snapshot(session.region())))
         }
     }
 
@@ -415,14 +489,10 @@ mod tests {
         assert_eq!(job.saved_region().as_deref(), Some("de"));
 
         let backend = StubCloud {
-            imports: Arc::new(Mutex::new(VecDeque::from([
+            snapshots: Arc::new(Mutex::new(VecDeque::from([
                 Err(crate::Error::Timeout),
                 Err(crate::Error::CloudSessionExpired),
-                Ok(cloud::ImportReport {
-                    imported: 2,
-                    skipped: vec![],
-                    region: "de".into(),
-                }),
+                Ok(empty_snapshot("de")),
             ]))),
             used_tokens: Arc::new(Mutex::new(Vec::new())),
             qr_requests: Arc::new(Mutex::new(0)),
@@ -430,14 +500,14 @@ mod tests {
         };
 
         // A transient failure preserves the remembered login.
-        job.start_with_backend(engine.clone(), Login::Saved, true, backend.clone());
+        job.start_with_backend(engine.clone(), Login::Saved, true, true, backend.clone());
         assert!(wait_until_finished(&job).unwrap().is_err());
         assert_eq!(job.saved_region().as_deref(), Some("de"));
         assert!(cloud::Session::load(&engine.store.vault).unwrap().is_some());
         assert_eq!(*backend.qr_requests.lock().unwrap(), 0);
 
         // An expired login clears the stale session, fetches one QR code, and finishes importing.
-        job.start_with_backend(engine.clone(), Login::Saved, true, backend.clone());
+        job.start_with_backend(engine.clone(), Login::Saved, true, true, backend.clone());
         let outcome = wait_until_finished(&job).unwrap();
         assert!(outcome.is_ok());
         assert_eq!(*backend.qr_requests.lock().unwrap(), 1);
@@ -463,7 +533,7 @@ mod tests {
         let engine = Arc::new(Engine::new(store, false));
         let job = Arc::new(ImportJob::default());
         let backend = StubCloud {
-            imports: Arc::new(Mutex::new(VecDeque::from([
+            snapshots: Arc::new(Mutex::new(VecDeque::from([
                 Err(crate::Error::CloudSessionExpired),
                 Err(crate::Error::CloudSessionExpired),
             ]))),
@@ -471,9 +541,130 @@ mod tests {
             qr_requests: Arc::new(Mutex::new(0)),
             on_wait: None,
         };
-        job.start_with_backend(engine, Login::Saved, true, backend.clone());
+        job.start_with_backend(engine, Login::Saved, true, true, backend.clone());
         assert!(wait_until_finished(&job).unwrap().is_err());
         assert_eq!(*backend.qr_requests.lock().unwrap(), 1);
         assert!(!job.can_remember());
+    }
+
+    #[test]
+    fn multi_home_snapshot_prompts_home_selection_and_filters_devices() {
+        let store = Arc::new(crate::Store::memory());
+        cloud::Session::fixture("cn", "remembered-token")
+            .remember(&store.vault)
+            .unwrap();
+        let engine = Arc::new(Engine::new(store, false));
+        let job = Arc::new(ImportJob::default());
+        let valid_token = "00112233445566778899aabbccddeeff";
+        let parsed_token = crate::packet::Token::parse(valid_token).unwrap();
+        engine
+            .import(
+                crate::Device {
+                    did: "2".into(),
+                    name: "老家旧云端灯".into(),
+                    model: "yeelink.light.lamp4".into(),
+                    host: "192.168.2.10".parse().unwrap(),
+                    room: String::new(),
+                    port: crate::packet::PORT,
+                    bridged: false,
+                },
+                &parsed_token,
+            )
+            .unwrap();
+        engine
+            .store
+            .set_device_meta(
+                "2",
+                crate::store::DeviceMeta {
+                    cloud_pid: Some(0),
+                    added_via: Some("cloud".into()),
+                    spec_type: None,
+                    cloud_online: Some(false),
+                },
+            )
+            .unwrap();
+        engine
+            .import(
+                crate::Device {
+                    did: "4".into(),
+                    name: "老家手动灯".into(),
+                    model: "yeelink.light.lamp4".into(),
+                    host: "192.168.2.11".parse().unwrap(),
+                    room: String::new(),
+                    port: crate::packet::PORT,
+                    bridged: false,
+                },
+                &parsed_token,
+            )
+            .unwrap();
+        engine
+            .store
+            .set_device_meta(
+                "4",
+                crate::store::DeviceMeta {
+                    cloud_pid: None,
+                    added_via: Some("manual".into()),
+                    spec_type: None,
+                    cloud_online: None,
+                },
+            )
+            .unwrap();
+        let snapshot = cloud::build_import_snapshot(
+            "cn",
+            &[
+                serde_json::json!({"did":"1","name":"主家灯","model":"yeelink.light.lamp4","token":valid_token,"localip":"192.168.1.10","isOnline":true}),
+                serde_json::json!({"did":"2","name":"老家灯","model":"yeelink.light.lamp4","token":valid_token,"localip":"192.168.2.10","isOnline":false}),
+                serde_json::json!({"did":"3","name":"蓝牙灯","model":"yeelink.light.ble1","pid":6,"token":valid_token,"localip":"192.168.3.10"}),
+                serde_json::json!({"did":"4","name":"老家手动灯","model":"yeelink.light.lamp4","token":valid_token,"localip":"192.168.2.11","isOnline":true}),
+            ],
+            &serde_json::json!({
+                "homelist": [
+                    {"id":"home-a","name":"主家","roomlist":[{"name":"客厅","dids":["1"]}]},
+                    {"id":"home-b","name":"老家","dids":["2","4"]},
+                    {"id":"home-c","name":"只有蓝牙","dids":["3"]}
+                ]
+            }),
+        );
+        assert_eq!(snapshot.homes.len(), 2);
+        let backend = StubCloud {
+            snapshots: Arc::new(Mutex::new(VecDeque::from([Ok(snapshot)]))),
+            used_tokens: Arc::new(Mutex::new(Vec::new())),
+            qr_requests: Arc::new(Mutex::new(0)),
+            on_wait: None,
+        };
+        job.start_with_backend(engine.clone(), Login::Saved, true, true, backend);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut prompted = false;
+        while std::time::Instant::now() < deadline {
+            if let Progress::ChooseHome {
+                homes,
+                total_devices,
+            } = job.snapshot()
+            {
+                assert_eq!(homes.len(), 2);
+                assert_eq!(total_devices, 3);
+                prompted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(prompted);
+        job.select_home(&engine, Some("home-a".into()));
+        assert!(wait_until_finished(&job).unwrap().is_ok());
+        let mut dids: Vec<_> = engine
+            .store
+            .config()
+            .devices
+            .into_iter()
+            .map(|d| d.did)
+            .collect();
+        dids.sort();
+        assert_eq!(dids, vec!["1", "4"]);
+        assert_eq!(
+            engine.store.device_meta("1").unwrap().cloud_online,
+            Some(true)
+        );
+        let skipped = engine.store.config().skipped;
+        assert!(skipped.iter().any(|s| s.reason == "otherHome"));
     }
 }

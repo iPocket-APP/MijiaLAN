@@ -308,6 +308,7 @@ async fn status(State(wizard): State<Arc<Wizard>>) -> impl IntoResponse {
         Progress::Fetching => ("fetching", None, None),
         Progress::Waiting(ticket) => ("waiting", None, qr_svg(&ticket.login_url)),
         Progress::Importing => ("importing", None, None),
+        Progress::ChooseHome { .. } => ("importing", None, None),
         Progress::Done(text) => ("done", Some(text), None),
         Progress::Failed(message) => ("failed", Some(message), None),
     };

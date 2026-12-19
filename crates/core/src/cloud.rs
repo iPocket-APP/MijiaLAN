@@ -433,7 +433,15 @@ impl Session {
         bridged: bool,
         try_other_regions: bool,
     ) -> Result<ImportReport> {
-        let mut report = ImportReport::default();
+        let snapshot = self.fetch_import_snapshot(cancelled, try_other_regions)?;
+        snapshot.apply(engine, None, bridged)
+    }
+
+    pub fn fetch_import_snapshot(
+        &self,
+        cancelled: &AtomicBool,
+        try_other_regions: bool,
+    ) -> Result<CloudImportSnapshot> {
         let mut order = vec![self.region.as_str()];
         if try_other_regions {
             order.extend(regions().iter().copied().filter(|r| *r != self.region));
@@ -459,66 +467,217 @@ impl Session {
                 Err(Error::CloudSessionExpired) => return Err(Error::CloudSessionExpired),
                 result => result.unwrap_or(Value::Null),
             };
-            let mut skipped_records = Vec::new();
-            for item in list {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(Error::Validation("导入已取消".into()));
+            return Ok(build_import_snapshot(region, list, &rooms));
+        }
+        Ok(CloudImportSnapshot {
+            region: self.region.clone(),
+            homes: Vec::new(),
+            devices: Vec::new(),
+            skipped: Vec::new(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudHome {
+    pub id: String,
+    pub name: String,
+    pub device_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CloudImportEntry {
+    pub parsed: ParsedCloudDevice,
+    pub room: String,
+    pub home_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CloudImportSnapshot {
+    pub region: String,
+    pub homes: Vec<CloudHome>,
+    pub devices: Vec<CloudImportEntry>,
+    pub skipped: Vec<SkippedCloudDevice>,
+}
+
+impl CloudImportSnapshot {
+    pub fn apply(
+        &self,
+        engine: &Engine,
+        selected_home_id: Option<&str>,
+        bridged: bool,
+    ) -> Result<ImportReport> {
+        let mut report = ImportReport {
+            imported: 0,
+            skipped: Vec::new(),
+            region: self.region.clone(),
+        };
+        let mut skipped_records = Vec::new();
+        for skipped in &self.skipped {
+            if skipped.unsupported_lan && !skipped.did.is_empty() {
+                let _ = engine.remove(&skipped.did);
+            }
+            if !skipped.model.is_empty() {
+                skipped_records.push(SkippedDeviceRecord {
+                    model: skipped.model.clone(),
+                    reason: skipped.reason_code.to_owned(),
+                });
+            }
+            report.skipped.push(skipped.name.clone());
+        }
+        for entry in &self.devices {
+            let parsed = &entry.parsed;
+            if let Some(target) = selected_home_id
+                && entry.home_id.as_deref() != Some(target)
+            {
+                if engine
+                    .store
+                    .device_meta(&parsed.did)
+                    .and_then(|m| m.added_via)
+                    .as_deref()
+                    != Some("manual")
+                {
+                    let _ = engine.remove(&parsed.did);
                 }
-                match classify_cloud_device(item) {
-                    Ok(parsed) => {
-                        let mut room = String::new();
-                        for home in rooms["homelist"].as_array().into_iter().flatten() {
-                            for r in home["roomlist"].as_array().into_iter().flatten() {
-                                if r["dids"].as_array().is_some_and(|dids| {
-                                    dids.iter().any(|d| d.as_str() == Some(&parsed.did))
-                                }) {
-                                    room = r["name"].as_str().unwrap_or_default().into();
-                                }
-                            }
-                        }
-                        let did = parsed.did.clone();
-                        engine.import(
-                            Device {
-                                did: parsed.did,
-                                name: parsed.name,
-                                model: parsed.model,
-                                host: parsed.host,
-                                room,
-                                port: crate::packet::PORT,
-                                bridged,
-                            },
-                            &parsed.token,
-                        )?;
-                        let _ = engine.store.set_device_meta(
-                            &did,
-                            DeviceMeta {
-                                cloud_pid: parsed.cloud_pid,
-                                added_via: Some("cloud".into()),
-                                spec_type: parsed.spec_type,
-                            },
-                        );
-                        report.imported += 1;
-                    }
-                    Err(skipped) => {
-                        if skipped.unsupported_lan && !skipped.did.is_empty() {
-                            let _ = engine.remove(&skipped.did);
-                        }
-                        if !skipped.model.is_empty() {
-                            skipped_records.push(SkippedDeviceRecord {
-                                model: skipped.model,
-                                reason: skipped.reason_code.to_owned(),
-                            });
-                        }
-                        report.skipped.push(skipped.name);
-                    }
+                if !parsed.model.is_empty() {
+                    skipped_records.push(SkippedDeviceRecord {
+                        model: parsed.model.clone(),
+                        reason: "otherHome".into(),
+                    });
+                }
+                report.skipped.push(parsed.name.clone());
+                continue;
+            }
+            let did = parsed.did.clone();
+            engine.import(
+                Device {
+                    did: parsed.did.clone(),
+                    name: parsed.name.clone(),
+                    model: parsed.model.clone(),
+                    host: parsed.host,
+                    room: entry.room.clone(),
+                    port: crate::packet::PORT,
+                    bridged,
+                },
+                &parsed.token,
+            )?;
+            let _ = engine.store.set_device_meta(
+                &did,
+                DeviceMeta {
+                    cloud_pid: parsed.cloud_pid,
+                    added_via: Some("cloud".into()),
+                    spec_type: parsed.spec_type.clone(),
+                    cloud_online: parsed.cloud_online,
+                },
+            );
+            report.imported += 1;
+        }
+        let _ = engine.store.update(|c| c.skipped = skipped_records);
+        Ok(report)
+    }
+}
+
+struct HomeMembership {
+    home_order: Vec<(String, String)>,
+    did_home: std::collections::HashMap<String, String>,
+    did_room: std::collections::HashMap<String, String>,
+}
+
+fn parse_home_rooms(rooms: &Value) -> HomeMembership {
+    let mut membership = HomeMembership {
+        home_order: Vec::new(),
+        did_home: std::collections::HashMap::new(),
+        did_room: std::collections::HashMap::new(),
+    };
+    for home in rooms["homelist"].as_array().into_iter().flatten() {
+        let home_id = json_id_string(&home["id"]);
+        let home_name = home["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if crate::localization::english() {
+                    "Unnamed Home".into()
+                } else {
+                    "未命名家庭".into()
+                }
+            });
+        if !home_id.is_empty() && !membership.home_order.iter().any(|(id, _)| id == &home_id) {
+            membership.home_order.push((home_id.clone(), home_name));
+        }
+        for r in home["roomlist"].as_array().into_iter().flatten() {
+            let room_name = r["name"].as_str().unwrap_or_default().to_owned();
+            for did_val in r["dids"].as_array().into_iter().flatten() {
+                let did = json_id_string(did_val);
+                if did.is_empty() {
+                    continue;
+                }
+                if !home_id.is_empty() {
+                    membership.did_home.insert(did.clone(), home_id.clone());
+                }
+                if !room_name.is_empty() {
+                    membership.did_room.insert(did, room_name.clone());
                 }
             }
-            let _ = engine.store.update(|c| c.skipped = skipped_records);
-            report.region = region.into();
-            return Ok(report);
         }
-        report.region = self.region.clone();
-        Ok(report)
+        for did_val in home["dids"].as_array().into_iter().flatten() {
+            let did = json_id_string(did_val);
+            if !did.is_empty() && !home_id.is_empty() {
+                membership
+                    .did_home
+                    .entry(did)
+                    .or_insert_with(|| home_id.clone());
+            }
+        }
+    }
+    membership
+}
+
+pub fn build_import_snapshot(region: &str, list: &[Value], rooms: &Value) -> CloudImportSnapshot {
+    let membership = parse_home_rooms(rooms);
+    let mut devices = Vec::new();
+    let mut skipped = Vec::new();
+    let mut home_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for item in list {
+        match classify_cloud_device(item) {
+            Ok(parsed) => {
+                let home_id = membership.did_home.get(&parsed.did).cloned();
+                if let Some(hid) = &home_id {
+                    *home_counts.entry(hid.clone()).or_default() += 1;
+                }
+                let room = membership
+                    .did_room
+                    .get(&parsed.did)
+                    .cloned()
+                    .unwrap_or_default();
+                devices.push(CloudImportEntry {
+                    parsed,
+                    room,
+                    home_id,
+                });
+            }
+            Err(skip) => skipped.push(skip),
+        }
+    }
+    let homes = membership
+        .home_order
+        .into_iter()
+        .filter_map(|(id, name)| {
+            let device_count = *home_counts.get(&id)?;
+            (device_count > 0).then_some(CloudHome {
+                id,
+                name,
+                device_count,
+            })
+        })
+        .collect();
+    CloudImportSnapshot {
+        region: region.into(),
+        homes,
+        devices,
+        skipped,
     }
 }
 
@@ -557,7 +716,7 @@ pub struct ImportReport {
     pub region: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ParsedCloudDevice {
     pub did: String,
     pub name: String,
@@ -566,6 +725,7 @@ pub struct ParsedCloudDevice {
     pub token: Token,
     pub cloud_pid: Option<u32>,
     pub spec_type: Option<String>,
+    pub cloud_online: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,8 +757,42 @@ fn json_pid(value: &Value) -> Option<u32> {
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
 }
 
+/// Identifies device categories that do not support direct local LAN control (UDP 54321 miIO).
+/// Intentionally keeps `gateway` importable to preserve existing behavior; HomeKit excludes it separately.
+pub fn unsupported_lan_category(model: &str, spec_type: Option<&str>) -> Option<&'static str> {
+    if let Some(spec_type) = spec_type
+        && let Some(rest) = spec_type.strip_prefix("urn:miot-spec-v2:device:")
+        && let Some(kind) = rest.split(':').next()
+    {
+        return match kind {
+            "router" => Some("router"),
+            "speaker" => Some("speaker"),
+            "television" => Some("television"),
+            "stb" => Some("stb"),
+            "tv-box" => Some("tv-box"),
+            "split-tv" => Some("split-tv"),
+            "camera" => Some("camera"),
+            "video-doorbell" => Some("video-doorbell"),
+            "control-panel" => Some("control-panel"),
+            "lock" => Some("lock"),
+            _ => None,
+        };
+    }
+    let segment = model.split('.').nth(1).unwrap_or_default();
+    match segment {
+        "router" => Some("router"),
+        "wifispeaker" | "speaker" => Some("speaker"),
+        "tv" | "mitv" => Some("television"),
+        "camera" => Some("camera"),
+        "doorbell" => Some("video-doorbell"),
+        "lock" => Some("lock"),
+        "controller" if model.ends_with(".oh4w") => Some("control-panel"),
+        _ => None,
+    }
+}
+
 /// Classifies one Xiaomi cloud `home/device_list` item, filtering non-LAN protocols (`pid` 3/6/15/16/17,
-/// `blt.*`, `group.*`, and gateway subdevices) before validating LAN token and IPv4 address.
+/// `blt.*`, `group.*`, gateway subdevices, and non-LAN device categories) before validating LAN token and IPv4 address.
 pub fn classify_cloud_device(
     item: &Value,
 ) -> std::result::Result<ParsedCloudDevice, SkippedCloudDevice> {
@@ -607,6 +801,11 @@ pub fn classify_cloud_device(
     let model = item["model"].as_str().unwrap_or_default().trim().to_owned();
     let parent = json_id_string(&item["parent_id"]);
     let pid = json_pid(&item["pid"]);
+    let spec_type = item["spec_type"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let skip = |reason_code: &'static str, unsupported_lan: bool| SkippedCloudDevice {
         did: did.clone(),
@@ -634,6 +833,9 @@ pub fn classify_cloud_device(
     if (!parent.is_empty() && parent != "0") || pid == Some(3) {
         return Err(skip("gatewaySubdevice", true));
     }
+    if unsupported_lan_category(&model, spec_type.as_deref()).is_some() {
+        return Err(skip("unsupportedLanCategory", true));
+    }
     let Some(token) = item["token"].as_str().and_then(|t| Token::parse(t).ok()) else {
         return Err(skip("missingToken", false));
     };
@@ -647,11 +849,7 @@ pub fn classify_cloud_device(
     if model.is_empty() {
         return Err(skip("other", false));
     }
-    let spec_type = item["spec_type"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let cloud_online = item.get("isOnline").and_then(Value::as_bool);
     Ok(ParsedCloudDevice {
         did,
         name,
@@ -660,6 +858,7 @@ pub fn classify_cloud_device(
         token,
         cloud_pid: pid,
         spec_type,
+        cloud_online,
     })
 }
 

@@ -1068,6 +1068,24 @@ impl Dashboard {
                 cx,
             ));
         if let Some(error) = &state.error {
+            let cloud_offline = !state.online
+                && !error.contains("Token")
+                && !error.contains("凭据")
+                && !error.contains("校验")
+                && !error.contains("权限")
+                && !error.contains("54321")
+                && self
+                    .engine
+                    .probe_diagnostics()
+                    .get(&state.device.did)
+                    .and_then(|p| p.last_seen)
+                    .is_none()
+                && self
+                    .engine
+                    .store
+                    .device_meta(&state.device.did)
+                    .and_then(|m| m.cloud_online)
+                    == Some(false);
             content = content.child(
                 div()
                     .flex()
@@ -1078,7 +1096,11 @@ impl Dashboard {
                     .text_sm()
                     .bg(cx.theme().accent)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(t("设备离线")))
-                    .child(t(error)),
+                    .child(if cloud_offline {
+                        t("导入时在米家云端即显示离线（可能已断电或未联网）")
+                    } else {
+                        t(error)
+                    }),
             );
         } else if state.spec.properties.is_empty() {
             content = content.child(div().child(t("正在获取设备规格…")));
@@ -1361,6 +1383,67 @@ impl Dashboard {
     fn login_page(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.session.borrow().login.can_remember() {
             return self.import_complete(cx).into_any_element();
+        }
+        if let mijialan_core::import_job::Progress::ChooseHome {
+            homes,
+            total_devices,
+        } = self.session.borrow().login.snapshot()
+        {
+            let mut choices = div().flex().flex_col().gap_2();
+            for (idx, home) in homes.into_iter().enumerate() {
+                let home_id = home.id.clone();
+                let label_text = if mijialan_core::localization::english() {
+                    format!("{} ({} devices)", home.name, home.device_count)
+                } else {
+                    format!("{}（{} 台）", home.name, home.device_count)
+                };
+                choices = choices.child(
+                    Button::new(SharedString::from(format!("choose-home:{idx}")))
+                        .primary()
+                        .label(label_text)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.session
+                                .borrow()
+                                .login
+                                .select_home(&this.engine, Some(home_id.clone()));
+                            cx.notify();
+                        })),
+                );
+            }
+            let all_label = if mijialan_core::localization::english() {
+                format!("Import all homes ({total_devices} devices)")
+            } else {
+                format!("导入全部家庭（共 {total_devices} 台）")
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(self.heading(
+                    "选择米家家庭",
+                    "检测到多个米家家庭，请选择当前局域网所在的家庭。",
+                    cx,
+                ))
+                .child(choices)
+                .child(
+                    Button::new("choose-home-all")
+                        .label(all_label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.borrow().login.select_home(&this.engine, None);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("cancel-login-choose-home")
+                        .label(t("取消导入"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.borrow().login.cancel();
+                            this.qr = None;
+                            this.status = "导入已取消".into();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
         }
         let mut regions = div().flex().flex_wrap().gap_2();
         for region in cloud::regions() {
@@ -2311,6 +2394,14 @@ impl Dashboard {
                     );
                 }
                 LocalEnvironmentHintKind::NetworkIsolation { .. } => {
+                    header = header.child(
+                        Button::new(SharedString::from(format!("wide-hint-rescan-{idx}")))
+                            .label(t("重新扫描"))
+                            .disabled(self.busy > 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                    );
+                }
+                LocalEnvironmentHintKind::LanDiscoveryBlocked { .. } => {
                     header = header.child(
                         Button::new(SharedString::from(format!("wide-hint-rescan-{idx}")))
                             .label(t("重新扫描"))

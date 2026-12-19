@@ -48,9 +48,10 @@ pub struct LocalIpv4Interface {
     pub address: u32,
     pub netmask: u32,
     pub is_tunnel: bool,
+    pub is_virtual: bool,
 }
 
-fn is_routable_local_ipv4(address: u32) -> bool {
+pub(crate) fn is_routable_local_ipv4(address: u32) -> bool {
     if address == 0 {
         return false;
     }
@@ -63,6 +64,48 @@ fn is_routable_local_ipv4(address: u32) -> bool {
     true
 }
 
+pub fn is_tunnel_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let prefixes = ["utun", "ppp", "ipsec", "tun", "tap", "wg", "tailscale"];
+    let needles = [
+        "wintun",
+        "clash",
+        "mihomo",
+        "flclash",
+        "sing-box",
+        "singbox",
+        "wireguard",
+        "openvpn",
+        "zerotier",
+        "nekobox",
+        "nekoray",
+        "v2ray",
+    ];
+    prefixes.iter().any(|p| lower.starts_with(p))
+        || needles.iter().any(|n| lower.contains(n))
+        || lower == "meta"
+        || lower.starts_with("meta ")
+        || lower.starts_with("meta-")
+        || lower.starts_with("meta_")
+}
+
+pub fn is_virtual_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let needles = [
+        "vethernet",
+        "wsl",
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vboxnet",
+        "hyper-v",
+        "docker",
+    ];
+    needles.iter().any(|n| lower.contains(n))
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+}
+
 /// Reads active local IPv4 interfaces in memory to compute zero-privacy subnet relationships.
 /// Raw IP addresses and interface names are never serialized into uploaded diagnostic payloads.
 pub fn active_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
@@ -71,7 +114,7 @@ pub fn active_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
     };
     let mut result = Vec::new();
     for iface in addrs {
-        if iface.is_loopback() {
+        if iface.is_loopback() || iface.oper_status != if_addrs::IfOperStatus::Up {
             continue;
         }
         let if_addrs::IfAddr::V4(v4) = iface.addr else {
@@ -83,22 +126,14 @@ pub fn active_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
         }
         let raw_mask = u32::from(v4.netmask);
         let netmask = if raw_mask == 0 { 0xFFFF_FF00 } else { raw_mask };
-        let lower = iface.name.to_ascii_lowercase();
-        let is_tunnel = lower.starts_with("utun")
-            || lower.starts_with("ppp")
-            || lower.starts_with("ipsec")
-            || lower.starts_with("tun")
-            || lower.starts_with("tap")
-            || lower.starts_with("wg")
-            || lower.starts_with("tailscale")
-            || lower.contains("wintun")
-            || lower.contains("clash")
-            || lower.contains("mihomo");
+        let is_tunnel = is_tunnel_interface_name(&iface.name);
+        let is_virtual = !is_tunnel && is_virtual_interface_name(&iface.name);
         result.push(LocalIpv4Interface {
             name: iface.name,
             address: ip,
             netmask,
             is_tunnel,
+            is_virtual,
         });
     }
     result
@@ -419,6 +454,7 @@ impl Engine {
                     .state(&device.did)
                     .map(|s| s.spec.spec_type)
                     .filter(|s| !s.is_empty()),
+                cloud_online: None,
             },
         );
         if let Some(fw) = client.diagnostics().firmware {
@@ -1353,6 +1389,10 @@ impl Engine {
                 let mut active: HashMap<String, std::thread::JoinHandle<bool>> = HashMap::new();
                 let mut discovery: Option<std::thread::JoinHandle<()>> = None;
                 let mut discovery_due = Instant::now() + Duration::from_secs(30);
+                let started_at = Instant::now();
+                let mut initial_discovery_triggered = false;
+                let mut initial_completed = 0usize;
+                let mut initial_failed = 0usize;
                 let mut last_wall = SystemTime::now();
                 let mut last_tick = Instant::now();
                 while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1377,6 +1417,12 @@ impl Engine {
                         .collect();
                     for did in completed {
                         let success = active.remove(&did).unwrap().join().unwrap_or(false);
+                        if !initial_discovery_triggered {
+                            initial_completed += 1;
+                            if !success {
+                                initial_failed += 1;
+                            }
+                        }
                         let entry = schedule.entry(did.clone()).or_insert((Instant::now(), 0));
                         entry.1 = if success { 0 } else { (entry.1 + 1).min(12) };
                         let delay = Duration::from_secs(if success {
@@ -1386,6 +1432,15 @@ impl Engine {
                         });
                         entry.0 = Instant::now() + delay;
                         engine.record_retry_schedule(&did, entry.1, delay);
+                    }
+                    if !initial_discovery_triggered
+                        && discovery.is_none()
+                        && started_at.elapsed() >= Duration::from_secs(3)
+                        && (initial_failed >= 2
+                            || (initial_failed >= 1 && initial_failed * 2 >= initial_completed))
+                    {
+                        discovery_due = Instant::now();
+                        initial_discovery_triggered = true;
                     }
                     // Discovery can bring forward an offline probe, including at the same IP.
                     // Leave an in-flight request pending until its result has been consumed.
@@ -1419,6 +1474,7 @@ impl Engine {
                             },
                         ));
                         discovery_due = Instant::now() + Duration::from_secs(300);
+                        initial_discovery_triggered = true;
                     }
                     let devices = engine.store.config().devices;
                     let included: std::collections::BTreeSet<_> =
@@ -1541,21 +1597,88 @@ pub(crate) fn probe_failure_kind(error: &Error) -> Option<&'static str> {
         Error::NoEncryptedReply => Some("helloWithoutEncryptedReply"),
         Error::Checksum => Some("checksumMismatch"),
         Error::InvalidToken => Some("invalidToken"),
-        Error::Io(io) => {
-            let msg = io.to_string().to_ascii_lowercase();
-            if msg.contains("unreachable")
-                || msg.contains("no route")
-                || msg.contains("host is down")
-            {
-                Some("hostUnreachable")
-            } else if msg.contains("permission") || msg.contains("denied") {
-                Some("permissionDenied")
-            } else {
-                Some("networkError")
+        Error::Io(io) => match io.kind() {
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused => {
+                Some("portRefused")
             }
-        }
+            std::io::ErrorKind::PermissionDenied => Some("permissionDenied"),
+            _ => {
+                let msg = io.to_string().to_ascii_lowercase();
+                if msg.contains("unreachable")
+                    || msg.contains("no route")
+                    || msg.contains("host is down")
+                {
+                    Some("hostUnreachable")
+                } else if msg.contains("permission") || msg.contains("denied") {
+                    Some("permissionDenied")
+                } else {
+                    Some("networkError")
+                }
+            }
+        },
         Error::Device { .. } => Some("deviceError"),
         Error::Response(_) => Some("badResponse"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_and_virtual_interface_classifiers_cover_windows_names() {
+        for tunnel in [
+            "utun3",
+            "Meta",
+            "meta-tun",
+            "sing-box",
+            "singbox0",
+            "FlClash",
+            "Clash Meta",
+            "mihomo",
+            "WireGuard Tunnel",
+            "wg0",
+            "OpenVPN TAP-Windows6",
+            "ZeroTier One",
+            "Tailscale",
+            "nekobox",
+            "v2rayN",
+            "wintun",
+        ] {
+            assert!(
+                is_tunnel_interface_name(tunnel),
+                "expected tunnel: {tunnel}"
+            );
+        }
+        assert!(!is_tunnel_interface_name("en0"));
+        assert!(!is_tunnel_interface_name("WLAN"));
+        assert!(!is_tunnel_interface_name("Ethernet"));
+        assert!(!is_tunnel_interface_name("metal"));
+
+        for virt in [
+            "vEthernet (WSL)",
+            "vEthernet (Default Switch)",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Network",
+            "vboxnet0",
+            "Hyper-V Virtual Ethernet",
+            "docker0",
+            "br-1234abcd",
+            "virbr0",
+        ] {
+            assert!(is_virtual_interface_name(virt), "expected virtual: {virt}");
+        }
+        assert!(!is_virtual_interface_name("WLAN"));
+    }
+
+    #[test]
+    fn probe_failure_kind_distinguishes_port_refused_and_permission_denied() {
+        let reset = Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let refused = Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        let denied = Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(probe_failure_kind(&reset), Some("portRefused"));
+        assert_eq!(probe_failure_kind(&refused), Some("portRefused"));
+        assert_eq!(probe_failure_kind(&denied), Some("permissionDenied"));
     }
 }

@@ -1035,6 +1035,7 @@ const UNSUPPORTED_HOME_CATEGORIES: &[&str] = &[
     "camera",
     "video-doorbell",
     "gateway",
+    "control-panel",
     "lock",
 ];
 

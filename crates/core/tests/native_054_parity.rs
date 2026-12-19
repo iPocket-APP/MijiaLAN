@@ -225,12 +225,67 @@ fn cloud_import_filters_non_lan_protocols_by_pid_and_id_prefixes() {
         "model": "yeelink.light.ceiling1",
         "token": valid_token,
         "localip": "192.168.31.42",
+        "isOnline": false,
         "spec_type": "urn:miot-spec-v2:device:light:0000A001:yeelink-ceiling1:1"
     }))
     .unwrap();
     assert_eq!(ok.cloud_pid, Some(8));
     assert_eq!(ok.did, "200");
     assert_eq!(ok.host, Ipv4Addr::new(192, 168, 31, 42));
+    assert_eq!(ok.cloud_online, Some(false));
+
+    // Non-LAN categories are skipped during import, while gateways remain importable.
+    for (model, spec_type) in [
+        (
+            "xiaomi.router.rd08",
+            "urn:miot-spec-v2:device:router:0000A036:xiaomi-rd08:1",
+        ),
+        (
+            "xiaomi.wifispeaker.oh2p",
+            "urn:miot-spec-v2:device:speaker:0000A015:xiaomi-oh2p:2",
+        ),
+        (
+            "xiaomi.tv.v1",
+            "urn:miot-spec-v2:device:television:0000A010:xiaomi-v1:2",
+        ),
+        (
+            "xiaomi.camera.cw701",
+            "urn:miot-spec-v2:device:camera:0000A01C:xiaomi-cw701:1",
+        ),
+        (
+            "xiaomi.controller.oh4w",
+            "urn:miot-spec-v2:device:control-panel:0000A099:xiaomi-oh4w:1",
+        ),
+        ("loock.lock.v1", ""),
+    ] {
+        let mut item = json!({
+            "did": "300",
+            "name": "Non-LAN",
+            "model": model,
+            "token": valid_token,
+            "localip": "192.168.31.50",
+        });
+        if !spec_type.is_empty() {
+            item["spec_type"] = json!(spec_type);
+        }
+        let skipped = classify_cloud_device(&item).unwrap_err();
+        assert_eq!(
+            skipped.reason_code, "unsupportedLanCategory",
+            "model={model}"
+        );
+        assert!(skipped.unsupported_lan, "model={model}");
+    }
+
+    let gateway = classify_cloud_device(&json!({
+        "did": "301",
+        "pid": 12,
+        "name": "有线网关",
+        "model": "xiaomi.gateway.hub1",
+        "token": valid_token,
+        "localip": "192.168.31.51",
+    }))
+    .unwrap();
+    assert_eq!(gateway.cloud_pid, Some(12));
 }
 
 #[test]

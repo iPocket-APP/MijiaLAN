@@ -44,6 +44,8 @@ pub struct DeviceMeta {
     pub added_via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_online: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +365,9 @@ impl Store {
             }
             if meta.spec_type.is_some() {
                 entry.spec_type = meta.spec_type;
+            }
+            if meta.cloud_online.is_some() {
+                entry.cloud_online = meta.cloud_online;
             }
         })
     }

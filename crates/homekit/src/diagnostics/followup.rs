@@ -99,8 +99,15 @@ pub fn evaluate_network_environment(
     devices: &[Device],
     interfaces: &[LocalIpv4Interface],
 ) -> NetworkEnvironmentSummary {
-    let lan_interfaces: Vec<&LocalIpv4Interface> =
-        interfaces.iter().filter(|i| !i.is_tunnel).collect();
+    let physical_lan: Vec<&LocalIpv4Interface> = interfaces
+        .iter()
+        .filter(|i| !i.is_tunnel && !i.is_virtual)
+        .collect();
+    let lan_interfaces: Vec<&LocalIpv4Interface> = if !physical_lan.is_empty() {
+        physical_lan
+    } else {
+        interfaces.iter().filter(|i| !i.is_tunnel).collect()
+    };
     let utun_active = interfaces.iter().any(|i| i.is_tunnel);
 
     let mut valid_hosts = Vec::new();
@@ -546,6 +553,8 @@ const ENVIRONMENT_ONLY_FINDINGS: &[&str] = &[
     "vpnOrTunnelInterfaceActive",
     "vpnTunnelActive",
     "lanBroadcastZeroResponses",
+    "lanDiscoveryBlocked",
+    "importedOfflineInCloud",
     "noConfiguredDevices",
 ];
 
@@ -678,6 +687,11 @@ pub enum LocalEnvironmentHintKind {
         different_subnet_count: usize,
         utun_active: bool,
     },
+    LanDiscoveryBlocked {
+        discovery_failed: bool,
+        has_online_devices: bool,
+        is_windows: bool,
+    },
     ProtocolAdaptationNeeded {
         models: Vec<String>,
     },
@@ -694,6 +708,7 @@ impl LocalEnvironmentHint {
             self.kind,
             LocalEnvironmentHintKind::TokenRejected { .. }
                 | LocalEnvironmentHintKind::NetworkIsolation { .. }
+                | LocalEnvironmentHintKind::LanDiscoveryBlocked { .. }
         )
     }
 
@@ -718,6 +733,35 @@ impl LocalEnvironmentHint {
                     "Offline devices on a different subnet".into()
                 } else {
                     "部分离线设备与本机不在同一网段".into()
+                }
+            }
+            LocalEnvironmentHintKind::LanDiscoveryBlocked {
+                discovery_failed,
+                is_windows,
+                ..
+            } => {
+                if *is_windows {
+                    if *discovery_failed {
+                        if en {
+                            "Windows firewall or network blocked LAN discovery".into()
+                        } else {
+                            "局域网广播发现失败（请检查 Windows 防火墙）".into()
+                        }
+                    } else if en {
+                        "LAN discovery received no replies (check Private network)".into()
+                    } else {
+                        "局域网广播发现无响应（请检查专用网络与防火墙）".into()
+                    }
+                } else if *discovery_failed {
+                    if en {
+                        "LAN broadcast discovery failed".into()
+                    } else {
+                        "局域网广播发现失败".into()
+                    }
+                } else if en {
+                    "LAN broadcast discovery received no replies".into()
+                } else {
+                    "局域网广播发现无响应".into()
                 }
             }
             LocalEnvironmentHintKind::ProtocolAdaptationNeeded { models } => {
@@ -783,6 +827,41 @@ impl LocalEnvironmentHint {
                     "本机开启了 VPN/代理隧道网卡，部分代理规则会拦截局域网 UDP 54321 通信。".into()
                 }
             }
+            LocalEnvironmentHintKind::LanDiscoveryBlocked {
+                discovery_failed,
+                has_online_devices,
+                is_windows,
+            } => {
+                if *is_windows {
+                    if *has_online_devices {
+                        if en {
+                            "Some devices respond directly, yet UDP 54321 discovery failed or got no replies. Switch the network profile to Private, allow MijiaLAN through Windows Defender Firewall (Private networks), and check router AP isolation.".into()
+                        } else {
+                            "有设备可单播直连，但局域网广播发现失败或无响应。请将当前网络改为「专用网络」，在 Windows Defender 防火墙中允许 MijiaLAN 通过专用网络，并检查路由器 AP 隔离。".into()
+                        }
+                    } else if *discovery_failed {
+                        if en {
+                            "Windows blocked or failed to send UDP 54321 discovery broadcasts. Allow MijiaLAN through Windows Defender Firewall (Private networks) and rescan.".into()
+                        } else {
+                            "Windows 拦截或未能发送局域网发现广播（UDP 54321），请在 Windows Defender 防火墙中允许 MijiaLAN 通过专用网络后重新扫描。".into()
+                        }
+                    } else if en {
+                        "No devices replied to UDP 54321 broadcast discovery. Ensure the network profile is Private, allow MijiaLAN in Windows Defender Firewall, and check router AP isolation.".into()
+                    } else {
+                        "局域网广播（UDP 54321）未收到任何响应。请确认网络为「专用网络」、Windows Defender 防火墙已放行 MijiaLAN，且路由器未开启 AP/访客隔离。".into()
+                    }
+                } else if *discovery_failed {
+                    if en {
+                        "Failed to broadcast on the LAN. Check Local Network / firewall permission and Wi-Fi connection, then rescan.".into()
+                    } else {
+                        "无法发送局域网广播，请检查系统「本地网络」权限/防火墙和 Wi-Fi 连接后重新扫描。".into()
+                    }
+                } else if en {
+                    "No devices replied to LAN broadcast discovery. Check Local Network permission, firewall rules, and router AP isolation.".into()
+                } else {
+                    "局域网广播未收到任何响应，请检查「本地网络」权限、防火墙设置及路由器 AP/访客隔离。".into()
+                }
+            }
             LocalEnvironmentHintKind::ProtocolAdaptationNeeded { models } => {
                 let list = models[..models.len().min(3)].join(", ");
                 if en {
@@ -802,6 +881,22 @@ pub fn local_environment_hints(
     engine: &Engine,
     home: &crate::HomeKit,
     interfaces_override: Option<&[LocalIpv4Interface]>,
+) -> Vec<LocalEnvironmentHint> {
+    local_environment_hints_with_discovery(
+        engine,
+        home,
+        interfaces_override,
+        None,
+        cfg!(target_os = "windows"),
+    )
+}
+
+pub fn local_environment_hints_with_discovery(
+    engine: &Engine,
+    home: &crate::HomeKit,
+    interfaces_override: Option<&[LocalIpv4Interface]>,
+    discovery_override: Option<&mijialan_core::engine::DiscoveryDiagnostics>,
+    is_windows: bool,
 ) -> Vec<LocalEnvironmentHint> {
     let states = engine.states();
     if states.is_empty() {
@@ -829,7 +924,7 @@ pub fn local_environment_hints(
         });
     }
 
-    // 2. Network / subnet / VPN isolation when at least one non-tokenRejected device is offline.
+    // 2. Network / subnet / VPN isolation and LAN broadcast discovery block when non-tokenRejected devices are offline.
     let non_token_offline: Vec<Device> = states
         .iter()
         .filter(|s| !s.online && !engine.is_token_rejected(&s.device.did))
@@ -850,6 +945,24 @@ pub fn local_environment_hints(
                     kind: LocalEnvironmentHintKind::NetworkIsolation {
                         different_subnet_count: diff,
                         utun_active: net.utun_active,
+                    },
+                });
+            }
+        }
+        let owned_discovery = if discovery_override.is_none() && !engine.is_demo() {
+            engine.discovery_diagnostics()
+        } else {
+            None
+        };
+        if let Some(disc) = discovery_override.or(owned_discovery.as_ref()) {
+            let discovery_failed = disc.outcome == "failed";
+            let zero_replies = disc.outcome == "completed" && disc.responding_count == Some(0);
+            if discovery_failed || zero_replies {
+                hints.push(LocalEnvironmentHint {
+                    kind: LocalEnvironmentHintKind::LanDiscoveryBlocked {
+                        discovery_failed,
+                        has_online_devices: states.iter().any(|s| s.online),
+                        is_windows,
                     },
                 });
             }

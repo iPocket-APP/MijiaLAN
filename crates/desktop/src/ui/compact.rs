@@ -250,6 +250,50 @@ fn issue(engine: &Engine, state: &DeviceState) -> (String, String, bool) {
             false,
         );
     }
+    if raw.contains("权限")
+        || raw.contains("Permission denied")
+        || raw.contains("Operation not permitted")
+    {
+        return (
+            l("本地网络受限", "Local Network Blocked"),
+            l(
+                "系统或防火墙拒绝访问本地网络，请检查防火墙/专用网络设置后重试。",
+                "Local network access was denied. Check firewall or Private network settings and retry.",
+            ),
+            true,
+        );
+    }
+    if raw.contains("54321") {
+        return (
+            l("端口拒绝连接", "LAN Port Refused"),
+            l(
+                "该 IP 设备在线但未开放局域网控制端口（54321），可能不支持局域网直连或 IP 已变更。",
+                "A device is online at this IP but refused LAN port 54321. It may not support direct LAN control or the IP changed.",
+            ),
+            false,
+        );
+    }
+    let never_seen = engine
+        .probe_diagnostics()
+        .get(&state.device.did)
+        .and_then(|p| p.last_seen)
+        .is_none();
+    if never_seen
+        && engine
+            .store
+            .device_meta(&state.device.did)
+            .and_then(|m| m.cloud_online)
+            == Some(false)
+    {
+        return (
+            l("云端离线", "Offline in Cloud"),
+            l(
+                "导入时在米家云端即显示离线（可能已断电或未联网）。通电联网后可重试。",
+                "This device was already offline in Xiaomi Home when imported (powered off or disconnected). Power it on and retry.",
+            ),
+            false,
+        );
+    }
     if raw.contains("No route") || raw.contains("unreachable") {
         return (
             l("无法连接", "Cannot Connect"),
@@ -669,6 +713,67 @@ impl Dashboard {
                 p.secondary,
             ))
             .child(self.compact_region_picker(cx));
+        if let mijialan_core::import_job::Progress::ChooseHome {
+            homes,
+            total_devices,
+        } = progress
+        {
+            body = body.child(label(
+                l(
+                    "检测到多个米家家庭，请选择当前局域网所在的家庭。",
+                    "Multiple Xiaomi Home households found. Choose the one on this LAN.",
+                ),
+                12.,
+                p.primary,
+            ));
+            let mut list = div().flex().flex_col().gap(px(8.));
+            for (idx, home) in homes.into_iter().enumerate() {
+                let home_id = home.id.clone();
+                let title = if mijialan_core::localization::english() {
+                    format!("{} ({} devices)", home.name, home.device_count)
+                } else {
+                    format!("{}（{} 台）", home.name, home.device_count)
+                };
+                list = list.child(
+                    self.compact_button(
+                        SharedString::from(format!("compact-choose-home:{idx}")),
+                        title,
+                        p,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.session
+                            .borrow()
+                            .login
+                            .select_home(&this.engine, Some(home_id.clone()));
+                        cx.notify();
+                    })),
+                );
+            }
+            let all_label = if mijialan_core::localization::english() {
+                format!("Import all homes ({total_devices} devices)")
+            } else {
+                format!("导入全部家庭（共 {total_devices} 台）")
+            };
+            body = body
+                .child(list)
+                .child(
+                    self.compact_button("compact-choose-home-all", all_label, p, false)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.borrow().login.select_home(&this.engine, None);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    self.compact_button("cancel-import-home", l("取消", "Cancel"), p, false)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.borrow().login.cancel();
+                            this.qr = None;
+                            this.go(this.guide_back(Page::Settings), cx);
+                        })),
+                );
+            return body.into_any_element();
+        }
         if let Some(path) = self.qr.clone() {
             body = body.child(
                 div().flex().justify_center().py(px(8.)).child(
@@ -4362,6 +4467,21 @@ impl Dashboard {
                     );
                 }
                 LocalEnvironmentHintKind::NetworkIsolation { .. } => {
+                    header = header.child(
+                        self.compact_button(
+                            SharedString::from(format!("compact-hint-rescan-{idx}")),
+                            l("重新扫描", "Rescan"),
+                            p,
+                            false,
+                        )
+                        .h(px(20.))
+                        .when(self.compact.scanning, |b| b.opacity(0.45))
+                        .when(!self.compact.scanning, |b| {
+                            b.on_click(cx.listener(|this, _, _, cx| this.compact_scan(cx)))
+                        }),
+                    );
+                }
+                LocalEnvironmentHintKind::LanDiscoveryBlocked { .. } => {
                     header = header.child(
                         self.compact_button(
                             SharedString::from(format!("compact-hint-rescan-{idx}")),

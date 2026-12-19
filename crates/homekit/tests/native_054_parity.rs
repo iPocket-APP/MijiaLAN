@@ -115,6 +115,7 @@ fn airfresh_maps_to_native_air_purifier_and_unsupported_categories_are_excluded(
         "camera",
         "video-doorbell",
         "gateway",
+        "control-panel",
         "lock",
     ] {
         let spec_json = json!({
@@ -298,6 +299,7 @@ fn enhanced_schema_2_upload_local_hints_and_three_state_verification() {
                 cloud_pid: Some(16),
                 added_via: Some("cloud".into()),
                 spec_type: Some("urn:miot-spec-v2:device:light:0000A001:lemesh-wy0a02:1".into()),
+                cloud_online: None,
             },
         )
         .unwrap();
@@ -324,12 +326,14 @@ fn enhanced_schema_2_upload_local_hints_and_three_state_verification() {
             address: u32::from(Ipv4Addr::new(192, 168, 31, 10)),
             netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
             is_tunnel: false,
+            is_virtual: false,
         },
         LocalIpv4Interface {
             name: "utun4".into(),
             address: u32::from(Ipv4Addr::new(198, 18, 0, 1)),
             netmask: u32::from(Ipv4Addr::new(255, 255, 0, 0)),
             is_tunnel: true,
+            is_virtual: false,
         },
     ];
     let follow_up = FollowUpContext {
@@ -402,6 +406,107 @@ fn enhanced_schema_2_upload_local_hints_and_three_state_verification() {
             utun_active: true
         }
     )));
+
+    // Windows OS version parsing and LAN discovery blocked hint (firewall / private network).
+    assert_eq!(
+        mijialan_homekit::diagnostics::coarse_os_version("Windows 10.0.22631"),
+        "10.0.22631"
+    );
+    let zero_disc = mijialan_core::engine::DiscoveryDiagnostics {
+        outcome: "completed",
+        responding_count: Some(0),
+        ..Default::default()
+    };
+    let win_hints = mijialan_homekit::diagnostics::local_environment_hints_with_discovery(
+        &engine,
+        &home,
+        Some(&ifaces),
+        Some(&zero_disc),
+        true,
+    );
+    let blocked = win_hints
+        .iter()
+        .find(|h| matches!(h.kind, LocalEnvironmentHintKind::LanDiscoveryBlocked { .. }))
+        .expect("expected LanDiscoveryBlocked hint");
+    assert!(blocked.is_self_service_actionable());
+    assert!(blocked.title().contains("专用网络") || blocked.title().contains("Private"));
+    assert!(blocked.detail().contains("Windows Defender"));
+
+    let mac_hints = mijialan_homekit::diagnostics::local_environment_hints_with_discovery(
+        &engine,
+        &home,
+        Some(&ifaces),
+        Some(&zero_disc),
+        false,
+    );
+    let mac_blocked = mac_hints
+        .iter()
+        .find(|h| matches!(h.kind, LocalEnvironmentHintKind::LanDiscoveryBlocked { .. }))
+        .expect("expected non-Windows LanDiscoveryBlocked hint");
+    assert!(!mac_blocked.detail().contains("Windows Defender"));
+
+    // Virtual adapters do not inflate ipv4Interfaces or falsely hide subnet mismatch.
+    let virtual_ifaces = vec![
+        LocalIpv4Interface {
+            name: "WLAN".into(),
+            address: u32::from(Ipv4Addr::new(192, 168, 31, 10)),
+            netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+            is_tunnel: false,
+            is_virtual: false,
+        },
+        LocalIpv4Interface {
+            name: "vEthernet (WSL)".into(),
+            address: u32::from(Ipv4Addr::new(192, 168, 50, 1)),
+            netmask: u32::from(Ipv4Addr::new(255, 255, 255, 0)),
+            is_tunnel: false,
+            is_virtual: true,
+        },
+    ];
+    let net_summary = mijialan_homekit::diagnostics::evaluate_network_environment(
+        &engine
+            .states()
+            .into_iter()
+            .map(|s| s.device)
+            .collect::<Vec<_>>(),
+        &virtual_ifaces,
+    );
+    assert_eq!(net_summary.ipv4_interfaces, 1);
+
+    // Report emits lanDiscoveryBlocked and importedOfflineInCloud findings when present.
+    engine.record_discovery_failure("permissionDenied");
+    let first_did = engine.states()[0].device.did.clone();
+    engine
+        .store
+        .set_device_meta(
+            &first_did,
+            mijialan_core::store::DeviceMeta {
+                cloud_online: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let disc_report = upload_report_with_context(
+        &engine,
+        &home,
+        &ApplicationInfo {
+            version: "0.5.4".into(),
+            build: "20".into(),
+            os_version: "Windows 10.0.22631".into(),
+        },
+        UploadPlatform::Windows,
+        None,
+        None,
+        Some(&virtual_ifaces),
+    );
+    let global_findings = disc_report["findings"].as_array().unwrap();
+    assert!(global_findings.iter().any(|v| v == "lanDiscoveryBlocked"));
+    assert!(
+        global_findings
+            .iter()
+            .any(|v| v == "importedOfflineInCloud")
+    );
+    assert_eq!(disc_report["macOS"], "10.0.22631");
+    assert_eq!(disc_report["platform"], "windows");
 
     // Code normalization & version comparison
     assert_eq!(

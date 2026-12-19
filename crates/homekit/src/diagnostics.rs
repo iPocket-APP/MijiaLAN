@@ -810,6 +810,9 @@ fn build_upload_and_baseline(
     };
 
     let has_offline_or_missing = annotated.iter().any(|e| !e.has_spec || !e.state.online);
+    let has_non_token_offline = annotated
+        .iter()
+        .any(|e| e.has_spec && !e.state.online && !engine.is_token_rejected(&e.state.device.did));
     if let Some(net) = &network_summary {
         if net.ipv4_interfaces == 0 && !annotated.is_empty() {
             push_global_finding("noLocalIPv4Interface");
@@ -817,6 +820,13 @@ fn build_upload_and_baseline(
         if net.utun_active && has_offline_or_missing {
             push_global_finding("vpnTunnelActive");
         }
+    }
+    if has_non_token_offline
+        && let Some(disc) = &discovery
+        && (disc.outcome == "failed"
+            || (disc.outcome == "completed" && disc.responding_count == Some(0)))
+    {
+        push_global_finding("lanDiscoveryBlocked");
     }
 
     let mut offline_count = 0usize;
@@ -1023,6 +1033,12 @@ fn build_upload_and_baseline(
         };
         if engine.is_unsupported_bluetooth_mesh(did) {
             add_finding("bluetoothMeshUnsupported");
+        }
+        if !state.online
+            && probe.and_then(|p| p.last_seen).is_none()
+            && meta.and_then(|m| m.cloud_online) == Some(false)
+        {
+            add_finding("importedOfflineInCloud");
         }
         if !state.online && subnet_rel == Some(SubnetRelation::DifferentSubnet) {
             add_finding("deviceOnDifferentSubnet");
