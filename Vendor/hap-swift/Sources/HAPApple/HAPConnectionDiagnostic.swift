@@ -48,6 +48,36 @@ public struct HAPConnectionDiagnostic: Encodable, Sendable {
         let receivedAt: Date
     }
 
+    /// Retention buckets ensure routine reconnects, secondary-controller traffic, and rejected
+    /// `/pair-setup` retries (such as `alreadyPaired`) cannot evict completed Pair-Setup or its
+    /// linked verification / accessory-database evidence before diagnostics export.
+    public enum RetentionBucket: CaseIterable, Sendable {
+        case completedPairSetup
+        case pairSetup
+        case linkedVerifyWithAccessories
+        case linkedVerify
+        case other
+
+        public var limit: Int {
+            switch self {
+            case .completedPairSetup: 8
+            case .pairSetup: 16
+            case .linkedVerifyWithAccessories: 12
+            case .linkedVerify: 12
+            case .other: 24
+            }
+        }
+    }
+
+    public var retentionBucket: RetentionBucket {
+        if completedPairSetup != nil { return .completedPairSetup }
+        if pairSetup != nil { return .pairSetup }
+        if verifiesPairSetupOnConnection != nil {
+            return requests["accessoryDatabase"] != nil ? .linkedVerifyWithAccessories : .linkedVerify
+        }
+        return .other
+    }
+
     public let connection: Int
     public let acceptedAt: Date
     public fileprivate(set) var readyAt: Date?

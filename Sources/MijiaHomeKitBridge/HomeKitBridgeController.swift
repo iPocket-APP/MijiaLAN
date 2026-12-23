@@ -592,9 +592,11 @@ public final class HomeKitBridgeController: ObservableObject {
             lastStoppedConnections += running.diagnosticConnections().map {
                 .init(listener: listener, deviceID: deviceID, transport: $0)
             }
-            let setup = lastStoppedConnections.filter { $0.transport.pairSetup != nil }.suffix(24)
-            let other = lastStoppedConnections.filter { $0.transport.pairSetup == nil }.suffix(24)
-            lastStoppedConnections = (Array(setup) + Array(other)).sorted {
+            var retained: [ConnectionDiagnostic] = []
+            for bucket in HAPConnectionDiagnostic.RetentionBucket.allCases {
+                retained += lastStoppedConnections.filter { $0.transport.retentionBucket == bucket }.suffix(bucket.limit)
+            }
+            lastStoppedConnections = retained.sorted {
                 ($0.listener, $0.transport.connection) < ($1.listener, $1.transport.connection)
             }
         }

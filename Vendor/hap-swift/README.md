@@ -143,3 +143,11 @@ Sensor readings do not move it, so a changing temperature cannot re-announce the
 and goes. `HAPAdvertiser.updateStateNumber` replaces the TXT record in place through the new
 `ServiceDiscovery.updateTXT` (`DNSServiceUpdateRecord` in vendored mdns-swift), and advertises the whole record
 where that is not possible. MijiaLAN persists the number in its bridge layout.
+
+### Diagnostic connection retention (2026-12-23)
+
+`HAPConnectionDiagnostic` classifies connections into five bounded retention buckets (`completedPairSetup`,
+`pairSetup`, `linkedVerifyWithAccessories`, `linkedVerify`, and `other`). `AppleTCPServer` retains closed
+and active diagnostics per bucket so routine reconnects, secondary-controller (home hub) sessions, or
+repeated rejected `/pair-setup` retries (`alreadyPaired`) cannot evict the completed `Pair-Setup` or its
+linked `Pair-Verify` / `GET /accessories` evidence.

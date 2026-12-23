@@ -24,6 +24,7 @@ enum ControlCenterSymbol {
     static let healthPot = available("mug", fallback: "cup.and.saucer")
     static let juicer = available("carrot", fallback: "leaf")
     static let airFryer = available("oven", fallback: "timer")
+    static let gateway = available("wifi.router", fallback: available("dot.radiowaves.left.and.right", fallback: "network"))
     static let keychainUnavailable = available("key.slash",
         fallback: available("lock.trianglebadge.exclamationmark", fallback: "lock.fill"))
 
@@ -71,6 +72,7 @@ enum DevicePresentation {
         case "health-pot": ControlCenterSymbol.healthPot
         case "juicer": ControlCenterSymbol.juicer
         case "air-fryer": ControlCenterSymbol.airFryer
+        case "gateway": ControlCenterSymbol.gateway
         default: "square.grid.2x2"
         }
     }
@@ -94,6 +96,9 @@ enum DevicePresentation {
             }
         }
         if let status = s.capability(s.schema.category, "status") { return status.formatted(s.value(status.id)) }
+        if s.isPassiveGateway { return L10n.tr("无局域网控制项", "No LAN Controls") }
+        if s.hasEmptyCapabilitySpec { return L10n.tr("无可控制项", "No Controls") }
+        if s.hasNoUsableCapabilities { return L10n.tr("功能暂未适配", "Controls Not Adapted") }
         return L10n.tr("状态未知", "Unknown State")
     }
 

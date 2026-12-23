@@ -346,6 +346,17 @@ function renderCountDelta(before: number, after: number, unit = ""): string {
 	return `<span class="mono">${before}${unit} → <strong>${after}${unit}</strong></span> <span class="badge ${cls} mono">${sign}</span>`;
 }
 
+function isSessionTransientFinding(code: string): boolean {
+	return (
+		code === "homeKitPairingAttempt" ||
+		code.startsWith("homeKitPairingAttempt:") ||
+		code.startsWith("homeKitPairingHomeResult:") ||
+		code === "homeKitResetOutcome" ||
+		code.startsWith("homeKitResetOutcome:") ||
+		code === "homeKitResetFailed"
+	);
+}
+
 function renderFollowUpAndDiffSection(
 	row: DiagnosticReportDetailRow,
 	payload: DiagnosticReportPayload,
@@ -366,17 +377,22 @@ function renderFollowUpAndDiffSection(
 			}
 		}
 
-		const currentFindings = new Set(payload.findings ?? []);
-		const baseFindingsList = parentPayload?.findings ?? followUp?.previousFindings ?? [];
+		const hasBaseline = parentPayload !== null || followUp?.previousFindings !== undefined;
+		const currentFindings = new Set(
+			(payload.findings ?? []).filter((f) => !isSessionTransientFinding(f)),
+		);
+		const baseFindingsList = (parentPayload?.findings ?? followUp?.previousFindings ?? []).filter(
+			(f) => !isSessionTransientFinding(f),
+		);
 		const baseFindings = new Set(baseFindingsList);
 
-		const resolvedFindings =
-			baseFindings.size > 0
-				? Array.from(baseFindings).filter((f) => !currentFindings.has(f))
-				: (followUp?.resolvedFindings ?? []);
+		const resolvedFindings = hasBaseline
+			? Array.from(baseFindings).filter((f) => !currentFindings.has(f))
+			: (followUp?.resolvedFindings ?? []).filter((f) => !isSessionTransientFinding(f));
 		const persistingFindings = Array.from(baseFindings).filter((f) => currentFindings.has(f));
-		const newFindings =
-			baseFindings.size > 0 ? Array.from(currentFindings).filter((f) => !baseFindings.has(f)) : [];
+		const newFindings = hasBaseline
+			? Array.from(currentFindings).filter((f) => !baseFindings.has(f))
+			: [];
 
 		const outcomeValue = row.follow_up_outcome || followUp?.outcome || "";
 		const outcomeBadge =

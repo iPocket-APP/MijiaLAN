@@ -309,11 +309,53 @@ struct SettingsHomeKitManagement: View {
                 HomeKitServiceLimitNotice(warnings: bridge.serviceLimitWarnings)
             }
 
-            if let code = bridge.pairingCodeForDisplay {
+            switch pairingSectionState {
+            case .hidden:
+                EmptyView()
+            case .pairedEmpty:
+                SettingsSection(L10n.tr("家庭中未显示配件", "No Accessories Shown in Home")) {
+                    SettingsGroup {
+                        VStack(spacing: 8) {
+                            Label(L10n.tr("桥接已完成配对，当前为 0 个配件", "Bridge Paired · 0 Accessories"), systemImage: "info.circle")
+                                .font(.callout.weight(.medium))
+                            Text(L10n.tr("桥接已在 iPhone「家庭」中（可在「家庭设置 → 中枢与桥接」找到），因为目前没有暴露给「家庭」的设备，房间视图中不会显示配件。在下方开启或导入支持的设备后会自动出现。",
+                                         "The bridge is already paired (find it under Home Settings → Home Hubs & Bridges), but nothing appears in Home rooms while 0 accessories are exposed. Enable or import supported devices below and they will appear automatically."))
+                                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if model.skippedBluetoothOrSubdeviceCount > 0 && model.supportedHomeKitDeviceCount == 0 {
+                                Text(L10n.tr("未导入的蓝牙、蓝牙 Mesh 或网关子设备无法经由局域网或网关代理接入「家庭」。",
+                                             "Skipped Bluetooth, Bluetooth Mesh, and gateway subdevices cannot be bridged over the LAN or proxied through a gateway."))
+                                    .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity).padding(14)
+                    }
+                }
+            case .unpairedNoAccessories(let reason):
+                SettingsSection(L10n.tr("添加到「家庭」", "Add to Home")) {
+                    SettingsGroup {
+                        VStack(spacing: 8) {
+                            Label(L10n.tr("暂时没有可加入「家庭」的设备", "No Devices Available to Add to Home"), systemImage: "exclamationmark.circle")
+                                .font(.callout.weight(.medium)).foregroundStyle(.orange)
+                            Text(emptyPairingHint(for: reason))
+                                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if reason == .noSupportedDevices && model.skippedBluetoothOrSubdeviceCount > 0 {
+                                Text(L10n.tr("蓝牙、蓝牙 Mesh 和网关子设备不支持局域网直连，也无法通过网关代理接入「家庭」。",
+                                             "Bluetooth, Bluetooth Mesh, and gateway subdevices do not support direct LAN control and cannot be proxied through a gateway."))
+                                    .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity).padding(14)
+                    }
+                }
+            case .pairing(let uri, let code):
                 SettingsSection(L10n.tr("添加到「家庭」", "Add to Home")) {
                     SettingsGroup {
                         VStack(spacing: 10) {
-                            HomePairingCode(uri: bridge.setupURI, code: code)
+                            HomePairingCode(uri: uri, code: code)
                             Text(L10n.tr("在 iPhone「家庭」中点 + → 添加配件。扫描二维码，或手动输入 8 位设置码。",
                                          "In Home on your iPhone, tap + → Add Accessory. Scan the QR code or enter the 8-digit setup code."))
                                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -325,35 +367,37 @@ struct SettingsHomeKitManagement: View {
                 }
             }
 
-            SettingsSection(L10n.tr("配对诊断", "Pairing Diagnostics")) {
-                Button(bridge.setupAttempt == nil
-                    ? L10n.tr("开始记录配对尝试", "Mark a Pairing Attempt")
-                    : L10n.tr("标记下一次尝试", "Mark Another Attempt"), action: bridge.beginSetupDiagnostics)
-                    .controlSize(.small)
-                    .disabled(model.diagnosticsExport == .collecting || bridge.isResettingPairing || bridge.isRefreshingSetupCode)
-                if bridge.setupAttempt != nil {
-                    Text(L10n.tr("在 iPhone「家庭」里重试添加，选择看到的结果后导出。", "Retry adding the bridge in Home on your iPhone, then select the result and export."))
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Picker(L10n.tr("iPhone「家庭」结果", "Result in iPhone Home"), selection: Binding(
-                        get: { bridge.setupAttempt?.homeResult },
-                        set: { bridge.recordSetupResult($0) }
-                    )) {
-                        Text(L10n.tr("未记录", "Unrecorded")).tag(nil as HomeKitBridgeController.SetupAttempt.HomeResult?)
-                        Text(L10n.tr("配件已加入另一个家", "Accessory Already in Another Home"))
-                            .tag(Optional(HomeKitBridgeController.SetupAttempt.HomeResult.alreadyInAnotherHome))
-                        Text(L10n.tr("其他错误", "Other Error")).tag(Optional(HomeKitBridgeController.SetupAttempt.HomeResult.otherError))
-                        Text(L10n.tr("添加成功", "Added")).tag(Optional(HomeKitBridgeController.SetupAttempt.HomeResult.added))
-                    }
-                    .controlSize(.small)
-                    .disabled(model.diagnosticsExport == .collecting)
-                    Button(model.diagnosticsExport == .collecting
-                        ? L10n.tr("正在收集诊断…", "Collecting Diagnostics…")
-                        : L10n.tr("导出诊断", "Export Diagnostics"), action: model.exportDiagnostics)
+            if pairingSectionState.showsPairingDiagnostics(hasExistingAttempt: bridge.setupAttempt != nil) {
+                SettingsSection(L10n.tr("配对诊断", "Pairing Diagnostics")) {
+                    Button(bridge.setupAttempt == nil
+                        ? L10n.tr("开始记录配对尝试", "Mark a Pairing Attempt")
+                        : L10n.tr("标记下一次尝试", "Mark Another Attempt"), action: bridge.beginSetupDiagnostics)
+                        .controlSize(.small)
+                        .disabled(model.diagnosticsExport == .collecting || bridge.isResettingPairing || bridge.isRefreshingSetupCode)
+                    if bridge.setupAttempt != nil {
+                        Text(L10n.tr("在 iPhone「家庭」里重试添加，选择看到的结果后导出。", "Retry adding the bridge in Home on your iPhone, then select the result and export."))
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Picker(L10n.tr("iPhone「家庭」结果", "Result in iPhone Home"), selection: Binding(
+                            get: { bridge.setupAttempt?.homeResult },
+                            set: { bridge.recordSetupResult($0) }
+                        )) {
+                            Text(L10n.tr("未记录", "Unrecorded")).tag(nil as HomeKitBridgeController.SetupAttempt.HomeResult?)
+                            Text(L10n.tr("配件已加入另一个家", "Accessory Already in Another Home"))
+                                .tag(Optional(HomeKitBridgeController.SetupAttempt.HomeResult.alreadyInAnotherHome))
+                            Text(L10n.tr("其他错误", "Other Error")).tag(Optional(HomeKitBridgeController.SetupAttempt.HomeResult.otherError))
+                            Text(L10n.tr("添加成功", "Added")).tag(Optional(HomeKitBridgeController.SetupAttempt.HomeResult.added))
+                        }
                         .controlSize(.small)
                         .disabled(model.diagnosticsExport == .collecting)
-                    if case .failed(let message) = model.diagnosticsExport {
-                        Text(message).font(.caption).foregroundStyle(.red)
+                        Button(model.diagnosticsExport == .collecting
+                            ? L10n.tr("正在收集诊断…", "Collecting Diagnostics…")
+                            : L10n.tr("导出诊断", "Export Diagnostics"), action: model.exportDiagnostics)
+                            .controlSize(.small)
+                            .disabled(model.diagnosticsExport == .collecting)
+                        if case .failed(let message) = model.diagnosticsExport {
+                            Text(message).font(.caption).foregroundStyle(.red)
+                        }
                     }
                 }
             }
@@ -388,6 +432,104 @@ struct SettingsHomeKitManagement: View {
         } message: {
             Text(L10n.tr("重置会生成新的桥身份和配对码。若 iPhone「家庭」仍显示旧桥，请移除旧桥后再扫描新码。旧桥配件的房间、场景和自动化需要重新设置。",
                          "Resetting generates a new bridge identity and pairing code. If the old bridge is still in Home, remove it before scanning the new code. Set up its accessories’ rooms, scenes, and automations again."))
+        }
+    }
+
+    private var pairingSectionState: SettingsHomeKitPairingSectionState {
+        SettingsHomeKitPairingSectionState(
+            status: bridge.status,
+            enabled: bridge.isEnabled,
+            paired: bridge.isPaired,
+            resetting: bridge.isResettingPairing,
+            refreshingCode: bridge.isRefreshingSetupCode,
+            exposedAccessoryCount: bridge.exposedDeviceCount,
+            hasConfiguredDevices: !model.config.devices.isEmpty,
+            supportedDeviceCount: model.supportedHomeKitDeviceCount,
+            hasPendingSpecs: model.hasPendingDeviceSpecs,
+            uri: bridge.setupURI,
+            code: bridge.pairingCodeForDisplay
+        )
+    }
+
+    private func emptyPairingHint(for reason: SettingsHomeKitPairingSectionState.EmptyReason) -> String {
+        switch reason {
+        case .noDevices:
+            L10n.tr("请先返回设置导入米家设备，导入支持的设备后会在此显示配对码。",
+                    "Return to Settings to import your Mijia devices first. The pairing code appears once supported devices are available.")
+        case .waitingForSpecs:
+            L10n.tr("正在读取设备规格，完成后会为支持加入「家庭」的设备显示配对码。",
+                    "Waiting for device specifications to load. The pairing code will appear once supported devices are ready.")
+        case .allDisabled:
+            L10n.tr("下方列表中的设备目前都已关闭。开启至少一台支持加入「家庭」的设备后，这里会显示配对码。",
+                    "All supported devices below are currently turned off. Turn on at least one device to display the pairing code.")
+        case .noSupportedDevices:
+            L10n.tr("当前已导入的设备暂时没有支持加入 Apple「家庭」的配件类型，因此暂不提供空桥配对码。",
+                    "None of the currently imported devices map to Apple Home accessories, so no empty-bridge pairing code is shown.")
+        }
+    }
+}
+
+enum SettingsHomeKitPairingSectionState: Equatable {
+    enum EmptyReason: Equatable {
+        case noDevices
+        case waitingForSpecs
+        case allDisabled
+        case noSupportedDevices
+    }
+
+    case hidden
+    case pairedEmpty
+    case unpairedNoAccessories(EmptyReason)
+    case pairing(uri: String?, code: String)
+
+    func showsPairingDiagnostics(hasExistingAttempt: Bool) -> Bool {
+        switch self {
+        case .unpairedNoAccessories:
+            hasExistingAttempt
+        case .hidden, .pairedEmpty, .pairing:
+            true
+        }
+    }
+
+    init(
+        status: HomeKitBridgeController.Status,
+        enabled: Bool,
+        paired: Bool,
+        resetting: Bool,
+        refreshingCode: Bool,
+        exposedAccessoryCount: Int,
+        hasConfiguredDevices: Bool,
+        supportedDeviceCount: Int,
+        hasPendingSpecs: Bool,
+        uri: String?,
+        code: String?
+    ) {
+        guard enabled, !resetting, !refreshingCode, case .running = status else {
+            self = .hidden
+            return
+        }
+        if paired {
+            self = exposedAccessoryCount == 0 ? .pairedEmpty : .hidden
+            return
+        }
+        if exposedAccessoryCount == 0 {
+            let reason: EmptyReason
+            if !hasConfiguredDevices {
+                reason = .noDevices
+            } else if supportedDeviceCount > 0 {
+                reason = .allDisabled
+            } else if hasPendingSpecs {
+                reason = .waitingForSpecs
+            } else {
+                reason = .noSupportedDevices
+            }
+            self = .unpairedNoAccessories(reason)
+            return
+        }
+        if let code {
+            self = .pairing(uri: uri, code: code)
+        } else {
+            self = .hidden
         }
     }
 }
@@ -491,7 +633,19 @@ private struct SettingsHomeKitDeviceRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(DevicePresentation.name(device)).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
                 if !supported {
-                    Text(model.devices.snapshots[device.did] == nil ? L10n.tr("还没读到设备规格", "Device specifications are not available yet.") : L10n.tr("「家庭」没有对应的配件类型", "No matching accessory type in Home."))
+                    let snapshot = model.devices.snapshots[device.did]
+                    let unsupportedReason = if snapshot == nil {
+                        L10n.tr("还没读到设备规格", "Device specifications are not available yet.")
+                    } else if snapshot?.isPassiveGateway == true {
+                        L10n.tr("纯网关无可用控制项，也无法代理蓝牙子设备", "Passive gateway; no controls and cannot proxy Bluetooth subdevices.")
+                    } else if snapshot?.hasEmptyCapabilitySpec == true {
+                        L10n.tr("此设备规格无可用控制项", "No usable controls in this device specification.")
+                    } else if snapshot?.hasNoUsableCapabilities == true {
+                        L10n.tr("当前版本暂未适配此设备的局域网控制项", "LAN controls for this device are not adapted yet.")
+                    } else {
+                        L10n.tr("「家庭」没有对应的配件类型", "No matching accessory type in Home.")
+                    }
+                    Text(unsupportedReason)
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -884,7 +1038,7 @@ struct SettingsManualDevice: View {
 }
 
 @MainActor
-private struct HomeKitSettingsStatus {
+struct HomeKitSettingsStatus {
     let bridge: HomeKitBridgeController
 
     var text: String {
@@ -898,7 +1052,14 @@ private struct HomeKitSettingsStatus {
         case .stopped: L10n.tr("已关闭", "Off")
         case .waitingForDevices: L10n.tr("等待设备导入或连接", "Waiting for devices to be imported or connected")
         case .starting: L10n.tr("正在启动…", "Starting…")
-        case .running: bridge.isPaired ? L10n.tr("桥接已配对 · \(bridge.exposedDeviceCount) 个配件", "Bridge paired · \(bridge.exposedDeviceCount) \(bridge.exposedDeviceCount == 1 ? "accessory" : "accessories")") : L10n.tr("尚未配对 · 请打开管理家庭设备", "Not paired · Open Manage Home Devices")
+        case .running:
+            if bridge.isPaired {
+                L10n.tr("桥接已配对 · \(bridge.exposedDeviceCount) 个配件", "Bridge paired · \(bridge.exposedDeviceCount) \(bridge.exposedDeviceCount == 1 ? "accessory" : "accessories")")
+            } else if bridge.exposedDeviceCount == 0 {
+                L10n.tr("尚未配对 · 暂无可桥接配件", "Not paired · No bridgeable accessories")
+            } else {
+                L10n.tr("尚未配对 · 请打开管理家庭设备", "Not paired · Open Manage Home Devices")
+            }
         case .failed: L10n.tr("启动失败 · 请打开管理家庭设备", "Could not start · Open Manage Home Devices")
         }
     }
@@ -913,9 +1074,23 @@ private struct HomeKitSettingsStatus {
     }
 }
 
-private extension AppModel {
+extension AppModel {
     var selectedHomeKitDeviceCount: Int {
         config.devices.filter { homeKitSupports($0) && isInHomeKit($0) }.count
+    }
+
+    var supportedHomeKitDeviceCount: Int {
+        config.devices.filter { homeKitSupports($0) }.count
+    }
+
+    var hasPendingDeviceSpecs: Bool {
+        config.devices.contains { devices.snapshots[$0.did] == nil }
+    }
+
+    var skippedBluetoothOrSubdeviceCount: Int {
+        config.skipped.filter {
+            ["bluetooth", "bluetoothMesh", "gatewaySubdevice"].contains(CloudTokenImport.diagnosticReasonCode(for: $0.reason))
+        }.count
     }
 }
 

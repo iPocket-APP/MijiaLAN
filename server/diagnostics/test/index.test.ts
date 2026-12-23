@@ -725,4 +725,73 @@ describe("MijiaLAN diagnostics Worker (privacy-minimized schema 2)", () => {
 		expect(detail.macos).toBe("Windows 10.0.22631");
 		expect(detail.payload.macOS).toBe("10.0.22631");
 	});
+
+	it("accepts homeKitPairingHomeResult findings and ignores session-transient pairing codes in followUp diffs", async () => {
+		const parentRes = await postReport(
+			validReportPayload({
+				app: { version: "0.5.5", build: "56" },
+				findings: [
+					"homeKitResetOutcome:bridgeRunning",
+					"homeKitPairingAttempt:accessoryDatabaseSubmittedToSocket",
+					"homeKitPairingHomeResult:otherError",
+				],
+			}),
+			"198.51.100.210",
+		);
+		expect(parentRes.status).toBe(201);
+		const parent = (await parentRes.json()) as { code: string };
+
+		const childRes = await postReport(
+			validReportPayload({
+				app: { version: "0.5.6", build: "57" },
+				findings: [],
+				followUp: {
+					parentCode: parent.code,
+					outcome: "still_reproducing",
+					previousAppVersion: "0.5.5",
+				},
+			}),
+			"198.51.100.211",
+		);
+		expect(childRes.status).toBe(201);
+		const child = (await childRes.json()) as { code: string };
+
+		const childHtmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${child.code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		expect(childHtmlRes.status).toBe(200);
+		const childHtml = await childHtmlRes.text();
+		expect(childHtml).toContain("复检前后对比");
+		expect(childHtml).toContain("前后两次快照均无异常线索差异");
+		expect(childHtml).not.toContain("✓ homeKitPairingHomeResult:otherError");
+		expect(childHtml).not.toContain("✓ homeKitResetOutcome:bridgeRunning");
+
+		// When the parent had only transient findings (so filtered baseline is empty) and a follow-up introduces
+		// a new persistent finding, the diff must still surface it as a newly appeared finding.
+		const childWithNewFindingRes = await postReport(
+			validReportPayload({
+				app: { version: "0.5.6", build: "57" },
+				findings: ["deviceOnDifferentSubnet"],
+				followUp: {
+					parentCode: parent.code,
+					outcome: "still_reproducing",
+					previousAppVersion: "0.5.5",
+				},
+			}),
+			"198.51.100.212",
+		);
+		expect(childWithNewFindingRes.status).toBe(201);
+		const childWithNewFinding = (await childWithNewFindingRes.json()) as { code: string };
+
+		const childWithNewHtmlRes = await exports.default.fetch(
+			`https://diagnostics.ipocket.xyz/admin/reports/${childWithNewFinding.code}`,
+			{ headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } },
+		);
+		expect(childWithNewHtmlRes.status).toBe(200);
+		const childWithNewHtml = await childWithNewHtmlRes.text();
+		expect(childWithNewHtml).toContain("+ deviceOnDifferentSubnet");
+		expect(childWithNewHtml).not.toContain("前后两次快照均无异常线索差异");
+		expect(childWithNewHtml).not.toContain("✓ homeKitPairingHomeResult:otherError");
+	});
 });

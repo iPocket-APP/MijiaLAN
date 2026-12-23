@@ -15,9 +15,17 @@ struct DeviceInformation: View {
                 infoRow(L10n.tr("型号", "Model"), value: snapshot.device.model)
                 Divider()
                 Text(L10n.tr("当前读数", "Current Readings")).fontWeight(.medium)
-                ForEach(snapshot.capabilities.filter(\.readable)) { capability in
-                    infoRow(capability.title, value: snapshot.readings[capability.id]?.error ?? capability.formatted(snapshot.value(capability.id)))
-                        .help("\(capability.siid).\(capability.iid) · \(capability.service) · \(snapshot.readings[capability.id]?.updatedAt?.formatted() ?? L10n.tr("尚未读取", "Not Read Yet"))")
+                let readable = snapshot.capabilities.filter(\.readable)
+                if readable.isEmpty {
+                    Text(snapshot.hasEmptyCapabilitySpec
+                         ? L10n.tr("此设备规格无可读属性", "No readable properties in this device specification.")
+                         : L10n.tr("当前版本暂未适配可读属性", "No readable properties are adapted in this version yet."))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(readable) { capability in
+                        infoRow(capability.title, value: snapshot.readings[capability.id]?.error ?? capability.formatted(snapshot.value(capability.id)))
+                            .help("\(capability.siid).\(capability.iid) · \(capability.service) · \(snapshot.readings[capability.id]?.updatedAt?.formatted() ?? L10n.tr("尚未读取", "Not Read Yet"))")
+                    }
                 }
                 let limited = snapshot.capabilities.filter { $0.limitation != nil }
                 if !limited.isEmpty {

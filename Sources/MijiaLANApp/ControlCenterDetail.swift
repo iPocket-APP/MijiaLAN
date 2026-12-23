@@ -28,6 +28,8 @@ struct ControlCenterDeviceDetail: View {
                         LampColorTemperatureControl(controller: devices, snapshot: snapshot, capability: temperature)
                     }
                     additionalControls(snapshot, excluding: [brightness.id, snapshot.primaryPower?.id ?? "", snapshot.capability("light", "color-temperature")?.id ?? ""])
+                } else if snapshot.hasNoUsableCapabilities {
+                    PassiveDeviceNoticeCard(snapshot: snapshot) { confirmingRemoval = true }
                 } else {
                     CapabilityControls(controller: devices, snapshot: snapshot, excluding: [snapshot.primaryPower?.id ?? ""])
                 }
@@ -50,8 +52,21 @@ struct ControlCenterDeviceDetail: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle(L10n.tr("在「家庭」中显示", "Show in Home"), isOn: Binding(get: { model.isInHomeKit(device) }, set: { model.setInHomeKit(device, $0) }))
                         .toggleStyle(.switch).controlSize(.mini).disabled(!model.homeKitSupports(device))
-                    if devices.snapshots[device.did] != nil, !model.homeKitSupports(device) {
-                        Text(L10n.tr("「家庭」没有对应的配件类型，这台设备只能在这里控制。", "No matching accessory type in Home. Control this device here."))
+                    if let snapshot = devices.snapshots[device.did], !model.homeKitSupports(device) {
+                        let unsupportedMessage = if snapshot.isPassiveGateway {
+                            L10n.tr("纯网关不支持加入「家庭」，且无法代理其下的蓝牙或子设备。",
+                                    "Gateways cannot be added to Home and cannot proxy Bluetooth or subdevices connected through them.")
+                        } else if snapshot.hasEmptyCapabilitySpec {
+                            L10n.tr("这台设备没有可映射到「家庭」的功能项。",
+                                    "This device has no features that map to Home.")
+                        } else if snapshot.hasNoUsableCapabilities {
+                            L10n.tr("当前版本暂未适配此设备的局域网控制项，暂不支持加入「家庭」。",
+                                    "LAN controls for this device are not adapted in this version yet, so it cannot be added to Home.")
+                        } else {
+                            L10n.tr("「家庭」没有对应的配件类型，这台设备只能在这里控制。",
+                                    "No matching accessory type in Home. Control this device here.")
+                        }
+                        Text(unsupportedMessage)
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Button(L10n.tr("从清单移除", "Remove from List"), role: .destructive) { confirmingRemoval = true }
@@ -83,6 +98,57 @@ struct ControlCenterDeviceDetail: View {
             defer { working = false }
             do { try await devices.execute(did: device.did, command, coalesce: true) }
             catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct PassiveDeviceNoticeCard: View {
+    let snapshot: DeviceSnapshot
+    let onRemove: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var title: String {
+        if snapshot.isPassiveGateway {
+            L10n.tr("纯网关无局域网控制项", "Gateway Has No LAN Controls")
+        } else if snapshot.hasEmptyCapabilitySpec {
+            L10n.tr("无可控制的局域网功能", "No LAN Controls Available")
+        } else {
+            L10n.tr("当前版本暂未适配此设备功能", "Device Controls Not Adapted Yet")
+        }
+    }
+
+    private var detail: String {
+        if snapshot.isPassiveGateway {
+            L10n.tr("这台网关在局域网协议下没有可控制的开关或传感器，也不支持通过它代理蓝牙、蓝牙 Mesh 或 Zigbee 子设备接入本应用和 Apple「家庭」。",
+                    "This gateway exposes no controls or sensors over the LAN protocol and cannot proxy Bluetooth, Bluetooth Mesh, or Zigbee subdevices to this app or Apple Home.")
+        } else if snapshot.hasEmptyCapabilitySpec {
+            L10n.tr("此型号的公开设备规格未包含可供局域网读取或控制的功能项。",
+                    "This model’s public specification does not expose readable or controllable features over the LAN.")
+        } else {
+            L10n.tr("已读取到此型号的功能规格，但当前版本暂未适配其局域网读写项。可在下方「设备信息 → 兼容性说明」查看详情，或发送诊断报告帮助适配。",
+                    "This model’s specification was loaded, but none of its features are adapted for LAN control in this version yet. Check Device Information → Compatibility below or send a diagnostic report.")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: "info.circle")
+                .font(.system(size: 13, weight: .semibold))
+
+            Text(detail)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button(L10n.tr("从清单移除", "Remove from List"), role: .destructive, action: onRemove)
+                .controlSize(.small)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ControlCenterPalette(scheme: scheme).subtle, in: .rect(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
         }
     }
 }

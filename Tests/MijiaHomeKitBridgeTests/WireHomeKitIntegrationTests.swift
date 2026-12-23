@@ -165,6 +165,123 @@ struct WireHomeKitIntegrationTests {
         await fixture.stop()
     }
 
+    @Test("Routine reconnects and subsequent plain verifications cannot evict the linked Pair-Verify and accessory-database evidence")
+    func linkedVerifySurvivesOrdinaryTrafficAndBridgeStop() async throws {
+        let fixture = try await Fixture.make()
+        let setupClient = WireHAPController(port: fixture.port)
+        var initialVerify: WireHAPController?
+        do {
+            fixture.bridge.beginSetupDiagnostics()
+            try await setupClient.connect()
+            try await setupClient.pair(setupCode: fixture.code)
+            try await setupClient.finishSending()
+
+            let firstSession = try await setupClient.openNewConnection(port: fixture.port)
+            initialVerify = firstSession
+            try await firstSession.verify()
+            #expect(try await firstSession.request("GET", "/accessories").status == 200)
+            try await firstSession.finishSending()
+            await firstSession.close()
+            initialVerify = nil
+
+            // Flood both the linked-verify-without-accessories bucket (13 reconnects > limit 12) and the ordinary
+            // unlinked TCP bucket (26 closed sockets > limit 24), exceeding the original 24-entry closed trace window.
+            for _ in 0..<13 {
+                let reconnect = try await setupClient.openNewConnection(port: fixture.port)
+                try await reconnect.verify()
+                #expect(try await reconnect.request("GET", "/characteristics?id=999.1").status == 207)
+                try await reconnect.finishSending()
+                await reconnect.close()
+            }
+            for _ in 0..<26 {
+                let probe = WireHAPController(port: fixture.port)
+                try await probe.connect()
+                try await probe.finishSending()
+                await probe.close()
+            }
+
+            // Flood rejected `/pair-setup` attempts (`alreadyPaired`) across both closed (20 > limit 16)
+            // and concurrent active (20 > limit 16) connections to verify `completedPairSetup` cannot be evicted
+            // and active diagnostic exports stay bounded per bucket.
+            let m1 = TLV8.encode([(6, Data([1])), (0, Data([0]))])
+            for _ in 0..<20 {
+                let rejected = WireHAPController(port: fixture.port)
+                try await rejected.connect()
+                #expect(try await rejected.request("POST", "/pair-setup", body: m1).status == 200)
+                try await rejected.finishSending()
+                await rejected.close()
+            }
+            var openRejected: [WireHAPController] = []
+            defer {
+                let toClose = openRejected
+                Task {
+                    for client in toClose { await client.close() }
+                }
+            }
+            for _ in 0..<20 {
+                let activeRejected = WireHAPController(port: fixture.port)
+                try await activeRejected.connect()
+                #expect(try await activeRejected.request("POST", "/pair-setup", body: m1).status == 200)
+                openRejected.append(activeRejected)
+            }
+
+            // Wait for closed traces to drain.
+            var report = await fixture.bridge.pairingDiagnostics(browseLocalBonjour: false)
+            for _ in 0..<100 {
+                if report.recentConnections.filter({ $0.transport.close != nil }).count >= 45 { break }
+                try await MonotonicClock.sleep(for: .milliseconds(10))
+                report = await fixture.bridge.pairingDiagnostics(browseLocalBonjour: false)
+            }
+
+            let attempt = try #require(report.setupAttempt)
+            let setup = try #require(report.recentConnections.first { $0.transport.completedPairSetup != nil })
+            #expect(setup.transport.retentionBucket == .completedPairSetup)
+
+            let activePairSetupCount = report.recentConnections.filter {
+                $0.transport.close == nil && $0.transport.retentionBucket == .pairSetup
+            }.count
+            let closedPairSetupCount = report.recentConnections.filter {
+                $0.transport.close != nil && $0.transport.retentionBucket == .pairSetup
+            }.count
+            #expect(activePairSetupCount <= HAPConnectionDiagnostic.RetentionBucket.pairSetup.limit)
+            #expect(closedPairSetupCount <= HAPConnectionDiagnostic.RetentionBucket.pairSetup.limit)
+
+            for client in openRejected { await client.close() }
+            openRejected.removeAll()
+
+            let verifiedWithList = report.recentConnections.filter { item in
+                item.listener == setup.listener
+                    && item.transport.verifiesPairSetupOnConnection == setup.transport.connection
+                    && (item.transport.encryptedAt ?? .distantPast) >= attempt.startedAt
+                    && item.transport.requests["accessoryDatabase"]?.status == 200
+            }
+            #expect(!verifiedWithList.isEmpty)
+            #expect(verifiedWithList.first?.transport.retentionBucket == .linkedVerifyWithAccessories)
+            #expect(verifiedWithList.first?.transport.requests["accessoryDatabase"]?.acceptedBySocketAt != nil)
+
+            // Stopping the bridge compacts `lastStoppedConnections`; it must preserve the same linked evidence.
+            fixture.bridge.isEnabled = false
+            await fixture.bridge.waitUntilIdle()
+            let stoppedReport = await fixture.bridge.pairingDiagnostics(browseLocalBonjour: false)
+            let stoppedSetup = try #require(stoppedReport.recentConnections.first { $0.transport.completedPairSetup != nil })
+            #expect(stoppedSetup.transport.retentionBucket == .completedPairSetup)
+            let stoppedVerified = stoppedReport.recentConnections.filter { item in
+                item.listener == stoppedSetup.listener
+                    && item.transport.verifiesPairSetupOnConnection == stoppedSetup.transport.connection
+                    && item.transport.requests["accessoryDatabase"]?.status == 200
+            }
+            #expect(!stoppedVerified.isEmpty)
+        } catch {
+            await setupClient.close()
+            await initialVerify?.close()
+            await fixture.stop()
+            throw error
+        }
+        await setupClient.close()
+        await initialVerify?.close()
+        await fixture.stop()
+    }
+
     @Test("Reset withdraws the old Bonjour identity and the new code pairs and lists devices",
           .enabled(if: ProcessInfo.processInfo.environment["MIJIALAN_TEST_BONJOUR"] == "1"))
     func resetAndPairOverBonjour() async throws {

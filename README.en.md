@@ -13,6 +13,16 @@ Local-first, cloud-free **miIO / MIoT LAN protocol library, HomeKit (HAP-IP) bri
 
 MijiaLAN talks to devices directly on your LAN over encrypted UDP `54321` (miIO / MIoT) with zero runtime cloud dependency. Credentials are imported once—via Xiaomi Home QR login or manual token entry—and stored locally in macOS Keychain. Your Mac also runs an in-process HomeKit (HAP-IP) bridge, so iPhone, Apple Watch, HomePod and Siri can control the same devices locally.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/preview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/preview-light.png">
+    <img alt="MijiaLAN menu bar panel, device controls, and Apple Home bridge management preview" src="docs/images/preview-light.png" width="880">
+  </picture>
+  <br>
+  <sub>Rendered from built-in preview fixtures (supports light &amp; dark appearance, English &amp; Chinese UI): Menu bar panel · Device controls · Apple Home bridge management</sub>
+</p>
+
 ## Architecture
 
 - [`MijiaLAN`](Sources/MijiaLAN) — UDP miIO transport, AES-128-CBC packet codec, LAN broadcast discovery, schema-driven MIoT capability catalog, legacy miIO mapping tables, and the shared `DeviceController` state machine.

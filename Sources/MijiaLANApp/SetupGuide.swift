@@ -187,8 +187,11 @@ private struct SetupGuideHomeStep: View {
                     case .paired:
                         Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(.green)
                             .accessibilityHidden(true)
-                        Text(L10n.tr("请在 iPhone 或 iPad 的「家庭」中确认配件已出现。若添加失败，可在「管理家庭设备」导出配对诊断。",
-                                     "Confirm that the accessories appear in Home on your iPhone or iPad. If adding failed, export pairing diagnostics from Manage Home Devices."))
+                        Text(bridge.exposedDeviceCount == 0
+                             ? L10n.tr("桥接已完成配对，但当前没有暴露给「家庭」的配件，因此房间中暂时不会出现设备（可在「家庭设置 → 中枢与桥接」查看桥接）。请在「管理家庭设备」中查看支持情况。",
+                                       "The bridge is paired, but no accessories are currently exposed to Home, so nothing appears in Home rooms yet (find the bridge under Home Settings → Home Hubs & Bridges). Check compatibility in Manage Home Devices.")
+                             : L10n.tr("请在 iPhone 或 iPad 的「家庭」中确认配件已出现。若添加失败，可在「管理家庭设备」导出配对诊断。",
+                                       "Confirm that the accessories appear in Home on your iPhone or iPad. If adding failed, export pairing diagnostics from Manage Home Devices."))
                             .foregroundStyle(.secondary)
                         Button(L10n.tr("管理家庭设备", "Manage Home Devices"), action: manageDevices)
                             .buttonStyle(.bordered)

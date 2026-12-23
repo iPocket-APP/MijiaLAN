@@ -649,6 +649,12 @@ enum DiagnosticReport {
                 } else {
                     appendCode(kind)
                 }
+                // Preserve user-recorded Home app outcome alongside the server-side pairing stage.
+                if kind == "homeKitPairingAttempt",
+                   let homeResult = item["homeResult"] as? String,
+                   isSafeEnumToken(homeResult) {
+                    appendCode("homeKitPairingHomeResult:\(homeResult)")
+                }
             }
         }
 
@@ -1066,13 +1072,13 @@ enum DiagnosticReport {
                 followUpDict["previousAppVersion"] = prevVer
             }
             let cleanPrevFindings = followUp.previousFindings.filter {
-                isSafeEnumToken($0, allowColon: true) && !containsUnredactedSecret($0)
+                !isSessionTransientFinding($0) && isSafeEnumToken($0, allowColon: true) && !containsUnredactedSecret($0)
             }
             if !cleanPrevFindings.isEmpty {
                 followUpDict["previousFindings"] = Array(cleanPrevFindings.prefix(32))
             }
             let cleanResolved = followUp.resolvedFindings.filter {
-                isSafeEnumToken($0, allowColon: true) && !containsUnredactedSecret($0)
+                !isSessionTransientFinding($0) && isSafeEnumToken($0, allowColon: true) && !containsUnredactedSecret($0)
             }
             if !cleanResolved.isEmpty {
                 followUpDict["resolvedFindings"] = Array(cleanResolved.prefix(32))

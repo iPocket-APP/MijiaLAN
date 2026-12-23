@@ -237,7 +237,7 @@ struct ControlCenterFeedback: View {
                                 }
                                 .controlSize(.mini)
                                 .disabled(model.isRediscovering)
-                            case .protocolAdaptationNeeded:
+                            case .protocolAdaptationNeeded, .noBridgeableHomeKitDevices:
                                 EmptyView()
                             }
                         }

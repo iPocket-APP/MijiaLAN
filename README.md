@@ -40,6 +40,16 @@
 
 MijiaLAN 用 miIO / MIoT 协议直接和局域网里的设备通信。凭据只需导入一次：用米家 App 扫码从小米云取回，或手动填写已有的 token。之后的日常控制都走局域网。Mac 同时作为 HomeKit 桥，让 iPhone、Apple Watch、HomePod 和 Siri 也能控制这些设备。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/preview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/preview-light.png">
+    <img alt="MijiaLAN 菜单栏面板、设备详情控制与 Apple 家庭桥接界面预览" src="docs/images/preview-light.png" width="880">
+  </picture>
+  <br>
+  <sub>使用内置模拟预览数据渲染（支持浅色/深色外观与中英文界面）：菜单栏控制面板 · 设备详情控制 · Apple「家庭」桥接管理</sub>
+</p>
+
 ## 功能
 
 - **菜单栏面板**：控制中心式的设备磁贴，电源开关、详情页和离线原因都在面板里。左键显示或隐藏面板，右键菜单可以打开设置或退出。

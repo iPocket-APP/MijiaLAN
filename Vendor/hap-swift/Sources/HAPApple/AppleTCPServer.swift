@@ -269,8 +269,12 @@ public final class AppleTCPServer: HAPServer, @unchecked Sendable {
 
     public func diagnosticConnections() -> [HAPConnectionDiagnostic] {
         let (closed, open) = lock.withLock { (closedTraces, contexts.values.map(\.trace)) }
-        let active = open.map { $0.snapshot() }.sorted { $0.connection < $1.connection }
-        return (closed.map { $0.snapshot() } + Array(active.suffix(24))).sorted { $0.connection < $1.connection }
+        let activeSnapshots = open.map { $0.snapshot() }.sorted { $0.connection < $1.connection }
+        var boundedActive: [HAPConnectionDiagnostic] = []
+        for bucket in HAPConnectionDiagnostic.RetentionBucket.allCases {
+            boundedActive += activeSnapshots.filter { $0.retentionBucket == bucket }.suffix(bucket.limit)
+        }
+        return (closed.map { $0.snapshot() } + boundedActive).sorted { $0.connection < $1.connection }
     }
 
     public init(
@@ -482,12 +486,13 @@ public final class AppleTCPServer: HAPServer, @unchecked Sendable {
         }
     }
 
-    /// Called under the server lock. Ordinary reconnects and unrelated traffic must not evict Pair Setup.
+    /// Called under the server lock. Ordinary reconnects and unrelated traffic must not evict Pair Setup
+    /// or the linked Pair-Verify / accessory-database evidence that confirms it.
     private func retainClosed(_ trace: HAPConnectionTrace, reason: HAPConnectionDiagnostic.CloseReason, error: NWError? = nil) {
         trace.end(reason, error: error)
-        let setup = trace.snapshot().pairSetup != nil
-        let sameKind = closedTraces.indices.filter { (closedTraces[$0].snapshot().pairSetup != nil) == setup }
-        if sameKind.count >= 24, let oldest = sameKind.first { closedTraces.remove(at: oldest) }
+        let bucket = trace.snapshot().retentionBucket
+        let sameKind = closedTraces.indices.filter { closedTraces[$0].snapshot().retentionBucket == bucket }
+        if sameKind.count >= bucket.limit, let oldest = sameKind.first { closedTraces.remove(at: oldest) }
         closedTraces.append(trace)
     }
 

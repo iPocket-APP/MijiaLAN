@@ -300,6 +300,7 @@ extension DiagnosticReport {
             case networkIsolation(differentSubnetCount: Int, utunActive: Bool)
             case lanDiscoveryBlocked(discoveryFailed: Bool, hasOnlineDevices: Bool)
             case protocolAdaptationNeeded(models: [String])
+            case noBridgeableHomeKitDevices(passiveGatewayCount: Int, skippedBluetoothCount: Int)
         }
 
         let kind: Kind
@@ -310,6 +311,7 @@ extension DiagnosticReport {
             case .networkIsolation: "networkIsolation"
             case .lanDiscoveryBlocked: "lanDiscoveryBlocked"
             case .protocolAdaptationNeeded: "protocolAdaptationNeeded"
+            case .noBridgeableHomeKitDevices: "noBridgeableHomeKitDevices"
             }
         }
 
@@ -319,13 +321,14 @@ extension DiagnosticReport {
             case .networkIsolation: "network.badge.shield.half.filled"
             case .lanDiscoveryBlocked: "dot.radiowaves.left.and.right"
             case .protocolAdaptationNeeded: "wrench.and.screwdriver.fill"
+            case .noBridgeableHomeKitDevices: "info.circle.fill"
             }
         }
 
         var isSelfServiceActionable: Bool {
             switch kind {
             case .tokenRejected, .networkIsolation, .lanDiscoveryBlocked: true
-            case .protocolAdaptationNeeded: false
+            case .protocolAdaptationNeeded, .noBridgeableHomeKitDevices: false
             }
         }
 
@@ -343,6 +346,10 @@ extension DiagnosticReport {
                     : L10n.tr("局域网广播发现无响应", "LAN broadcast discovery received no replies")
             case .protocolAdaptationNeeded(let models):
                 L10n.tr("检测到 \(models.count) 款在线型号存在协议读数异常", "\(models.count) online model(s) reported protocol errors")
+            case .noBridgeableHomeKitDevices(let passiveGatewayCount, _):
+                passiveGatewayCount > 0
+                    ? L10n.tr("当前仅有无控制项的纯网关，无法加入「家庭」", "Only passive gateway(s) imported; none can join Home")
+                    : L10n.tr("当前已导入设备均不支持加入「家庭」", "No imported devices map to Apple Home")
             }
         }
 
@@ -378,6 +385,20 @@ extension DiagnosticReport {
                 let list = models.prefix(3).joined(separator: ", ")
                 return L10n.tr("型号 \(list) 在线但返回了固件属性错误，建议发送下方匿名诊断供后续版本适配。",
                                "Online model(s) \(list) returned firmware property errors. Send an anonymous report below for model adaptation.")
+            case .noBridgeableHomeKitDevices(let passiveGatewayCount, let skippedBluetoothCount):
+                if passiveGatewayCount > 0, skippedBluetoothCount > 0 {
+                    return L10n.tr("已导入的纯网关没有局域网控制项，且无法代理已跳过的 \(skippedBluetoothCount) 台蓝牙 / Mesh / 网关子设备，因此家庭桥接配件数为 0。",
+                                   "Imported passive gateways expose no LAN controls and cannot proxy the \(skippedBluetoothCount) skipped Bluetooth, Mesh, or gateway subdevice(s), so the Home bridge exposes 0 accessories.")
+                } else if passiveGatewayCount > 0 {
+                    return L10n.tr("已导入的纯网关没有局域网控制项，也无法代理蓝牙或子设备，因此家庭桥接配件数为 0。",
+                                   "Imported passive gateways expose no LAN controls and cannot proxy Bluetooth or subdevices, so the Home bridge exposes 0 accessories.")
+                } else if skippedBluetoothCount > 0 {
+                    return L10n.tr("已导入设备没有对应的「家庭」配件类型，且已跳过的 \(skippedBluetoothCount) 台蓝牙 / Mesh / 网关子设备不支持局域网直连，因此家庭桥接配件数为 0。",
+                                   "Imported devices have no matching Apple Home accessory types, and the \(skippedBluetoothCount) skipped Bluetooth, Mesh, or gateway subdevice(s) do not support direct LAN control, leaving 0 accessories in the Home bridge.")
+                } else {
+                    return L10n.tr("当前已导入的设备都没有对应的 Apple「家庭」配件类型，因此家庭桥接配件数为 0。",
+                                   "None of the currently imported devices map to Apple Home accessory types, so the Home bridge exposes 0 accessories.")
+                }
             }
         }
     }
@@ -438,6 +459,21 @@ extension DiagnosticReport {
         if !protocolSnapshots.isEmpty {
             let models = Array(Set(protocolSnapshots.map { sanitizeModelIdentifier($0.device.model) })).sorted()
             hints.append(LocalEnvironmentHint(kind: .protocolAdaptationNeeded(models: models)))
+        }
+
+        // 4. All imported devices have loaded specs, yet none map to Apple Home (e.g. only a passive Bluetooth gateway).
+        if !model.config.devices.isEmpty,
+           !model.hasPendingDeviceSpecs,
+           model.supportedHomeKitDeviceCount == 0 {
+            let passiveGatewayCount = model.config.devices.filter {
+                model.devices.snapshots[$0.did]?.isPassiveGateway == true
+            }.count
+            hints.append(LocalEnvironmentHint(
+                kind: .noBridgeableHomeKitDevices(
+                    passiveGatewayCount: passiveGatewayCount,
+                    skippedBluetoothCount: model.skippedBluetoothOrSubdeviceCount
+                )
+            ))
         }
 
         return hints
@@ -505,17 +541,30 @@ extension DiagnosticReport {
         "noConfiguredDevices",
     ]
 
+    /// Pairing-attempt and reset findings come from in-memory user-triggered recordings that clear on app restart,
+    /// so their absence in a later session must never be treated as a verified fix.
+    nonisolated static func isSessionTransientFinding(_ code: String) -> Bool {
+        code == "homeKitPairingAttempt"
+            || code.hasPrefix("homeKitPairingAttempt:")
+            || code.hasPrefix("homeKitPairingHomeResult:")
+            || code == "homeKitResetOutcome"
+            || code.hasPrefix("homeKitResetOutcome:")
+            || code == "homeKitResetFailed"
+    }
+
     nonisolated static func evaluateLocalFix(
         against previous: BaselineSnapshot,
         category: FeedbackCategory?,
         current: BaselineSnapshot,
         now: Date = Date()
     ) -> LocalVerification {
-        let prevSet = Set(previous.findingCodes)
-        let currSet = Set(current.findingCodes)
-        let resolved = previous.findingCodes.filter { !currSet.contains($0) }
-        let persisting = previous.findingCodes.filter { currSet.contains($0) }
-        let added = current.findingCodes.filter { !prevSet.contains($0) }
+        let prevComparable = previous.findingCodes.filter { !isSessionTransientFinding($0) }
+        let currComparable = current.findingCodes.filter { !isSessionTransientFinding($0) }
+        let prevSet = Set(prevComparable)
+        let currSet = Set(currComparable)
+        let resolved = prevComparable.filter { !currSet.contains($0) }
+        let persisting = prevComparable.filter { currSet.contains($0) }
+        let added = currComparable.filter { !prevSet.contains($0) }
 
         let prevProtocolModels = Set(previous.protocolErrorModels)
         let currProtocolModels = Set(current.protocolErrorModels)
@@ -523,9 +572,10 @@ extension DiagnosticReport {
         let persistingModels = previous.protocolErrorModels.filter { currProtocolModels.contains($0) }
         let addedModels = current.protocolErrorModels.filter { !prevProtocolModels.contains($0) }
 
-        let pairingWasIssue = (category == .pairing && !previous.paired)
-            || previous.findingCodes.contains { $0.hasPrefix("homeKit") || $0.contains("Bonjour") }
-        let hadDetectableIssue = !previous.findingCodes.isEmpty
+        let pairingWasIssue = (!previous.paired && (category == .pairing
+            || previous.findingCodes.contains { $0.hasPrefix("homeKit") || $0.contains("Bonjour") }))
+            || prevComparable.contains { $0.hasPrefix("homeKit") || $0.contains("Bonjour") }
+        let hadDetectableIssue = !prevComparable.isEmpty
             || previous.offlineCount > 0
             || !previous.tokenRejectedModels.isEmpty
             || !previous.protocolErrorModels.isEmpty

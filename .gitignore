@@ -4,6 +4,7 @@
 build/
 .generated/
 DerivedData/
+/target/
 /.vscode/
 *.app
 *.dSYM/

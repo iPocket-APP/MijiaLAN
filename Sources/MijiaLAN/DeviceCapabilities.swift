@@ -372,6 +372,20 @@ public struct DeviceSnapshot: Equatable, Sendable, Identifiable {
             && schema.isBluetoothGattOnly
     }
     public var controls: [DeviceCapability] { capabilities.filter { $0.control != .unsupported && $0.control != .reading } }
+    /// True when the specification declares no properties or actions outside metadata services
+    /// (`device-information`, etc.), such as a pure Bluetooth pass-through gateway (`cgllc.gateway.s1`).
+    public var hasEmptyCapabilitySpec: Bool {
+        capabilities.isEmpty
+    }
+    /// True when the device currently exposes neither controllable capabilities nor readable properties
+    /// (either because the specification is empty or because none of its declared features are adapted yet).
+    public var hasNoUsableCapabilities: Bool {
+        controls.isEmpty && !capabilities.contains(where: \.readable)
+    }
+    /// True when a `gateway` device declares no properties or actions outside metadata services.
+    public var isPassiveGateway: Bool {
+        schema.category == "gateway" && capabilities.isEmpty
+    }
     public var primaryPower: DeviceCapability? {
         capability(schema.category, "on") ?? (schema.category == "outlet" ? capability("switch", "on") : nil)
     }

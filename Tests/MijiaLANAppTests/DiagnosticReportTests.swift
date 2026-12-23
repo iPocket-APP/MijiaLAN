@@ -1055,6 +1055,277 @@ struct DiagnosticReportTests {
         #expect(DiagnosticReport.loadSavedRecord(from: sharedDiagDefaults) == nil)
         #expect(modelV2.diagnosticFollowUpActivity == .confirmedResolved(code: "MJ-8M3Q-4W5E"))
     }
+
+    @Test("Upload findings preserve user-recorded Home pairing results alongside the server-side pairing stage")
+    func uploadFindingCodesPreserveHomeResult() async throws {
+        for result in HomeKitBridgeController.SetupAttempt.HomeResult.allCases {
+            let suite = "test.mijialan.homeresult.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let bridge = HomeKitBridgeController(
+                vault: .init(load: { .missing }, save: { _ in false }),
+                defaults: defaults,
+                loopbackOnly: true
+            )
+            bridge.beginSetupDiagnostics()
+            bridge.recordSetupResult(result)
+            let pairing = await bridge.pairingDiagnostics(browseLocalBonjour: false)
+
+            let uploadData = try #require(DiagnosticReport.uploadJSON(
+                snapshots: [],
+                retryStates: [:],
+                hidden: [],
+                failures: [],
+                bridge: .init(status: "running", paired: false, accessories: 0, keepsMacAwake: true),
+                pairing: pairing
+            ))
+            let json = try #require(JSONSerialization.jsonObject(with: uploadData) as? [String: Any])
+            let codes = try #require(json["findings"] as? [String])
+            #expect(codes.contains("homeKitPairingAttempt:noSetupOrNewTCPObserved"))
+            #expect(codes.contains("homeKitPairingHomeResult:\(result.rawValue)"))
+            #expect(codes.allSatisfy { $0.count <= 80 })
+        }
+    }
+
+    @Test("Passive gateways with device-information-only specs report clear status and trigger the zero-bridgeable local hint")
+    func passiveGatewayPresentationAndLocalHint() throws {
+        let passiveGatewaySpec = #"""
+        {
+          "type": "urn:miot-spec-v2:device:gateway:0000A019:cgllc-s1:1",
+          "description": "Gateway",
+          "services": [
+            {
+              "iid": 1,
+              "type": "urn:miot-spec-v2:service:device-information:00007801:cgllc-s1:1",
+              "description": "Device Information",
+              "properties": [
+                {"iid": 1, "type": "urn:miot-spec-v2:property:manufacturer:00000001:cgllc-s1:1", "format": "string", "access": ["read"]},
+                {"iid": 2, "type": "urn:miot-spec-v2:property:model:00000002:cgllc-s1:1", "format": "string", "access": ["read"]}
+              ]
+            }
+          ]
+        }
+        """#
+        let gatewayWithLightSpec = #"""
+        {
+          "type": "urn:miot-spec-v2:device:gateway:0000A019:test-lightgw:1",
+          "description": "Gateway",
+          "services": [
+            {
+              "iid": 1,
+              "type": "urn:miot-spec-v2:service:device-information:00007801:test-lightgw:1",
+              "description": "Device Information",
+              "properties": []
+            },
+            {
+              "iid": 2,
+              "type": "urn:miot-spec-v2:service:light:00007802:test-lightgw:1",
+              "description": "Light",
+              "properties": [
+                {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:test-lightgw:1", "format": "bool", "access": ["read", "write"]}
+              ]
+            }
+          ]
+        }
+        """#
+
+        let passiveSchema = try JSONDecoder().decode(DeviceSchema.self, from: Data(passiveGatewaySpec.utf8))
+        let token = "00112233445566778899aabbccddeeff"
+        let gateway = LocalDevice(
+            did: "gw-1",
+            name: "青萍蓝牙网关",
+            model: "cgllc.gateway.s1",
+            host: "192.168.31.15",
+            token: token,
+            specType: passiveSchema.type
+        )
+        let passiveSnapshot = DeviceSnapshot(
+            device: gateway,
+            schema: passiveSchema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: passiveSchema, model: gateway.model),
+            health: LANDeviceHealth(state: .online, lastSeen: Date())
+        )
+        #expect(passiveSnapshot.hasEmptyCapabilitySpec)
+        #expect(passiveSnapshot.hasNoUsableCapabilities)
+        #expect(passiveSnapshot.isPassiveGateway)
+        #expect(DevicePresentation.symbol(passiveSnapshot) == ControlCenterSymbol.gateway)
+        L10n.$overrideLanguage.withValue(.zhHans) {
+            #expect(DevicePresentation.summary(passiveSnapshot) == "无局域网控制项")
+        }
+        L10n.$overrideLanguage.withValue(.en) {
+            #expect(DevicePresentation.summary(passiveSnapshot) == "No LAN Controls")
+        }
+
+        let lightGatewaySchema = try JSONDecoder().decode(DeviceSchema.self, from: Data(gatewayWithLightSpec.utf8))
+        let lightGatewaySnapshot = DeviceSnapshot(
+            device: gateway,
+            schema: lightGatewaySchema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: lightGatewaySchema, model: "test.gateway.light1"),
+            health: LANDeviceHealth(state: .online, lastSeen: Date())
+        )
+        #expect(!lightGatewaySnapshot.hasEmptyCapabilitySpec)
+        #expect(!lightGatewaySnapshot.hasNoUsableCapabilities)
+        #expect(!lightGatewaySnapshot.isPassiveGateway)
+
+        // A gateway or device whose spec declares features that are currently unadapted (e.g. unmapped legacy miIO)
+        // must NOT be misclassified as an empty-spec passive gateway.
+        let unadaptedLegacyGateway = DeviceSnapshot(
+            device: gateway,
+            schema: lightGatewaySchema,
+            capabilities: DeviceCapabilityCatalog.capabilities(schema: lightGatewaySchema, model: "lumi.gateway.v3"),
+            health: LANDeviceHealth(state: .online, lastSeen: Date())
+        )
+        #expect(!unadaptedLegacyGateway.capabilities.isEmpty)
+        #expect(!unadaptedLegacyGateway.hasEmptyCapabilitySpec)
+        #expect(!unadaptedLegacyGateway.isPassiveGateway)
+        #expect(unadaptedLegacyGateway.hasNoUsableCapabilities)
+        L10n.$overrideLanguage.withValue(.zhHans) {
+            #expect(DevicePresentation.summary(unadaptedLegacyGateway) == "功能暂未适配")
+        }
+        L10n.$overrideLanguage.withValue(.en) {
+            #expect(DevicePresentation.summary(unadaptedLegacyGateway) == "Controls Not Adapted")
+        }
+
+        // End-to-end local self-check hint for a home with only cgllc.gateway.s1 + skipped BLE / Mesh / router devices
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("mijialan-gw-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = DeviceSpecArchive(
+            directory: root.appendingPathComponent("specs"),
+            cacheDirectory: root.appendingPathComponent("cache")
+        )
+        try FileManager.default.createDirectory(at: archive.directory, withIntermediateDirectories: true)
+        let specFileName = try #require(MiotSpecStore.instanceFileName(for: passiveSchema.type))
+        try Data(passiveGatewaySpec.utf8).write(to: archive.directory.appendingPathComponent(specFileName))
+
+        let config = LocalHomeConfig(
+            devices: [gateway],
+            skipped: [
+                .init(did: "blt.1", name: "温湿度计1", model: "miaomiaoce.sensor_ht.t2", reason: "蓝牙设备，局域网协议够不到"),
+                .init(did: "blt.2", name: "温湿度计2", model: "miaomiaoce.sensor_ht.t2", reason: "蓝牙设备，局域网协议够不到"),
+                .init(did: "blt.3", name: "青萍温湿度计", model: "cleargrass.sensor_ht.dk1", reason: "蓝牙设备，局域网协议够不到"),
+                .init(did: "mesh.1", name: "蓝牙灯", model: "ftd.light.ftdlmp", reason: "蓝牙 Mesh 设备（需通过网关，局域网直连协议不支持）"),
+                .init(did: "router.1", name: "路由器", model: "xiaomi.router.r4a", reason: "该设备品类不支持局域网直连控制"),
+            ]
+        )
+        let storage = SecretVault.Storage.memory()
+        let vault = SecretVault(storage: storage)
+        let encodedConfig = try #require(config.encoded())
+        #expect(vault.set(encodedConfig, for: AppModel.configAccount))
+        let suite = "com.mijialan.tests.passivegw.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            environment: ["MIJIALAN_EPHEMERAL": "1", "MIJIALAN_SNAPSHOT": "1"],
+            secretStorage: storage,
+            specs: archive,
+            ephemeralDefaultsSuite: suite
+        )
+        defer { model.shutdown() }
+
+        let hints = DiagnosticReport.localEnvironmentHints(model: model, interfaces: [], discovery: nil)
+        let homeHint = try #require(hints.first {
+            $0.kind == .noBridgeableHomeKitDevices(passiveGatewayCount: 1, skippedBluetoothCount: 4)
+        })
+        #expect(!homeHint.isSelfServiceActionable)
+        L10n.$overrideLanguage.withValue(.zhHans) {
+            #expect(homeHint.title.contains("纯网关"))
+            #expect(homeHint.detail.contains("4"))
+        }
+        L10n.$overrideLanguage.withValue(.en) {
+            #expect(!homeHint.title.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) })
+            #expect(!homeHint.detail.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) })
+            #expect(homeHint.detail.contains("4"))
+        }
+    }
+
+    @Test("Session-transient pairing findings are excluded from local fix verdicts and follow-up resolved findings")
+    func sessionTransientPairingFindingsDoNotTriggerFalseLocalResolution() throws {
+        let transientCodes = [
+            "homeKitResetOutcome:bridgeRunning",
+            "homeKitPairingAttempt:setupCompletedWithoutVerifiedSession",
+            "homeKitPairingHomeResult:otherError",
+            "homeKitResetFailed",
+        ]
+        for code in transientCodes {
+            #expect(DiagnosticReport.isSessionTransientFinding(code))
+        }
+        #expect(!DiagnosticReport.isSessionTransientFinding("bridgeNotFoundInLocalBonjour"))
+        #expect(!DiagnosticReport.isSessionTransientFinding("deviceOnDifferentSubnet"))
+
+        // 1. Paired empty-bridge case (MJ-5NFC-6FP7): after restart transient codes disappear,
+        // so local check must report .noTechnicalAnomalyRecorded instead of falsely claiming .looksResolved.
+        let pairedTransientBaseline = DiagnosticReport.BaselineSnapshot(
+            paired: true, deviceCount: 1, offlineCount: 0, offlineModels: [],
+            missingSpecCount: 0, missingSpecModels: [], homeFailureCount: 0,
+            findingCodes: transientCodes
+        )
+        let cleanAfterRestart = DiagnosticReport.BaselineSnapshot(
+            paired: true, deviceCount: 1, offlineCount: 0, offlineModels: [],
+            missingSpecCount: 0, missingSpecModels: [], homeFailureCount: 0,
+            findingCodes: []
+        )
+        let emptyBridgeCheck = DiagnosticReport.evaluateLocalFix(
+            against: pairedTransientBaseline, category: nil, current: cleanAfterRestart
+        )
+        #expect(emptyBridgeCheck.verdict == .noTechnicalAnomalyRecorded)
+        #expect(emptyBridgeCheck.resolvedFindings.isEmpty)
+
+        // 2. Genuine unpaired pairing failure: stays .issuesPersist while still unpaired and becomes .looksResolved once paired.
+        let unpairedBaseline = DiagnosticReport.BaselineSnapshot(
+            paired: false, deviceCount: 1, offlineCount: 0, offlineModels: [],
+            missingSpecCount: 0, missingSpecModels: [], homeFailureCount: 0,
+            findingCodes: ["homeKitPairingAttempt:pairSetupDidNotComplete", "homeKitPairingHomeResult:otherError"]
+        )
+        let stillUnpaired = DiagnosticReport.BaselineSnapshot(
+            paired: false, deviceCount: 1, offlineCount: 0, offlineModels: [],
+            missingSpecCount: 0, missingSpecModels: [], homeFailureCount: 0,
+            findingCodes: []
+        )
+        let stillBrokenCheck = DiagnosticReport.evaluateLocalFix(
+            against: unpairedBaseline, category: nil, current: stillUnpaired
+        )
+        #expect(stillBrokenCheck.verdict == .issuesPersist)
+        #expect(stillBrokenCheck.resolvedFindings.isEmpty)
+
+        let nowPairedCheck = DiagnosticReport.evaluateLocalFix(
+            against: unpairedBaseline, category: nil, current: cleanAfterRestart
+        )
+        #expect(nowPairedCheck.verdict == .looksResolved)
+        #expect(nowPairedCheck.resolvedFindings.isEmpty)
+
+        // 3. Mixed offline + transient pairing recording: disappearing transient codes must not trigger .improved.
+        let mixedBaseline = DiagnosticReport.BaselineSnapshot(
+            paired: true, deviceCount: 1, offlineCount: 1, offlineModels: ["yeelink.light.lamp4"],
+            differentSubnetCount: 1, missingSpecCount: 0, missingSpecModels: [], homeFailureCount: 0,
+            findingCodes: ["deviceOnDifferentSubnet", "homeKitPairingHomeResult:otherError"]
+        )
+        let stillOffline = DiagnosticReport.BaselineSnapshot(
+            paired: true, deviceCount: 1, offlineCount: 1, offlineModels: ["yeelink.light.lamp4"],
+            differentSubnetCount: 1, missingSpecCount: 0, missingSpecModels: [], homeFailureCount: 0,
+            findingCodes: ["deviceOnDifferentSubnet"]
+        )
+        let mixedCheck = DiagnosticReport.evaluateLocalFix(
+            against: mixedBaseline, category: .offline, current: stillOffline
+        )
+        #expect(mixedCheck.verdict == .issuesPersist)
+        #expect(mixedCheck.resolvedFindings.isEmpty)
+
+        // 4. Follow-up upload strips session-transient findings from previousFindings and resolvedFindings.
+        let uploadData = try #require(DiagnosticReport.uploadJSON(
+            snapshots: [], retryStates: [:], hidden: [], failures: [],
+            bridge: .init(status: "running", paired: true, accessories: 0, keepsMacAwake: true),
+            followUp: .init(
+                parentCode: "MJ-5NFC-6FP7",
+                outcome: .stillReproducing,
+                previousAppVersion: "0.5.5",
+                previousFindings: transientCodes + ["deviceOnDifferentSubnet"],
+                resolvedFindings: transientCodes + ["deviceOnDifferentSubnet"]
+            )
+        ))
+        let json = try #require(JSONSerialization.jsonObject(with: uploadData) as? [String: Any])
+        let followUp = try #require(json["followUp"] as? [String: Any])
+        #expect(followUp["previousFindings"] as? [String] == ["deviceOnDifferentSubnet"])
+        #expect(followUp["resolvedFindings"] as? [String] == ["deviceOnDifferentSubnet"])
+    }
 }
 
 private func readURLRequestBody(_ request: URLRequest) -> Data? {
