@@ -159,5 +159,24 @@ class SharedSiteTests(unittest.TestCase):
         self.assertEqual((output / 'appcast.xml').read_bytes(), native)
         self.assertEqual(len(list(output.glob('rs/*/appcast.xml'))), 3)
 
+    def test_live_check_sends_explicit_user_agent_header(self):
+        staged = self.root / 'live-site'
+        staged.mkdir()
+        (staged / 'appcast.xml').write_bytes(b'<rss/>')
+        seen_headers = []
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        def fake_urlopen(request, timeout=20):
+            seen_headers.append(dict(request.header_items()))
+            return FakeResponse(b'<rss/>')
+
+        with patch('urllib.request.urlopen', side_effect=fake_urlopen):
+            site.check_live(staged)
+        self.assertEqual(len(seen_headers), 1)
+        self.assertEqual(seen_headers[0].get('User-agent'), site.USER_AGENT)
+
 
 if __name__ == '__main__': unittest.main()

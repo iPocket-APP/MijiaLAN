@@ -20,6 +20,7 @@ import tvos_updates
 ROOT = Path(__file__).resolve().parents[1]
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 PLATFORMS = ('macos-arm64', 'macos-x86_64', 'windows-x86_64')
+USER_AGENT = 'MijiaLAN-UpdateSite/1.0'
 
 
 def config():
@@ -38,7 +39,8 @@ def api(path, paginate=False):
 def download(url, path, limit):
     if not url.startswith('https://'):
         raise ValueError('Updates require HTTPS')
-    with urllib.request.urlopen(url, timeout=120) as source, path.open('wb') as output:
+    request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+    with urllib.request.urlopen(request, timeout=120) as source, path.open('wb') as output:
         size = 0
         while block := source.read(1024 * 1024):
             size += len(block)
@@ -207,7 +209,7 @@ def check_live(output):
         url = config()['origin'] + '/' + path.relative_to(output).as_posix()
         expected = path.read_bytes()
         for attempt in range(12):
-            request = urllib.request.Request(url, headers={'Cache-Control': 'no-cache'})
+            request = urllib.request.Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': USER_AGENT})
             try:
                 with urllib.request.urlopen(request, timeout=20) as response:
                     if response.read(1024 * 1024) == expected:
