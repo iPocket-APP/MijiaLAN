@@ -25,7 +25,9 @@ use std::{
 mod pairing_diagnostics;
 mod writes;
 use pairing_diagnostics::Trace;
-pub use pairing_diagnostics::{HomeResult, PairingDiagnostics, SetupAttempt};
+pub use pairing_diagnostics::{
+    ConnectionDiagnostic, HomeResult, PairingDiagnostics, RetentionBucket, SetupAttempt,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Pairing {
@@ -351,7 +353,7 @@ impl HomeKit {
                             };
                             connections.insert(id, copy);
                             drop(connections);
-                            worker.trace.lock().unwrap().connection_accepted();
+                            worker.trace.lock().unwrap().connection_accepted(id);
                             let worker = worker.clone();
                             std::thread::spawn(move || {
                                 let mut verified = false;
@@ -359,9 +361,11 @@ impl HomeKit {
                                 if verified {
                                     worker.controller_departed.store(true, Ordering::Release);
                                 }
-                                if result.is_err() {
-                                    worker.trace.lock().unwrap().connection_error();
-                                }
+                                worker
+                                    .trace
+                                    .lock()
+                                    .unwrap()
+                                    .connection_closed(id, result.is_err());
                                 worker.connections.lock().unwrap().remove(&id);
                                 let mut owner = worker.setup_owner.lock().unwrap();
                                 if owner.is_some_and(|(owner, _)| owner == id) {
@@ -887,6 +891,12 @@ impl Connection {
                         identity.pairings.remove(&id);
                         return Err(error);
                     }
+                    drop(identity);
+                    shared
+                        .trace
+                        .lock()
+                        .unwrap()
+                        .record_pair_setup_completed(self.id, &id);
                     *owner = None;
                     return Ok(pairing_response(&body));
                 }
@@ -927,7 +937,14 @@ impl Connection {
                             .get(&id)
                             .ok_or_else(|| anyhow!("unknown controller"))?;
                         let session = verify.finish(&id, &pairing.public, &signature)?;
-                        self.controller = Some((id, pairing.public));
+                        let paired_public = pairing.public;
+                        drop(identity);
+                        shared
+                            .trace
+                            .lock()
+                            .unwrap()
+                            .record_pair_verify_completed(self.id, &id);
+                        self.controller = Some((id, paired_public));
                         self.activate = Some(session);
                         Ok(pairing_response(&crypto::tlv(&[(6, &[4])])))
                     }
@@ -1018,10 +1035,13 @@ impl Connection {
             return Ok(pairing_response(&crypto::tlv(&[(6, &[2])])));
         }
         if r.target == "/accessories" && r.method == "GET" {
-            return Ok(json_response(
-                200,
-                shared.database.read().unwrap().json(&shared.engine),
-            ));
+            let payload = shared.database.read().unwrap().json(&shared.engine);
+            shared
+                .trace
+                .lock()
+                .unwrap()
+                .record_accessory_database(self.id, 200);
+            return Ok(json_response(200, payload));
         }
         if r.target.starts_with("/characteristics?") && r.method == "GET" {
             let ids = r
@@ -1311,7 +1331,7 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>, id: u64, verified: &mut bo
                     .trace
                     .lock()
                     .unwrap()
-                    .handshake(phase, state, response.as_deref().ok());
+                    .handshake(id, phase, state, response.as_deref().ok());
             }
             let response = response?;
             if let Some(session) = &mut connection.session {

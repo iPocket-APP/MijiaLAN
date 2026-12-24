@@ -598,3 +598,234 @@ fn enhanced_schema_2_upload_local_hints_and_three_state_verification() {
     let expired_time = SystemTime::now() + Duration::from_secs(31 * 86_400);
     assert_eq!(load_saved_record(Some(tmp.path()), expired_time), None);
 }
+
+#[test]
+fn passive_gateway_classification_zero_bridgeable_hint_and_transient_finding_filtering() {
+    use mijialan_core::{Specification, store::SkippedDeviceRecord};
+    use mijialan_homekit::diagnostics::{
+        FollowUpContext, LocalEnvironmentHintKind, is_session_transient_finding,
+        local_environment_hints, upload_report_with_context,
+    };
+
+    let passive_gateway_spec = r#"{
+      "type": "urn:miot-spec-v2:device:gateway:0000A019:cgllc-s1:1",
+      "description": "Gateway",
+      "services": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:service:device-information:00007801:cgllc-s1:1",
+          "description": "Device Information",
+          "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:manufacturer:00000001:cgllc-s1:1", "format": "string", "access": ["read"]},
+            {"iid": 2, "type": "urn:miot-spec-v2:property:model:00000002:cgllc-s1:1", "format": "string", "access": ["read"]}
+          ]
+        }
+      ]
+    }"#;
+    let gateway_with_light_spec = r#"{
+      "type": "urn:miot-spec-v2:device:gateway:0000A019:test-lightgw:1",
+      "description": "Gateway",
+      "services": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:service:device-information:00007801:test-lightgw:1",
+          "properties": []
+        },
+        {
+          "iid": 2,
+          "type": "urn:miot-spec-v2:service:light:00007802:test-lightgw:1",
+          "properties": [
+            {"iid": 1, "type": "urn:miot-spec-v2:property:on:00000006:test-lightgw:1", "format": "bool", "access": ["read", "write"]}
+          ]
+        }
+      ]
+    }"#;
+    let unadapted_action_only_gateway_spec = r#"{
+      "type": "urn:miot-spec-v2:device:gateway:0000A019:lumi-v3:1",
+      "description": "Gateway",
+      "services": [
+        {
+          "iid": 2,
+          "type": "urn:miot-spec-v2:service:arming:00007802:lumi-v3:1",
+          "actions": [
+            {"iid": 1, "type": "urn:miot-spec-v2:action:arm:00002801:lumi-v3:1", "in": []}
+          ]
+        }
+      ]
+    }"#;
+
+    let passive = Specification::for_model("cgllc.gateway.s1", passive_gateway_spec).unwrap();
+    assert!(passive.is_loaded());
+    assert!(passive.has_empty_capability_spec());
+    assert!(passive.has_no_usable_capabilities());
+    assert!(passive.is_passive_gateway());
+
+    let light_gw =
+        Specification::for_model("test.gateway.light1", gateway_with_light_spec).unwrap();
+    assert!(light_gw.is_loaded());
+    assert!(!light_gw.has_empty_capability_spec());
+    assert!(!light_gw.has_no_usable_capabilities());
+    assert!(!light_gw.is_passive_gateway());
+
+    let unadapted_gw =
+        Specification::for_model("lumi.gateway.v3", unadapted_action_only_gateway_spec).unwrap();
+    assert!(unadapted_gw.is_loaded());
+    assert!(!unadapted_gw.has_empty_capability_spec());
+    assert!(!unadapted_gw.is_passive_gateway());
+    assert!(unadapted_gw.has_no_usable_capabilities());
+
+    // End-to-end local hint when only a passive gateway is imported alongside skipped BLE / Mesh / router devices.
+    let store = Arc::new(Store::memory());
+    store
+        .cache_spec("cgllc.gateway.s1", passive_gateway_spec)
+        .unwrap();
+    let token = Token::parse("00112233445566778899aabbccddeeff").unwrap();
+    store
+        .put(
+            Device {
+                did: "gw-1".into(),
+                name: "青萍蓝牙网关".into(),
+                model: "cgllc.gateway.s1".into(),
+                host: Ipv4Addr::new(192, 168, 31, 15),
+                room: "客厅".into(),
+                port: 54321,
+                bridged: true,
+            },
+            &token,
+        )
+        .unwrap();
+    store
+        .update(|cfg| {
+            cfg.skipped = vec![
+                SkippedDeviceRecord {
+                    model: "miaomiaoce.sensor_ht.t2".into(),
+                    reason: "bluetooth".into(),
+                },
+                SkippedDeviceRecord {
+                    model: "miaomiaoce.sensor_ht.t2".into(),
+                    reason: "bluetooth".into(),
+                },
+                SkippedDeviceRecord {
+                    model: "cleargrass.sensor_ht.dk1".into(),
+                    reason: "bluetooth".into(),
+                },
+                SkippedDeviceRecord {
+                    model: "ftd.light.ftdlmp".into(),
+                    reason: "bluetoothMesh".into(),
+                },
+                SkippedDeviceRecord {
+                    model: "xiaomi.router.r4a".into(),
+                    reason: "unsupportedLanCategory".into(),
+                },
+            ];
+        })
+        .unwrap();
+    let engine = Engine::new(store, false);
+    let home = HomeKit::new(Arc::new(Engine::demo()));
+    let hints = local_environment_hints(&engine, &home, Some(&[]));
+    let gw_hint = hints
+        .iter()
+        .find(|h| {
+            h.kind
+                == LocalEnvironmentHintKind::NoBridgeableHomeKitDevices {
+                    passive_gateway_count: 1,
+                    skipped_bluetooth_count: 4,
+                }
+        })
+        .expect("expected zero-bridgeable hint for passive gateway home");
+    assert!(!gw_hint.is_self_service_actionable());
+
+    // Session-transient pairing findings filtering
+    let transient_codes = vec![
+        "homeKitResetOutcome:bridgeRunning".to_string(),
+        "homeKitPairingAttempt:setupCompletedWithoutVerifiedSession".to_string(),
+        "homeKitPairingHomeResult:otherError".to_string(),
+        "homeKitResetFailed".to_string(),
+    ];
+    for code in &transient_codes {
+        assert!(is_session_transient_finding(code));
+    }
+    assert!(!is_session_transient_finding(
+        "bridgeNotFoundInLocalBonjour"
+    ));
+    assert!(!is_session_transient_finding("deviceOnDifferentSubnet"));
+
+    let paired_transient_baseline = BaselineSnapshot {
+        paired: true,
+        device_count: 1,
+        finding_codes: transient_codes.clone(),
+        ..Default::default()
+    };
+    let clean_after_restart = BaselineSnapshot {
+        paired: true,
+        device_count: 1,
+        ..Default::default()
+    };
+    let empty_bridge_check = evaluate_local_fix(
+        &paired_transient_baseline,
+        None,
+        &clean_after_restart,
+        SystemTime::now(),
+    );
+    assert_eq!(
+        empty_bridge_check.verdict,
+        VerificationVerdict::NoTechnicalAnomalyRecorded
+    );
+    assert!(empty_bridge_check.resolved_findings.is_empty());
+
+    let unpaired_baseline = BaselineSnapshot {
+        paired: false,
+        device_count: 1,
+        finding_codes: vec![
+            "homeKitPairingAttempt:pairSetupDidNotComplete".into(),
+            "homeKitPairingHomeResult:otherError".into(),
+        ],
+        ..Default::default()
+    };
+    let still_unpaired = BaselineSnapshot {
+        paired: false,
+        device_count: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_local_fix(&unpaired_baseline, None, &still_unpaired, SystemTime::now()).verdict,
+        VerificationVerdict::IssuesPersist
+    );
+    assert_eq!(
+        evaluate_local_fix(
+            &unpaired_baseline,
+            None,
+            &clean_after_restart,
+            SystemTime::now()
+        )
+        .verdict,
+        VerificationVerdict::LooksResolved
+    );
+
+    let mut follow_up = FollowUpContext::still_reproducing("MJ-5NFC-6FP7".to_string());
+    follow_up.previous_app_version = Some("0.5.5".into());
+    follow_up.previous_findings = [
+        transient_codes.clone(),
+        vec!["deviceOnDifferentSubnet".into()],
+    ]
+    .concat();
+    follow_up.resolved_findings =
+        [transient_codes, vec!["deviceOnDifferentSubnet".into()]].concat();
+    let payload = upload_report_with_context(
+        &engine,
+        &HomeKit::new(Arc::new(Engine::demo())),
+        &ApplicationInfo::default(),
+        UploadPlatform::Macos,
+        None,
+        Some(&follow_up),
+        Some(&[]),
+    );
+    assert_eq!(
+        payload["followUp"]["previousFindings"],
+        json!(["deviceOnDifferentSubnet"])
+    );
+    assert_eq!(
+        payload["followUp"]["resolvedFindings"],
+        json!(["deviceOnDifferentSubnet"])
+    );
+}

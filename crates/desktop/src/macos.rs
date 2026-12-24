@@ -310,13 +310,18 @@ pub fn symbol_png(name: &str) -> Option<Vec<u8>> {
     };
     use objc2_foundation::{NSDictionary, NSString};
     let _mtm = MainThreadMarker::new()?;
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str(name),
-        None,
-    )
-    .or_else(|| {
+    let candidates: &[&str] = match name {
+        "wifi.router" => &[
+            "wifi.router",
+            "dot.radiowaves.left.and.right",
+            "network",
+            "square.grid.2x2",
+        ],
+        _ => &[name, "square.grid.2x2"],
+    };
+    let image = candidates.iter().find_map(|candidate| {
         NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("square.grid.2x2"),
+            &NSString::from_str(candidate),
             None,
         )
     })?;

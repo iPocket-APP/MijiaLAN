@@ -35,11 +35,161 @@ mod compact;
 mod setup;
 
 fn homekit_unavailable(state: Option<&DeviceState>) -> String {
-    t(if state.is_none_or(|state| state.spec.kind.is_empty()) {
-        "还没读到设备规格"
-    } else {
-        "「家庭」没有对应的配件类型"
+    t(match state {
+        None => "还没读到设备规格",
+        Some(s) if !s.spec.is_loaded() => "还没读到设备规格",
+        Some(s) if s.spec.is_passive_gateway() => "纯网关无可用控制项，也无法代理蓝牙子设备",
+        Some(s) if s.spec.has_empty_capability_spec() => "此设备规格无可用控制项",
+        Some(s) if s.spec.has_no_usable_capabilities() => "当前版本暂未适配此设备的局域网控制项",
+        Some(_) => "「家庭」没有对应的配件类型",
     })
+}
+
+fn skipped_bluetooth_or_subdevice_count(config: &Config) -> usize {
+    config
+        .skipped
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.reason.as_str(),
+                "bluetooth" | "bluetoothMesh" | "gatewaySubdevice"
+            )
+        })
+        .count()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EmptyPairingReason {
+    NoDevices,
+    WaitingForSpecs,
+    AllDisabled,
+    NoSupportedDevices,
+}
+
+impl EmptyPairingReason {
+    pub(crate) fn hint(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::NoDevices, false) => {
+                "请先返回设置导入米家设备，导入支持的设备后会在此显示配对码。"
+            }
+            (Self::NoDevices, true) => {
+                "Return to Settings to import your Mijia devices first. The pairing code appears once supported devices are available."
+            }
+            (Self::WaitingForSpecs, false) => {
+                "正在读取设备规格，完成后会为支持加入「家庭」的设备显示配对码。"
+            }
+            (Self::WaitingForSpecs, true) => {
+                "Waiting for device specifications to load. The pairing code will appear once supported devices are ready."
+            }
+            (Self::AllDisabled, false) => {
+                "下方列表中的设备目前都已关闭。开启至少一台支持加入「家庭」的设备后，这里会显示配对码。"
+            }
+            (Self::AllDisabled, true) => {
+                "All supported devices below are currently turned off. Turn on at least one device to display the pairing code."
+            }
+            (Self::NoSupportedDevices, false) => {
+                "当前已导入的设备暂时没有支持加入 Apple「家庭」的配件类型，因此暂不提供空桥配对码。"
+            }
+            (Self::NoSupportedDevices, true) => {
+                "None of the currently imported devices map to Apple Home accessories, so no empty-bridge pairing code is shown."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeKitPairingSectionState {
+    Hidden,
+    PairedEmpty,
+    UnpairedNoAccessories(EmptyPairingReason),
+    Pairing,
+}
+
+impl HomeKitPairingSectionState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate(
+        enabled: bool,
+        running: bool,
+        paired: bool,
+        exposed_accessories: usize,
+        has_configured_devices: bool,
+        supported_device_count: usize,
+        has_pending_specs: bool,
+        has_code: bool,
+    ) -> Self {
+        if !enabled || !running {
+            return Self::Hidden;
+        }
+        if paired {
+            return if exposed_accessories == 0 {
+                Self::PairedEmpty
+            } else {
+                Self::Hidden
+            };
+        }
+        if exposed_accessories == 0 {
+            let reason = if !has_configured_devices {
+                EmptyPairingReason::NoDevices
+            } else if supported_device_count > 0 {
+                EmptyPairingReason::AllDisabled
+            } else if has_pending_specs {
+                EmptyPairingReason::WaitingForSpecs
+            } else {
+                EmptyPairingReason::NoSupportedDevices
+            };
+            return Self::UnpairedNoAccessories(reason);
+        }
+        if has_code {
+            Self::Pairing
+        } else {
+            Self::Hidden
+        }
+    }
+
+    pub(crate) fn shows_pairing_diagnostics(self, has_existing_attempt: bool) -> bool {
+        match self {
+            Self::UnpairedNoAccessories(_) => has_existing_attempt,
+            Self::Hidden | Self::PairedEmpty | Self::Pairing => true,
+        }
+    }
+}
+
+fn passive_device_notice_texts(state: &DeviceState, english: bool) -> (&'static str, &'static str) {
+    if state.spec.is_passive_gateway() {
+        if english {
+            (
+                "Gateway Has No LAN Controls",
+                "This gateway exposes no controls or sensors over the LAN protocol and cannot proxy Bluetooth, Bluetooth Mesh, or Zigbee subdevices to this app or Apple Home.",
+            )
+        } else {
+            (
+                "纯网关无局域网控制项",
+                "这台网关在局域网协议下没有可控制的开关或传感器，也不支持通过它代理蓝牙、蓝牙 Mesh 或 Zigbee 子设备接入本应用和 Apple「家庭」。",
+            )
+        }
+    } else if state.spec.has_empty_capability_spec() {
+        if english {
+            (
+                "No LAN Controls Available",
+                "This model’s public specification does not expose readable or controllable features over the LAN.",
+            )
+        } else {
+            (
+                "无可控制的局域网功能",
+                "此型号的公开设备规格未包含可供局域网读取或控制的功能项。",
+            )
+        }
+    } else if english {
+        (
+            "Device Controls Not Adapted Yet",
+            "This model’s specification was loaded, but none of its features are adapted for LAN control in this version yet. Check Device Information → Compatibility below or send a diagnostic report.",
+        )
+    } else {
+        (
+            "当前版本暂未适配此设备功能",
+            "已读取到此型号的功能规格，但当前版本暂未适配其局域网读写项。可在下方「设备信息 → 兼容性说明」查看详情，或发送诊断报告帮助适配。",
+        )
+    }
 }
 
 fn homekit_choices(state: Option<&DeviceState>, config: &Config) -> Vec<(HomeService, bool)> {
@@ -1102,8 +1252,27 @@ impl Dashboard {
                         t(error)
                     }),
             );
-        } else if state.spec.properties.is_empty() {
+        } else if !state.spec.is_loaded() {
             content = content.child(div().child(t("正在获取设备规格…")));
+        } else if state.spec.has_no_usable_capabilities() {
+            let (notice_title, notice_detail) =
+                passive_device_notice_texts(&state, mijialan_core::localization::english());
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .text_sm()
+                    .bg(cx.theme().accent)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(notice_title))
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(notice_detail),
+                    ),
+            );
         }
         if let Some(readings) = mijialan_core::PurifierReadings::from_state(&state) {
             content = content.child(self.purifier_readings_card(&readings, cx));
@@ -1572,49 +1741,163 @@ impl Dashboard {
         if enabled && !info.running && info.error.is_some() {
             content = content.child(self.retry_bridge_button(cx));
         }
+        let config = self.engine.store.config();
+        let all_states = self.engine.states();
+        let supported_count = all_states
+            .iter()
+            .filter(|state| !homekit_choices(Some(state), &config).is_empty())
+            .count();
+        let pending_specs = config.devices.iter().any(|d| {
+            all_states
+                .iter()
+                .find(|s| s.device.did == d.did)
+                .is_none_or(|s| !s.spec.is_loaded())
+        });
+        let skipped_bt = skipped_bluetooth_or_subdevice_count(&config);
+        let section_state = HomeKitPairingSectionState::evaluate(
+            enabled,
+            info.running,
+            info.paired,
+            info.accessories,
+            !config.devices.is_empty(),
+            supported_count,
+            pending_specs,
+            !info.code.is_empty(),
+        );
+        let en = mijialan_core::localization::english();
         if info.running {
-            self.qr_counter += 1;
-            let path = self.assets.qr(&info.uri, self.qr_counter);
-            content = content.child(div().child(format!(
-                "{} · 已桥接 {} 台设备 · 端口 {}",
-                if info.paired {
-                    "已配对"
-                } else {
-                    "等待配对"
-                },
-                info.accessories,
-                info.port
-            )));
-            if !info.paired {
-                content = content
-                    .when_some(path, |d, path| {
-                        d.child(
+            content = content.child(div().child(if en {
+                format!(
+                    "{} · {} bridged · port {}",
+                    if info.paired { "Paired" } else { "Unpaired" },
+                    info.accessories,
+                    info.port
+                )
+            } else {
+                format!(
+                    "{} · 已桥接 {} 台设备 · 端口 {}",
+                    if info.paired {
+                        "已配对"
+                    } else {
+                        "等待配对"
+                    },
+                    info.accessories,
+                    info.port
+                )
+            }));
+            match section_state {
+                HomeKitPairingSectionState::Hidden => {}
+                HomeKitPairingSectionState::PairedEmpty => {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(cx.theme().accent)
+                            .child(
+                                div().font_weight(FontWeight::SEMIBOLD).child(if en {
+                                    "Bridge Paired · 0 Accessories"
+                                } else {
+                                    "桥接已完成配对，当前为 0 个配件"
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if en {
+                                        "The bridge is already paired (find it under Home Settings → Home Hubs & Bridges), but nothing appears in Home rooms while 0 accessories are exposed. Enable or import supported devices below and they will appear automatically."
+                                    } else {
+                                        "桥接已在 iPhone「家庭」中（可在「家庭设置 → 中枢与桥接」找到），因为目前没有暴露给「家庭」的设备，房间视图中不会显示配件。在下方开启或导入支持的设备后会自动出现。"
+                                    }),
+                            )
+                            .when(skipped_bt > 0 && supported_count == 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if en {
+                                            "Skipped Bluetooth, Bluetooth Mesh, and gateway subdevices cannot be bridged over the LAN or proxied through a gateway."
+                                        } else {
+                                            "未导入的蓝牙、蓝牙 Mesh 或网关子设备无法经由局域网或网关代理接入「家庭」。"
+                                        }),
+                                )
+                            }),
+                    );
+                }
+                HomeKitPairingSectionState::UnpairedNoAccessories(reason) => {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(cx.theme().accent)
+                            .child(
+                                div().font_weight(FontWeight::SEMIBOLD).child(if en {
+                                    "No Devices Available to Add to Home"
+                                } else {
+                                    "暂时没有可加入「家庭」的设备"
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(reason.hint(en)),
+                            )
+                            .when(
+                                reason == EmptyPairingReason::NoSupportedDevices && skipped_bt > 0,
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if en {
+                                                "Bluetooth, Bluetooth Mesh, and gateway subdevices do not support direct LAN control and cannot be proxied through a gateway."
+                                            } else {
+                                                "蓝牙、蓝牙 Mesh 和网关子设备不支持局域网直连，也无法通过网关代理接入「家庭」。"
+                                            }),
+                                    )
+                                },
+                            ),
+                    );
+                }
+                HomeKitPairingSectionState::Pairing => {
+                    self.qr_counter += 1;
+                    let path = self.assets.qr(&info.uri, self.qr_counter);
+                    content = content
+                        .when_some(path, |d, path| {
+                            d.child(
+                                div()
+                                    .w(px(240.))
+                                    .h(px(240.))
+                                    .p_2()
+                                    .bg(rgb(0xffffff))
+                                    .rounded_xl()
+                                    .child(svg().path(path).size_full().text_color(rgb(0x000000))),
+                            )
+                        })
+                        .child(
                             div()
-                                .w(px(240.))
-                                .h(px(240.))
-                                .p_2()
-                                .bg(rgb(0xffffff))
-                                .rounded_xl()
-                                .child(svg().path(path).size_full().text_color(rgb(0x000000))),
+                                .text_2xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(info.code),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(info.code),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .child("在 iPhone「家庭」中添加配件并扫描二维码，确认添加未认证配件。"),
-                    )
-                    .child(self.refresh_pairing_button(cx));
+                        .child(div().text_sm().child(t(
+                            "在 iPhone「家庭」中添加配件并扫描二维码，确认添加未认证配件。",
+                        )))
+                        .child(self.refresh_pairing_button(cx));
+                }
             }
         }
-        content = content.child(self.pairing_diagnostics_button(cx));
-        let config = self.engine.store.config();
-        for state in self.engine.states() {
+        if section_state.shows_pairing_diagnostics(self.bridge.setup_attempt().is_some()) {
+            content = content.child(self.pairing_diagnostics_button(cx));
+        }
+        for state in all_states {
             let did = state.device.did.clone();
             let choices = homekit_choices(Some(&state), &config);
             let supported = !choices.is_empty();
@@ -2409,7 +2692,8 @@ impl Dashboard {
                             .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
                     );
                 }
-                LocalEnvironmentHintKind::ProtocolAdaptationNeeded { .. } => {}
+                LocalEnvironmentHintKind::ProtocolAdaptationNeeded { .. }
+                | LocalEnvironmentHintKind::NoBridgeableHomeKitDevices { .. } => {}
             }
             card = card.child(header).child(
                 div()
@@ -3020,7 +3304,7 @@ fn slider_model(min: f32, max: f32, step: f32, value: f32) -> SliderState {
 }
 #[cfg(test)]
 mod tests {
-    use super::slider_model;
+    use super::{EmptyPairingReason, HomeKitPairingSectionState, slider_model};
     use gpui_component::slider::SliderValue;
     use mijialan_core::Engine;
     #[test]
@@ -3040,5 +3324,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn homekit_pairing_section_hides_empty_bridge_qr_and_explains_paired_zero_accessories() {
+        let eval = |enabled, running, paired, exposed, has_devices, supported, pending| {
+            HomeKitPairingSectionState::evaluate(
+                enabled,
+                running,
+                paired,
+                exposed,
+                has_devices,
+                supported,
+                pending,
+                true,
+            )
+        };
+        assert_eq!(
+            eval(false, true, false, 1, true, 1, false),
+            HomeKitPairingSectionState::Hidden
+        );
+        assert_eq!(
+            eval(true, false, false, 1, true, 1, false),
+            HomeKitPairingSectionState::Hidden
+        );
+
+        assert_eq!(
+            eval(true, true, false, 0, false, 0, false),
+            HomeKitPairingSectionState::UnpairedNoAccessories(EmptyPairingReason::NoDevices)
+        );
+        assert_eq!(
+            eval(true, true, false, 0, true, 2, false),
+            HomeKitPairingSectionState::UnpairedNoAccessories(EmptyPairingReason::AllDisabled)
+        );
+        assert_eq!(
+            eval(true, true, false, 0, true, 0, true),
+            HomeKitPairingSectionState::UnpairedNoAccessories(EmptyPairingReason::WaitingForSpecs)
+        );
+        assert_eq!(
+            eval(true, true, false, 0, true, 0, false),
+            HomeKitPairingSectionState::UnpairedNoAccessories(
+                EmptyPairingReason::NoSupportedDevices
+            )
+        );
+
+        assert_eq!(
+            eval(true, true, false, 1, true, 1, false),
+            HomeKitPairingSectionState::Pairing
+        );
+        assert_eq!(
+            eval(true, true, true, 0, true, 0, false),
+            HomeKitPairingSectionState::PairedEmpty
+        );
+        assert_eq!(
+            eval(true, true, true, 1, true, 1, false),
+            HomeKitPairingSectionState::Hidden
+        );
+
+        let unpaired_empty = eval(true, true, false, 0, true, 0, false);
+        assert!(!unpaired_empty.shows_pairing_diagnostics(false));
+        assert!(unpaired_empty.shows_pairing_diagnostics(true));
+        assert!(HomeKitPairingSectionState::Pairing.shows_pairing_diagnostics(false));
+        assert!(HomeKitPairingSectionState::PairedEmpty.shows_pairing_diagnostics(false));
     }
 }

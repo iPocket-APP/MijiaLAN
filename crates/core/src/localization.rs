@@ -38,6 +38,13 @@ pub fn text(value: impl AsRef<str>) -> String {
         }
         "设备" => "Devices",
         "还没读到设备规格" => "Device specifications are not available yet.",
+        "纯网关无可用控制项，也无法代理蓝牙子设备" => {
+            "Passive gateway; no controls and cannot proxy Bluetooth subdevices."
+        }
+        "此设备规格无可用控制项" => "No usable controls in this device specification.",
+        "当前版本暂未适配此设备的局域网控制项" => {
+            "LAN controls for this device are not adapted yet."
+        }
         "「家庭」没有对应的配件类型" => "No matching accessory type in Home.",
         "展开家庭控件" => "Show Home controls",
         "收起家庭控件" => "Collapse Home controls",

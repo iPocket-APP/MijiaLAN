@@ -112,7 +112,7 @@ def collect(args):
             shutil.copyfile(file, args.dist / file.name)
     if args.linux is not None:
         linux = {f'{name}-linux-x86_64.deb', f'{name}-linux-x86_64.tar.gz',
-                 f'{name}-synology-geminilake-test.spk', 'compose.yaml'}
+                 f'{name}-synology-x86_64.spk', f'{name}-synology-armv8.spk', 'compose.yaml'}
         if {p.name for p in args.linux.iterdir()} != linux:
             raise ValueError('Missing or unexpected Linux and Synology release files')
         for file in args.linux.iterdir():
@@ -139,7 +139,7 @@ def publish(args):
     required |= {'rust-update-feeds.zip', 'rust-update-feeds.zip.sig', 'SHA256SUMS.txt'}
     if args.linux_run:
         required |= {f'{name}-linux-x86_64.deb', f'{name}-linux-x86_64.tar.gz',
-                     f'{name}-synology-geminilake-test.spk', 'compose.yaml'}
+                     f'{name}-synology-x86_64.spk', f'{name}-synology-armv8.spk', 'compose.yaml'}
     if set(expected) != required:
         raise ValueError('Release files do not match the requested desktop and NAS distribution')
     updates.build_number(args.build)
@@ -165,8 +165,8 @@ def publish(args):
 
 - Debian 12 / Ubuntu 24.04 x86_64 桌面版提供 DEB 与便携包。
 - 群晖容器版通过 `compose.yaml` 使用固定摘要的 GHCR 镜像。
-- 群晖原生 SPK 是 Geminilake 测试包。已通过解包、非 root 启停、设置码和存储测试，仍需在 DSM 套件中心验收。
-- 飞牛 x86_64 FPK 是本地验收包，和 SPK 一起保存在同次 Actions 的 `MijiaLAN-NAS-x86_64-b{args.build}-test`。飞牛应用中心上架另行提交。
+- 群晖原生套件提供 `x86_64`（Intel / AMD 64 位机型）与 `armv8`（64 位 ARM 机型）两种 SPK 安装包，支持 DSM 7.0 及以上系统。
+- 飞牛 x86_64 FPK 是本地验收包，和 SPK 一起保存在同次 Actions 的 `MijiaLAN-NAS-b{args.build}-test`。飞牛应用中心上架另行提交。
 
 [Linux / NAS 构建与测试包](https://github.com/{repo}/actions/runs/{args.linux_run}) · [安装说明](https://github.com/{repo}/blob/{args.source}/docs/linux.md)
 """

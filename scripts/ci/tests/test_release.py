@@ -57,3 +57,69 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertTrue(release.ready(run, 'a' * 40))
         for change in [dict(event='pull_request'), dict(head_branch='main'), dict(head_sha='b' * 40), dict(head_repository=dict(full_name='fork/MijiaLAN'))]:
             self.assertFalse(release.ready(run | change, 'a' * 40))
+
+    def test_synology_info_template_and_multi_arch_nas_staging(self):
+        import hashlib
+        import tempfile
+        import linux_release
+
+        spec = importlib.util.spec_from_file_location(
+            'test_nas_packages',
+            Path(__file__).resolve().parents[1] / 'test-nas-packages.py',
+        )
+        nas_tests = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nas_tests)
+
+        repo_root = Path(__file__).resolve().parents[3]
+        template = (repo_root / 'packaging/nas/synology/INFO').read_text(encoding='utf-8')
+        self.assertEqual(
+            linux_release.synology_package_names('0.5.6', '22'),
+            [
+                'MijiaLAN-rs-0.5.6-b22-synology-x86_64.spk',
+                'MijiaLAN-rs-0.5.6-b22-synology-armv8.spk',
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for arch in ('x86_64', 'armv8'):
+                pkg_dir = root / f'spk-{arch}'
+                pkg_dir.mkdir()
+                payload_bytes = f'fake-payload-{arch}'.encode()
+                (pkg_dir / 'package.tgz').write_bytes(payload_bytes)
+                md5 = hashlib.md5(payload_bytes).hexdigest()
+                rendered = (
+                    template.replace('@VERSION@', '0.5.6')
+                    .replace('@BUILD@', '22')
+                    .replace('@ARCH@', arch)
+                    .replace('@EXTRACTSIZE@', '16840')
+                    .replace('@CHECKSUM@', md5)
+                )
+                (pkg_dir / 'INFO').write_text(rendered, encoding='utf-8')
+                parsed = nas_tests.verify_synology_metadata(pkg_dir, arch)
+                self.assertEqual(parsed['os_min_ver'], '7.0-40000')
+                self.assertEqual(parsed['arch'], arch)
+                self.assertEqual(parsed['extractsize'], '16840')
+
+            with self.assertRaises(AssertionError):
+                nas_tests.parse_synology_info(template)
+
+            nas_out = root / 'nas-out'
+            nas_out.mkdir()
+            files = [
+                'MijiaLAN-rs-0.5.6-b22-synology-x86_64.spk',
+                'MijiaLAN-rs-0.5.6-b22-synology-armv8.spk',
+                'MijiaLAN-rs-0.5.6-b22-fnos-x86_64-test.fpk',
+            ]
+            manifest_lines = []
+            for name in files:
+                data = f'archive-{name}'.encode()
+                (nas_out / name).write_bytes(data)
+                manifest_lines.append(f'{hashlib.sha256(data).hexdigest()}  {name}\n')
+            (nas_out / 'NAS-SHA256SUMS.txt').write_text(''.join(manifest_lines), encoding='utf-8')
+            verified = nas_tests.verify_manifest_hashes(nas_out)
+            self.assertEqual([item[2] for item in verified], ['x86_64', 'armv8', 'x86_64'])
+
+
+if __name__ == '__main__':
+    unittest.main()

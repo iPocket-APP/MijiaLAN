@@ -102,7 +102,17 @@ impl Dashboard {
         let pair = step(
             l("添加到 Apple「家庭」", "Add to Apple Home"),
             if bridge.paired {
-                l("家庭桥已配对。", "The bridge is paired.")
+                if bridge.accessories == 0 {
+                    l(
+                        "桥接已完成配对，但当前没有暴露给「家庭」的配件，因此房间中暂时不会出现设备（可在「家庭设置 → 中枢与桥接」查看桥接）。请在「管理家庭设备」中查看支持情况。",
+                        "The bridge is paired, but no accessories are currently exposed to Home, so nothing appears in Home rooms yet (find the bridge under Home Settings → Home Hubs & Bridges). Check compatibility in Manage Home Devices.",
+                    )
+                } else {
+                    l(
+                        "请在 iPhone 或 iPad 的「家庭」中确认配件已出现。若添加失败，可在「管理家庭设备」导出配对诊断。",
+                        "Confirm that the accessories appear in Home on your iPhone or iPad. If adding failed, export pairing diagnostics from Manage Home Devices.",
+                    )
+                }
             } else if bridge.running && bridge.accessories > 0 {
                 l(
                     "在 iPhone「家庭」中点「添加配件」，然后扫描此码。",
@@ -308,7 +318,10 @@ impl Dashboard {
                     this.bridge.begin_setup_diagnostics();
                     cx.notify();
                 })))
-            .when(bridge.running && !bridge.paired, |view| view.child(self.pairing_code(&bridge)))
+            .when(
+                bridge.running && !bridge.paired && bridge.accessories > 0,
+                |view| view.child(self.pairing_code(&bridge)),
+            )
             .when_some(attempt, |view, _| view.child(div().text_sm()
                 .child(l("已标记尝试。请选择 iPhone 上显示的结果。", "Attempt marked. Select the result shown on your iPhone.")))
                 .child(results))

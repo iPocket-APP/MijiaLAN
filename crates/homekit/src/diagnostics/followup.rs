@@ -558,31 +558,49 @@ const ENVIRONMENT_ONLY_FINDINGS: &[&str] = &[
     "noConfiguredDevices",
 ];
 
+/// Pairing-attempt and reset findings come from in-memory user-triggered recordings that clear on app restart,
+/// so their absence in a later session must never be treated as a verified fix.
+pub fn is_session_transient_finding(code: &str) -> bool {
+    code == "homeKitPairingAttempt"
+        || code.starts_with("homeKitPairingAttempt:")
+        || code.starts_with("homeKitPairingHomeResult:")
+        || code == "homeKitResetOutcome"
+        || code.starts_with("homeKitResetOutcome:")
+        || code == "homeKitResetFailed"
+}
+
 pub fn evaluate_local_fix(
     previous: &BaselineSnapshot,
     category: Option<FeedbackCategory>,
     current: &BaselineSnapshot,
     now: SystemTime,
 ) -> LocalVerification {
-    let prev_set: BTreeSet<&str> = previous.finding_codes.iter().map(String::as_str).collect();
-    let curr_set: BTreeSet<&str> = current.finding_codes.iter().map(String::as_str).collect();
-    let resolved: Vec<String> = previous
+    let prev_comparable: Vec<&String> = previous
         .finding_codes
+        .iter()
+        .filter(|c| !is_session_transient_finding(c))
+        .collect();
+    let curr_comparable: Vec<&String> = current
+        .finding_codes
+        .iter()
+        .filter(|c| !is_session_transient_finding(c))
+        .collect();
+    let prev_set: BTreeSet<&str> = prev_comparable.iter().map(|s| s.as_str()).collect();
+    let curr_set: BTreeSet<&str> = curr_comparable.iter().map(|s| s.as_str()).collect();
+    let resolved: Vec<String> = prev_comparable
         .iter()
         .filter(|code| !curr_set.contains(code.as_str()))
-        .cloned()
+        .map(|&s| s.clone())
         .collect();
-    let persisting: Vec<String> = previous
-        .finding_codes
+    let persisting: Vec<String> = prev_comparable
         .iter()
         .filter(|code| curr_set.contains(code.as_str()))
-        .cloned()
+        .map(|&s| s.clone())
         .collect();
-    let added: Vec<String> = current
-        .finding_codes
+    let added: Vec<String> = curr_comparable
         .iter()
         .filter(|code| !prev_set.contains(code.as_str()))
-        .cloned()
+        .map(|&s| s.clone())
         .collect();
 
     let prev_proto: BTreeSet<&str> = previous
@@ -614,12 +632,16 @@ pub fn evaluate_local_fix(
         .cloned()
         .collect();
 
-    let pairing_was_issue = (category == Some(FeedbackCategory::Pairing) && !previous.paired)
-        || previous
-            .finding_codes
+    let pairing_was_issue = (!previous.paired
+        && (category == Some(FeedbackCategory::Pairing)
+            || previous
+                .finding_codes
+                .iter()
+                .any(|c| c.starts_with("homeKit") || c.contains("Bonjour"))))
+        || prev_comparable
             .iter()
             .any(|c| c.starts_with("homeKit") || c.contains("Bonjour"));
-    let had_detectable_issue = !previous.finding_codes.is_empty()
+    let had_detectable_issue = !prev_comparable.is_empty()
         || previous.offline_count > 0
         || !previous.token_rejected_models.is_empty()
         || !previous.protocol_error_models.is_empty()
@@ -694,6 +716,10 @@ pub enum LocalEnvironmentHintKind {
     },
     ProtocolAdaptationNeeded {
         models: Vec<String>,
+    },
+    NoBridgeableHomeKitDevices {
+        passive_gateway_count: usize,
+        skipped_bluetooth_count: usize,
     },
 }
 
@@ -770,6 +796,22 @@ impl LocalEnvironmentHint {
                     format!("{count} online model(s) reported protocol errors")
                 } else {
                     format!("检测到 {count} 款型号存在协议读数异常")
+                }
+            }
+            LocalEnvironmentHintKind::NoBridgeableHomeKitDevices {
+                passive_gateway_count,
+                ..
+            } => {
+                if *passive_gateway_count > 0 {
+                    if en {
+                        "Only passive gateway(s) imported; none can join Home".into()
+                    } else {
+                        "当前仅有无控制项的纯网关，无法加入「家庭」".into()
+                    }
+                } else if en {
+                    "No imported devices map to Apple Home".into()
+                } else {
+                    "当前已导入设备均不支持加入「家庭」".into()
                 }
             }
         }
@@ -870,6 +912,43 @@ impl LocalEnvironmentHint {
                     )
                 } else {
                     format!("型号 {list} 返回了固件属性错误，建议发送下方匿名诊断供后续版本适配。")
+                }
+            }
+            LocalEnvironmentHintKind::NoBridgeableHomeKitDevices {
+                passive_gateway_count,
+                skipped_bluetooth_count,
+            } => {
+                if *passive_gateway_count > 0 && *skipped_bluetooth_count > 0 {
+                    if en {
+                        format!(
+                            "Imported passive gateways expose no LAN controls and cannot proxy the {skipped_bluetooth_count} skipped Bluetooth, Mesh, or gateway subdevice(s), so the Home bridge exposes 0 accessories."
+                        )
+                    } else {
+                        format!(
+                            "已导入的纯网关没有局域网控制项，且无法代理已跳过的 {skipped_bluetooth_count} 台蓝牙 / Mesh / 网关子设备，因此家庭桥接配件数为 0。"
+                        )
+                    }
+                } else if *passive_gateway_count > 0 {
+                    if en {
+                        "Imported passive gateways expose no LAN controls and cannot proxy Bluetooth or subdevices, so the Home bridge exposes 0 accessories.".into()
+                    } else {
+                        "已导入的纯网关没有局域网控制项，也无法代理蓝牙或子设备，因此家庭桥接配件数为 0。".into()
+                    }
+                } else if *skipped_bluetooth_count > 0 {
+                    if en {
+                        format!(
+                            "Imported devices have no matching Apple Home accessory types, and the {skipped_bluetooth_count} skipped Bluetooth, Mesh, or gateway subdevice(s) do not support direct LAN control, leaving 0 accessories in the Home bridge."
+                        )
+                    } else {
+                        format!(
+                            "已导入设备没有对应的「家庭」配件类型，且已跳过的 {skipped_bluetooth_count} 台蓝牙 / Mesh / 网关子设备不支持局域网直连，因此家庭桥接配件数为 0。"
+                        )
+                    }
+                } else if en {
+                    "None of the currently imported devices map to Apple Home accessory types, so the Home bridge exposes 0 accessories.".into()
+                } else {
+                    "当前已导入的设备都没有对应的 Apple「家庭」配件类型，因此家庭桥接配件数为 0。"
+                        .into()
                 }
             }
         }
@@ -1013,6 +1092,34 @@ pub fn local_environment_hints_with_discovery(
         hints.push(LocalEnvironmentHint {
             kind: LocalEnvironmentHintKind::ProtocolAdaptationNeeded {
                 models: proto_models.into_iter().collect(),
+            },
+        });
+    }
+
+    // 4. All imported devices have loaded specs, yet none map to Apple Home (e.g. only a passive Bluetooth gateway).
+    let has_pending_specs = states.iter().any(|s| !s.spec.is_loaded());
+    let has_supported_home_device = states.iter().any(crate::mapping::maps_to_home);
+    if !has_pending_specs && !has_supported_home_device {
+        let passive_gateway_count = states
+            .iter()
+            .filter(|s| s.spec.is_passive_gateway())
+            .count();
+        let skipped_bluetooth_count = engine
+            .store
+            .config()
+            .skipped
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.reason.as_str(),
+                    "bluetooth" | "bluetoothMesh" | "gatewaySubdevice"
+                )
+            })
+            .count();
+        hints.push(LocalEnvironmentHint {
+            kind: LocalEnvironmentHintKind::NoBridgeableHomeKitDevices {
+                passive_gateway_count,
+                skipped_bluetooth_count,
             },
         });
     }

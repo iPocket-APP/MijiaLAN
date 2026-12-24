@@ -1572,3 +1572,173 @@ fn real_tcp_scene_power_off_suppresses_companion_speed_and_mode_writes() {
     assert_eq!(cmds[0]["params"][0]["value"], json!(false));
     bridge.stop();
 }
+
+#[test]
+fn linked_pair_verify_and_accessory_list_survive_reconnect_and_rejected_setup_floods() {
+    use mijialan_homekit::{HomeResult, RetentionBucket, diagnostics};
+
+    let engine = Arc::new(Engine::demo());
+    let bridge = HomeKit::new(engine.clone());
+    bridge
+        .start_at((Ipv4Addr::LOCALHOST, 0).into(), false)
+        .unwrap();
+    let info = bridge.info();
+
+    bridge.begin_setup_diagnostics();
+    let controller = ControllerKeypair::from_seed("bucket-retention-controller".into(), [61; 32]);
+
+    // 1. Complete Pair-Setup on connection 1, then close it.
+    let mut setup_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+    setup_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let accessory = pair_controller(&mut setup_stream, &info.code, &controller);
+    drop(setup_stream);
+
+    // 2. Open connection 2, complete Pair-Verify, and fetch GET /accessories (200).
+    let mut first_verify = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+    first_verify
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut first_session = verify(&mut first_verify, &controller, &accessory);
+    let (status, _) = encrypted_request(
+        &mut first_verify,
+        &mut first_session,
+        "GET",
+        "/accessories",
+        &[],
+    );
+    assert_eq!(status, 200);
+    drop(first_verify);
+
+    // 3. Flood linked-verify-without-accessories (> 12) and ordinary unlinked connections (> 24).
+    for _ in 0..14 {
+        let mut reconnect = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+        reconnect
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut session = verify(&mut reconnect, &controller, &accessory);
+        let (st, _) = encrypted_request(
+            &mut reconnect,
+            &mut session,
+            "GET",
+            "/characteristics?id=999.1",
+            &[],
+        );
+        assert_eq!(st, 207);
+    }
+    for _ in 0..26 {
+        let probe = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+        drop(probe);
+    }
+
+    // 4. Flood rejected /pair-setup attempts (`alreadyPaired`) across closed (> 16) and active (> 16) sockets.
+    let m1 = crypto::tlv(&[(6, &[1]), (0, &[0])]);
+    for _ in 0..18 {
+        let mut rejected = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+        rejected
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (st, _) = request(&mut rejected, "POST", "/pair-setup", &m1);
+        assert_eq!(st, 200);
+    }
+    let mut active_rejected = Vec::new();
+    for _ in 0..18 {
+        let mut rejected = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+        rejected
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (st, _) = request(&mut rejected, "POST", "/pair-setup", &m1);
+        assert_eq!(st, 200);
+        active_rejected.push(rejected);
+    }
+
+    wait_for(|| {
+        bridge
+            .pairing_diagnostics(false)
+            .recent_connections
+            .iter()
+            .filter(|c| c.closed_at.is_some())
+            .count()
+            >= 45
+    });
+
+    bridge.record_home_result(HomeResult::OtherError);
+    let diag = bridge.pairing_diagnostics(false);
+    assert_eq!(
+        diag.attempt_stage,
+        Some("accessoryDatabaseSubmittedToSocket")
+    );
+    let setup_conn = diag
+        .recent_connections
+        .iter()
+        .find(|c| c.completed_pair_setup.is_some())
+        .expect("completedPairSetup connection must be retained");
+    assert_eq!(
+        setup_conn.retention_bucket,
+        RetentionBucket::CompletedPairSetup
+    );
+    let active_pair_setup_count = diag
+        .recent_connections
+        .iter()
+        .filter(|c| c.closed_at.is_none() && c.retention_bucket == RetentionBucket::PairSetup)
+        .count();
+    let closed_pair_setup_count = diag
+        .recent_connections
+        .iter()
+        .filter(|c| c.closed_at.is_some() && c.retention_bucket == RetentionBucket::PairSetup)
+        .count();
+    assert!(active_pair_setup_count <= RetentionBucket::PairSetup.limit());
+    assert!(closed_pair_setup_count <= RetentionBucket::PairSetup.limit());
+
+    let verified_with_list: Vec<_> = diag
+        .recent_connections
+        .iter()
+        .filter(|c| {
+            c.verifies_pair_setup_on_connection == Some(setup_conn.connection)
+                && c.accessory_database_status == Some(200)
+        })
+        .collect();
+    assert!(!verified_with_list.is_empty());
+    assert_eq!(
+        verified_with_list[0].retention_bucket,
+        RetentionBucket::LinkedVerifyWithAccessories
+    );
+
+    // Upload findings must preserve both server-side pairing stage and user-selected Home outcome.
+    let upload = diagnostics::upload_report(
+        &engine,
+        &bridge,
+        &diagnostics::ApplicationInfo::default(),
+        diagnostics::UploadPlatform::Macos,
+    );
+    let findings: Vec<&str> = upload["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(findings.contains(&"homeKitPairingAttempt:accessoryDatabaseSubmittedToSocket"));
+    assert!(findings.contains(&"homeKitPairingHomeResult:otherError"));
+
+    drop(active_rejected);
+    // Stopping the bridge must retain the same linked evidence across closed buckets.
+    bridge.stop();
+    let stopped_diag = bridge.pairing_diagnostics(false);
+    assert_eq!(
+        stopped_diag.attempt_stage,
+        Some("accessoryDatabaseSubmittedToSocket")
+    );
+    assert!(
+        stopped_diag
+            .recent_connections
+            .iter()
+            .any(|c| c.retention_bucket == RetentionBucket::CompletedPairSetup)
+    );
+    assert!(
+        stopped_diag
+            .recent_connections
+            .iter()
+            .any(|c| c.retention_bucket == RetentionBucket::LinkedVerifyWithAccessories)
+    );
+}

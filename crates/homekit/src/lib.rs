@@ -3,4 +3,7 @@ pub mod diagnostics;
 pub mod mapping;
 mod server;
 
-pub use server::{BridgeInfo, HomeKit, HomeResult, PairingDiagnostics, SetupAttempt};
+pub use server::{
+    BridgeInfo, ConnectionDiagnostic, HomeKit, HomeResult, PairingDiagnostics, RetentionBucket,
+    SetupAttempt,
+};

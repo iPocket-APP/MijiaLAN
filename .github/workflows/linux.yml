@@ -112,7 +112,7 @@ jobs:
             ${{ runner.temp }}/mijialan-nas-target
           key: nas-musl-v1-${{ hashFiles('Cargo.lock', 'scripts/docker/nas-builder.Dockerfile') }}-${{ github.sha }}
           restore-keys: nas-musl-v1-${{ hashFiles('Cargo.lock', 'scripts/docker/nas-builder.Dockerfile') }}-
-      - name: Build native Synology and fnOS test packages
+      - name: Build native Synology (x86_64 & armv8) and fnOS packages
         shell: bash
         run: |
           docker build --platform linux/amd64 -t mijialan-nas-builder -f scripts/docker/nas-builder.Dockerfile scripts/docker
@@ -129,7 +129,7 @@ jobs:
             '
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
-          name: MijiaLAN-NAS-x86_64-b${{ env.MIJIALAN_LINUX_BUILD }}-test
+          name: MijiaLAN-NAS-b${{ env.MIJIALAN_LINUX_BUILD }}-test
           path: ${{ runner.temp }}/nas-output
           if-no-files-found: error
           compression-level: 0

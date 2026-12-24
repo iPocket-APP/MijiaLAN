@@ -716,6 +716,7 @@ fn build_upload_and_baseline(
     let commands = engine.command_diagnostics();
     let discovery = engine.discovery_diagnostics();
     let bridge = home.diagnostic_snapshot(&states);
+    let pairing = home.pairing_diagnostics(false);
     let mut failures_by_did = BTreeMap::<&str, Vec<&ReadFailure>>::new();
     for failure in &bridge.read_failures {
         failures_by_did
@@ -827,6 +828,19 @@ fn build_upload_and_baseline(
             || (disc.outcome == "completed" && disc.responding_count == Some(0)))
     {
         push_global_finding("lanDiscoveryBlocked");
+    }
+    if let Some(stage) = pairing.attempt_stage {
+        push_global_finding(&format!("homeKitPairingAttempt:{stage}"));
+    }
+    if let Some(home_result) = pairing
+        .setup_attempt
+        .as_ref()
+        .and_then(|attempt| attempt.home_result)
+    {
+        push_global_finding(&format!(
+            "homeKitPairingHomeResult:{}",
+            home_result.as_str()
+        ));
     }
 
     let mut offline_count = 0usize;
@@ -1423,7 +1437,7 @@ fn build_upload_and_baseline(
         let prev_findings: Vec<String> = ctx
             .previous_findings
             .iter()
-            .filter(|f| is_safe_enum_token(f, true))
+            .filter(|f| !is_session_transient_finding(f) && is_safe_enum_token(f, true))
             .take(32)
             .cloned()
             .collect();
@@ -1433,12 +1447,16 @@ fn build_upload_and_baseline(
         let resolved: Vec<String> = if !ctx.resolved_findings.is_empty() {
             ctx.resolved_findings
                 .iter()
-                .filter(|f| is_safe_enum_token(f, true))
+                .filter(|f| !is_session_transient_finding(f) && is_safe_enum_token(f, true))
                 .take(32)
                 .cloned()
                 .collect()
         } else if !prev_findings.is_empty() {
-            let current_set: BTreeSet<&str> = global_findings.iter().map(String::as_str).collect();
+            let current_set: BTreeSet<&str> = global_findings
+                .iter()
+                .filter(|f| !is_session_transient_finding(f))
+                .map(String::as_str)
+                .collect();
             prev_findings
                 .iter()
                 .filter(|f| !current_set.contains(f.as_str()))

@@ -29,6 +29,11 @@ def package_names(version, build):
     return [f'{prefix}.deb', f'{prefix}.tar.gz']
 
 
+def synology_package_names(version, build):
+    prefix = f'MijiaLAN-rs-{version}-b{build}-synology'
+    return [f'{prefix}-x86_64.spk', f'{prefix}-armv8.spk']
+
+
 def image_config(name):
     info = json.loads(subprocess.check_output(['docker', 'image', 'inspect', name], text=True))[0]
     if (info['Os'], info['Architecture'], info['Config']['User']) != ('linux', 'amd64', '10001:10001'):
@@ -134,13 +139,12 @@ def stage(folder, dist, nas=None):
         raise ValueError('Missing or invalid Linux candidate assets')
 
 
+    spks = synology_package_names(version, build)
     if nas is not None:
-        prefix = f'MijiaLAN-rs-{version}-b{build}'
-        spk = f'{prefix}-synology-geminilake-test.spk'
-        fpk = f'{prefix}-fnos-x86_64-test.fpk'
+        fpk = f'MijiaLAN-rs-{version}-b{build}-fnos-x86_64-test.fpk'
         hashes = dict(line.split(maxsplit=1)[::-1]
                       for line in (nas / 'NAS-SHA256SUMS.txt').read_text().splitlines())
-        if set(hashes) != {spk, fpk} or any(digest(nas / name) != hashes[name] for name in hashes):
+        if set(hashes) != {*spks, fpk} or any(digest(nas / name) != hashes[name] for name in hashes):
             raise ValueError('Missing or invalid NAS candidate assets')
     dist.mkdir(parents=True, exist_ok=True)
     image = f'ghcr.io/{repo.split("/")[0].lower()}/mijialan-bridge:{version}-rs-linux.{build}'
@@ -153,7 +157,8 @@ def stage(folder, dist, nas=None):
         raise ValueError('Unexpected NAS Compose template')
     (dist / 'compose.yaml').write_text(template.replace(f'image: {TEMPLATE_IMAGE}', f'image: {pinned}'))
     if nas is not None:
-        shutil.copyfile(nas / spk, dist / spk)
+        for spk in spks:
+            shutil.copyfile(nas / spk, dist / spk)
     return pinned
 
 

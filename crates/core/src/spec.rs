@@ -542,6 +542,37 @@ pub struct Specification {
 }
 
 impl Specification {
+    /// True once a MIoT specification document has been parsed for this device.
+    pub fn is_loaded(&self) -> bool {
+        !self.kind.is_empty()
+            || !self.spec_type.is_empty()
+            || !self.properties.is_empty()
+            || !self.actions.is_empty()
+            || !self.compatibility.is_empty()
+    }
+
+    /// True when a loaded specification declares no properties or actions outside metadata services
+    /// (`device-information`, etc.), such as a pure Bluetooth pass-through gateway (`cgllc.gateway.s1`).
+    pub fn has_empty_capability_spec(&self) -> bool {
+        self.is_loaded()
+            && self.properties.is_empty()
+            && self.actions.is_empty()
+            && self.compatibility.is_empty()
+    }
+
+    /// True when a loaded specification currently exposes neither controllable actions/properties
+    /// nor readable properties (either empty spec or unadapted features).
+    pub fn has_no_usable_capabilities(&self) -> bool {
+        self.is_loaded()
+            && !self.properties.iter().any(|p| p.readable || p.writable)
+            && self.actions.is_empty()
+    }
+
+    /// True when a `gateway` device declares no properties or actions outside metadata services.
+    pub fn is_passive_gateway(&self) -> bool {
+        self.kind == "gateway" && self.has_empty_capability_spec()
+    }
+
     /// Zero-privacy classification of how the MIoT specification declares property transport access.
     pub fn diagnostic_spec_access(&self, model: &str) -> &'static str {
         if crate::legacy::Profile::for_model(model).is_some() {

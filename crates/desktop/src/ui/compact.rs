@@ -194,6 +194,7 @@ fn symbol(state: &DeviceState) -> &'static str {
         "health-pot" => "mug",
         "juicer" => "carrot",
         "air-fryer" => "oven",
+        "gateway" => "wifi.router",
         _ => "square.grid.2x2",
     }
 }
@@ -370,6 +371,15 @@ fn summary(engine: &Engine, state: &DeviceState) -> String {
     if let Some((p, v)) = read("status") {
         return property_value(p, v);
     }
+    if state.spec.is_passive_gateway() {
+        return l("无局域网控制项", "No LAN Controls");
+    }
+    if state.spec.has_empty_capability_spec() {
+        return l("无可控制项", "No Controls");
+    }
+    if state.spec.has_no_usable_capabilities() {
+        return l("功能暂未适配", "Controls Not Adapted");
+    }
     l("已开启", "On")
 }
 
@@ -464,17 +474,206 @@ impl Dashboard {
         if config.bridge_enabled && !info.running && info.error.is_some() {
             body = body.child(self.retry_bridge_button(cx));
         }
-        if info.running && !info.paired {
-            body=body.child(section(l("添加到「家庭」","Add to Home"),p)
-                .child(group(p).child(div().flex().flex_col().items_center().gap(px(10.)).p(px(14.))
-                    .when_some(self.assets.qr(&info.uri,0),|d,path|d.child(div().size(px(144.)).p(px(6.)).rounded(px(8.)).bg(rgb(0xffffff))
-                        .child(svg().path(path).size_full().text_color(rgb(0x000000)))))
-                    .child(label(info.code,20.,p.primary).font_family("Menlo").font_weight(FontWeight::SEMIBOLD))
-                    .child(label(l("打开 iPhone「家庭」App，点 + → 添加配件，扫描二维码。","Open Home on your iPhone, tap + → Add Accessory, then scan this code."),12.,p.secondary).text_center())
-                    .child(label(l("提示「未认证配件」时，选择「仍然添加」。","If an uncertified accessory warning appears, choose Add Anyway."),11.,p.secondary).text_center())
-                    .child(self.refresh_pairing_button(cx)))));
+        let all_states = self.engine.states();
+        let supported_count = all_states
+            .iter()
+            .filter(|s| !homekit_choices(Some(s), &config).is_empty())
+            .count();
+        let pending_specs = config.devices.iter().any(|d| {
+            all_states
+                .iter()
+                .find(|s| s.device.did == d.did)
+                .is_none_or(|s| !s.spec.is_loaded())
+        });
+        let skipped_bt = skipped_bluetooth_or_subdevice_count(&config);
+        let pairing_state = HomeKitPairingSectionState::evaluate(
+            config.bridge_enabled,
+            info.running,
+            info.paired,
+            info.accessories,
+            !config.devices.is_empty(),
+            supported_count,
+            pending_specs,
+            !info.code.is_empty(),
+        );
+        let en = mijialan_core::localization::english();
+        match pairing_state {
+            HomeKitPairingSectionState::Hidden => {}
+            HomeKitPairingSectionState::PairedEmpty => {
+                body = body.child(
+                    section(
+                        l("家庭中未显示配件", "No Accessories Shown in Home"),
+                        p,
+                    )
+                    .child(
+                        group(p).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(8.))
+                                .p(px(14.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(self.compact_icon("info.circle", 14., p.primary))
+                                        .child(
+                                            label(
+                                                l(
+                                                    "桥接已完成配对，当前为 0 个配件",
+                                                    "Bridge Paired · 0 Accessories",
+                                                ),
+                                                12.5,
+                                                p.primary,
+                                            )
+                                            .font_weight(FontWeight::MEDIUM),
+                                        ),
+                                )
+                                .child(
+                                    label(
+                                        l(
+                                            "桥接已在 iPhone「家庭」中（可在「家庭设置 → 中枢与桥接」找到），因为目前没有暴露给「家庭」的设备，房间视图中不会显示配件。在下方开启或导入支持的设备后会自动出现。",
+                                            "The bridge is already paired (find it under Home Settings → Home Hubs & Bridges), but nothing appears in Home rooms while 0 accessories are exposed. Enable or import supported devices below and they will appear automatically.",
+                                        ),
+                                        11.5,
+                                        p.secondary,
+                                    )
+                                    .text_center(),
+                                )
+                                .when(skipped_bt > 0 && supported_count == 0, |d| {
+                                    d.child(
+                                        label(
+                                            l(
+                                                "未导入的蓝牙、蓝牙 Mesh 或网关子设备无法经由局域网或网关代理接入「家庭」。",
+                                                "Skipped Bluetooth, Bluetooth Mesh, and gateway subdevices cannot be bridged over the LAN or proxied through a gateway.",
+                                            ),
+                                            10.5,
+                                            p.secondary,
+                                        )
+                                        .text_center(),
+                                    )
+                                }),
+                        ),
+                    ),
+                );
+            }
+            HomeKitPairingSectionState::UnpairedNoAccessories(reason) => {
+                body = body.child(
+                    section(l("添加到「家庭」", "Add to Home"), p).child(
+                        group(p).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(8.))
+                                .p(px(14.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(self.compact_icon(
+                                            "exclamationmark.circle",
+                                            14.,
+                                            rgb(0xff9f0a).into(),
+                                        ))
+                                        .child(
+                                            label(
+                                                l(
+                                                    "暂时没有可加入「家庭」的设备",
+                                                    "No Devices Available to Add to Home",
+                                                ),
+                                                12.5,
+                                                rgb(0xff9f0a).into(),
+                                            )
+                                            .font_weight(FontWeight::MEDIUM),
+                                        ),
+                                )
+                                .child(label(reason.hint(en), 11.5, p.secondary).text_center())
+                                .when(
+                                    reason == EmptyPairingReason::NoSupportedDevices
+                                        && skipped_bt > 0,
+                                    |d| {
+                                        d.child(
+                                            label(
+                                                l(
+                                                    "蓝牙、蓝牙 Mesh 和网关子设备不支持局域网直连，也无法通过网关代理接入「家庭」。",
+                                                    "Bluetooth, Bluetooth Mesh, and gateway subdevices do not support direct LAN control and cannot be proxied through a gateway.",
+                                                ),
+                                                10.5,
+                                                p.secondary,
+                                            )
+                                            .text_center(),
+                                        )
+                                    },
+                                ),
+                        ),
+                    ),
+                );
+            }
+            HomeKitPairingSectionState::Pairing => {
+                body = body.child(
+                    section(l("添加到「家庭」", "Add to Home"), p).child(
+                        group(p).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
+                                .p(px(14.))
+                                .when_some(self.assets.qr(&info.uri, 0), |d, path| {
+                                    d.child(
+                                        div()
+                                            .size(px(144.))
+                                            .p(px(6.))
+                                            .rounded(px(8.))
+                                            .bg(rgb(0xffffff))
+                                            .child(
+                                                svg()
+                                                    .path(path)
+                                                    .size_full()
+                                                    .text_color(rgb(0x000000)),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    label(info.code, 20., p.primary)
+                                        .font_family("Menlo")
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(
+                                    label(
+                                        l(
+                                            "打开 iPhone「家庭」App，点 + → 添加配件，扫描二维码。",
+                                            "Open Home on your iPhone, tap + → Add Accessory, then scan this code.",
+                                        ),
+                                        12.,
+                                        p.secondary,
+                                    )
+                                    .text_center(),
+                                )
+                                .child(
+                                    label(
+                                        l(
+                                            "提示「未认证配件」时，选择「仍然添加」。",
+                                            "If an uncertified accessory warning appears, choose Add Anyway.",
+                                        ),
+                                        11.,
+                                        p.secondary,
+                                    )
+                                    .text_center(),
+                                )
+                                .child(self.refresh_pairing_button(cx)),
+                        ),
+                    ),
+                );
+            }
         }
-        body = body.child(self.pairing_diagnostics_button(cx));
+        if pairing_state.shows_pairing_diagnostics(self.bridge.setup_attempt().is_some()) {
+            body = body.child(self.pairing_diagnostics_button(cx));
+        }
         let mut devices = group(p);
         for (index, device) in config.devices.iter().enumerate() {
             if index > 0 {
@@ -1980,7 +2179,51 @@ impl Dashboard {
             .filter(|prop| (prop.readable || prop.writable) && !excluded.contains(&prop.key()))
             .cloned()
             .collect();
-        if !remaining.is_empty() {
+        if state.online && state.spec.has_no_usable_capabilities() {
+            let (notice_title, notice_detail) =
+                passive_device_notice_texts(&state, mijialan_core::localization::english());
+            let remove_did = did.to_string();
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded(px(12.))
+                    .bg(p.subtle)
+                    .border(px(0.5))
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.compact_icon("info.circle", 14., p.primary))
+                            .child(
+                                label(notice_title, 13., p.primary)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            ),
+                    )
+                    .child(label(notice_detail, 12., p.secondary))
+                    .child(
+                        div().flex().child(
+                            self.compact_button(
+                                "passive-remove-device",
+                                l("从清单移除", "Remove from List"),
+                                p,
+                                false,
+                            )
+                            .text_color(rgb(0xff453a))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.compact.remove_confirmation = Some(remove_did.clone());
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                    ),
+            );
+        } else if !remaining.is_empty() {
             let id = format!("{did}:controls");
             let special = state.spec.kind == "light" || state.spec.kind == "air-conditioner";
             let expanded = !special || self.session.borrow().compact.expanded.contains(&id);
@@ -2072,13 +2315,37 @@ impl Dashboard {
                     label(l("当前读数", "Current Readings"), 11., p.primary)
                         .font_weight(FontWeight::MEDIUM),
                 );
-            for prop in state.spec.properties.iter().filter(|p| p.readable) {
-                let value = state
-                    .values
-                    .get(&prop.key())
-                    .map(|v| property_value(prop, v))
-                    .unwrap_or(l("尚未读取", "Not Read Yet"));
-                info = info.child(self.compact_info_row(prop.label().into(), value, p));
+            let readable_props: Vec<_> = state
+                .spec
+                .properties
+                .iter()
+                .filter(|p| p.readable)
+                .collect();
+            if readable_props.is_empty() {
+                info = info.child(label(
+                    if state.spec.has_empty_capability_spec() {
+                        l(
+                            "此设备规格无可读属性",
+                            "No readable properties in this device specification.",
+                        )
+                    } else {
+                        l(
+                            "当前版本暂未适配可读属性",
+                            "No readable properties are adapted in this version yet.",
+                        )
+                    },
+                    11.,
+                    p.secondary,
+                ));
+            } else {
+                for prop in readable_props {
+                    let value = state
+                        .values
+                        .get(&prop.key())
+                        .map(|v| property_value(prop, v))
+                        .unwrap_or(l("尚未读取", "Not Read Yet"));
+                    info = info.child(self.compact_info_row(prop.label().into(), value, p));
+                }
             }
             if !state.spec.compatibility.is_empty() {
                 let compatibility = format!("{did}:compatibility");
@@ -2157,7 +2424,30 @@ impl Dashboard {
                     ),
             );
             if !supported {
-                content = content.child(label(homekit_unavailable(Some(&state)), 11., p.secondary));
+                let unsupported_message = if !state.spec.is_loaded() {
+                    homekit_unavailable(Some(&state))
+                } else if state.spec.is_passive_gateway() {
+                    l(
+                        "纯网关不支持加入「家庭」，且无法代理其下的蓝牙或子设备。",
+                        "Gateways cannot be added to Home and cannot proxy Bluetooth or subdevices connected through them.",
+                    )
+                } else if state.spec.has_empty_capability_spec() {
+                    l(
+                        "这台设备没有可映射到「家庭」的功能项。",
+                        "This device has no features that map to Home.",
+                    )
+                } else if state.spec.has_no_usable_capabilities() {
+                    l(
+                        "当前版本暂未适配此设备的局域网控制项，暂不支持加入「家庭」。",
+                        "LAN controls for this device are not adapted in this version yet, so it cannot be added to Home.",
+                    )
+                } else {
+                    l(
+                        "「家庭」没有对应的配件类型，这台设备只能在这里控制。",
+                        "No matching accessory type in Home. Control this device here.",
+                    )
+                };
+                content = content.child(label(unsupported_message, 11., p.secondary));
             }
             content = content.child(
                 div()
@@ -3156,6 +3446,11 @@ impl Dashboard {
             l(
                 &format!("已配对 · {} 个配件", info.accessories),
                 &format!("Paired · {} accessories", info.accessories),
+            )
+        } else if info.accessories == 0 {
+            l(
+                "尚未配对 · 暂无可桥接配件",
+                "Not paired · No bridgeable accessories",
             )
         } else {
             l(
@@ -4496,7 +4791,8 @@ impl Dashboard {
                         }),
                     );
                 }
-                LocalEnvironmentHintKind::ProtocolAdaptationNeeded { .. } => {}
+                LocalEnvironmentHintKind::ProtocolAdaptationNeeded { .. }
+                | LocalEnvironmentHintKind::NoBridgeableHomeKitDevices { .. } => {}
             }
             body = body.child(
                 div()
